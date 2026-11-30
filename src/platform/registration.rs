@@ -1182,9 +1182,9 @@ pub fn register(dll_path: &Path) -> Result<OperationOutcome, OperationError> {
         message: error.to_string(),
         rollback_errors: Vec::new(),
     })?;
-    super::install_path::check_input_method_image_access(&validated.path).map_err(|error| {
+    super::install_path::check_input_method_image(&validated.path).map_err(|error| {
         OperationError {
-            message: format!("输入法 DLL 无法满足现代 Windows 宿主的访问要求：{error}。未注册。"),
+            message: format!("输入法 DLL 的固定路径结构不受支持：{error}。未注册。"),
             rollback_errors: Vec::new(),
         }
     })?;

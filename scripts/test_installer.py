@@ -89,6 +89,45 @@ class InstallerSourceTests(unittest.TestCase):
         self.assertLess(creator.index("GetSHA256OfFile"), creator.index("if Exec("))
         self.assertIn("prepare-install-path --path", creator)
 
+    def test_machine_install_path_policy_is_structural_only(self):
+        source = (installer.REPO / "src/platform/install_path.rs").read_text(
+            encoding="utf-8-sig")
+        production = source.split("#[cfg(test)]", 1)[0]
+        for forbidden in ["0x0002_0000", "GetSecurityInfo",
+                          "OWNER_SECURITY_INFORMATION",
+                          "DACL_SECURITY_INFORMATION", "inspect_acl",
+                          "inspect_with_package_access", "allow_is_safe",
+                          "APP_PACKAGES"]:
+            self.assertNotIn(forbidden, production)
+        # The read-only handle keeps asking for attributes only, and the
+        # structural rejections plus the creation descriptor stay in place.
+        self.assertIn("FILE_READ_ATTRIBUTES", production)
+        self.assertIn("INSTALL_DIRECTORY_SDDL", production)
+        self.assertIn("validate_local_path", production)
+        self.assertIn("GetWindowsDirectoryW", production)
+        self.assertIn("不允许重解析点", production)
+        self.assertIn("不允许多硬链接文件", production)
+        for relative in ["src/platform/registration.rs",
+                         "src/platform/windows.rs"]:
+            consumer = (installer.REPO / relative).read_text(encoding="utf-8-sig")
+            self.assertIn("check_install_path(", consumer)
+            self.assertNotIn("check_input_method_image_access", consumer)
+
+    def test_installer_path_prompts_state_structure_and_access_not_protection(self):
+        source = (installer.REPO / "installer/flower.iss").read_text(
+            encoding="utf-8-sig")
+        self.assertNotIn("已有目录及其父目录必须受保护", source)
+        self.assertNotIn("请返回目录页选择受保护的本地目录", source)
+        page = source.split("function NextButtonClick", 1)[1].split(
+            "function HasNativeRuntime", 1)[0]
+        self.assertIn("盘符根目录", page)
+        self.assertIn("安装器不会修改已有目录权限", page)
+        prepare = source.split("function PrepareToInstall", 1)[1].split(
+            "procedure CurStepChanged", 1)[0]
+        self.assertIn("实际无法访问", prepare)
+        uninstall = source.split("function InitializeUninstall", 1)[1]
+        self.assertIn("已停止卸载并保留文件", uninstall)
+
     def test_default_checked_start_is_original_user_and_fail_closed(self):
         source = (installer.REPO / "installer/flower.iss").read_text(encoding="utf-8-sig")
         run = source.split("[Run]", 1)[1].split("[Code]", 1)[0]

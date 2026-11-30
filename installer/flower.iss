@@ -284,7 +284,7 @@ begin
   ExtractPathChecker;
   Result := SafeInstallPath(WizardDirValue);
   if not Result then
-    MsgBox('此目录未通过安全检查。请选择本地固定盘上的新目录，例如 D:\Flower。已有目录及其父目录必须受保护，安装器不会修改已有权限。',
+    MsgBox('此目录不能作为 Flower 安装位置：必须是本地固定磁盘上的普通目录，不能是盘符根目录、Windows 系统目录、符号链接/联接或 SUBST/网络映射路径，且需为新目录或空目录，例如 D:\Software\Flower。安装器不会修改已有目录权限。',
       mbError, MB_OK)
   else if not InstallRootAvailable(WizardDirValue) then begin
     Result := False;
@@ -319,9 +319,9 @@ begin
   if Result <> '' then Exit;
   ExtractPathChecker;
   if not PrepareInstallPath(Root) then
-    Result := '无法安全准备安装目录。请返回目录页选择本地固定盘上的新目录。已有目录权限不会更改。'
+    Result := '无法创建安装目录。请确认所选路径可写且未被其他程序占用；安装器不会修改已有目录权限。'
   else if not SafeInstallPath(Root) then
-    Result := '安装目录安全检查失败。请返回目录页选择受保护的本地目录。';
+    Result := '安装目录复检未通过：路径结构不受支持或实际无法访问。请返回目录页重新选择；安装器不会修改已有目录权限。';
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
@@ -374,15 +374,15 @@ begin
   if SuppressibleMsgBox(
     '请确认每个用户已先运行“关闭开机自启动”再“停用 Flower”，并保存工作。可正常关闭应用以减少占用；未退出的宿主不阻止注销和延后文件清理，占用文件可能需要稍后重启才能删除。卸载不会自动强制结束应用或重启，也不会替任何账户清理自启动或停用；未关闭的自启动项可能成为失效引用。用户词典和设置均保留。是否继续？',
     mbConfirmation, MB_YESNO, IDNO) <> IDYES then Exit;
-  { Never execute a helper directly out of a tree whose ACL may have changed.
-    Copy to Inno's private temporary directory, verify the copy, then inspect. }
+  { Never execute a helper directly out of a tree whose contents may have
+    changed. Copy to Inno's private temporary directory, verify, then inspect. }
   if not FileCopy(PayloadDir + '\flower-register.exe', PathChecker, False) then begin
     MsgBox('无法准备只读目录检查工具，已停止卸载并保留文件。', mbError, MB_OK);
     Exit;
   end;
   PathCheckerReady := True;
   if not SafeInstallPath(ExpandConstant('{app}')) then begin
-    MsgBox('安装目录权限已改变或文件校验失败，已停止卸载并保留文件。请先由管理员检查目录安全性。', mbError, MB_OK);
+    MsgBox('安装目录结构或实际访问检查未通过，或文件校验失败，已停止卸载并保留文件。', mbError, MB_OK);
     Exit;
   end;
   if not TrustedPayload then begin

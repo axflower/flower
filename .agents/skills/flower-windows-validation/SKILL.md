@@ -5,6 +5,14 @@ description: 在 Flower 仓库执行 Windows x64 原生构建、ZIP 验证、COM
 
 # Flower Windows 验证
 
+## 0.5.22 用户自选路径决定
+
+用户明确取消机器安装目录及父目录的owner/DACL、应用包ACE准入限制，当前契约为 `design/user-selected-install-path-0.5.22.md`。下方历史“受信owner、不可写祖先、ACL安全检查失败”的机器安装约定不再阻止新策略；个人数据、命名管道、隐私scope、PE/摘要和注册归属门禁保持。不要只删安装目录页检查却让注册image、设置启动、AI helper或卸载重用旧ACL门禁。
+
+机器check仅请求属性、检查结构；不读ACL也不请求READ_CONTROL。已有目录与祖先的权限不得自动改变，prepare只创建缺失组件。普通用户owner、可修改且缺应用包ACE的隔离目录应通过check，前后owner/ACE一致；明确运行opt-in fixture，不能把ignored当通过。真实 `D:\Software\Flower` 可用新版helper只读对照，不执行真实prepare/注册。结构通过不代表所有受限宿主有实际读权限。
+
+保留本地固定磁盘、非卷根/Windows目录、重解析/硬链、专用空根、实际访问失败等边界。完整组包必须告知目录可被修改的取舍；不把新建目录默认描述符误称为已有父目录获保护，不自动修改系统目录ACL。
+
 ## 在线 BYOK 写作的隔离验证
 
 - 多选区拒绝须从索引0以至少两槽调用ITfContext::GetSelection，严格要求fetched==1；TF_DEFAULT_SELECTION即使提供多槽也只返回默认项，不能证明唯一。捕获与写回复核共用检查，并在失败/部分返回时释放所有ManuallyDrop COM引用。新增长输出任务时同时核SSE增量/Responses快照、worker partial/final失败锁存、窗口应用和TSF同步写回预算，旧任务上限保持；测试文档读取缓冲区也须覆盖完整输出，不能把测试读回截短误认为生产裁切。

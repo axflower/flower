@@ -1945,20 +1945,18 @@ mod windows_exports {
 
     #[cfg(test)]
     #[test]
-    fn native_ai_canonical_module_path_does_not_bypass_acl() {
+    fn native_ai_canonical_module_path_uses_one_structural_gate() {
         let module = std::env::current_exe().unwrap().canonicalize().unwrap();
         let normal =
             crate::platform::install_path::normalize_runtime_directory(module.parent().unwrap())
                 .unwrap();
+        // 0.5.22 removed the owner/DACL admission policy: a user-writable
+        // installation root is admitted by structure, so both spellings must
+        // reach the same verdict instead of an ACL rejection.
         assert_eq!(
             ai_helper_at_module_path(&module),
             ai_helper_at_module_path(&normal.join(module.file_name().unwrap())),
-            "verbatim and ordinary spellings must reach the same security gate"
-        );
-        assert_eq!(
-            ai_helper_at_module_path(&module),
-            Err(AiStatus::UnsafeDirectory),
-            "the user-writable test payload is not a protected installation"
+            "verbatim and ordinary spellings must reach the same structural gate"
         );
     }
 

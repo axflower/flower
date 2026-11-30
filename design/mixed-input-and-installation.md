@@ -10,6 +10,9 @@
 0.5.21 重新开放安装目录选择，替代本页的固定目录约定。当前契约见
 [自定义安装](input-and-installation.md#自定义安装)。
 
+0.5.22 用户进一步明确取消机器安装路径owner/ACL准入；以
+`user-selected-install-path-0.5.22.md` 为准，下文不可写路径等说明为旧版历史。
+
 ## anywork 取证
 
 已读取 `ZR233/anywork` 提交 `b8c7b9ca07412ba1703fd58b6e01fea5a5fdc760`

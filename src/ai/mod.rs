@@ -80,7 +80,7 @@ impl AiStatus {
             Self::Unavailable => "AI 组件不可用：检查安装目录与完整包",
             Self::ModulePathFailed => "AI 不可用：无法定位输入法模块",
             Self::UnsupportedPath => "AI 不可用：安装路径形式不支持",
-            Self::UnsafeDirectory => "AI 不可用：安装目录安全检查失败",
+            Self::UnsafeDirectory => "AI 不可用：安装目录路径结构或访问检查失败",
             Self::MissingHelper => "AI 不可用：安装目录缺少辅助程序",
             Self::MissingAssets => "AI 不可用：安装目录缺少模型目录",
             Self::ClientFailed => "AI 不可用：后台客户端初始化失败",

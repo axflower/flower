@@ -1,5 +1,5 @@
-//! Local-only correction transport. The host must establish that the helper's
-//! installation directory is protected; canonicalization is not an ACL check.
+//! Local-only correction transport. The host must establish where the helper
+//! lives (`check_install_path`); canonicalization alone is not that check.
 
 use super::{eligible_request, Request, Response};
 use std::path::PathBuf;
@@ -25,8 +25,8 @@ pub struct AiClient {
 }
 
 impl AiClient {
-    /// `helper` must come from the host's protected installation payload, never
-    /// user configuration. This validates location syntax/existence, not ACLs.
+    /// `helper` must come from the host's installation payload, never user
+    /// configuration. This validates location syntax/existence, not ownership.
     pub fn start(helper: PathBuf) -> Result<Self, String> {
         #[cfg(windows)]
         {

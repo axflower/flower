@@ -1,4 +1,9 @@
-//! Fail-closed checks and explicit preparation of machine installation paths.
+//! Structural checks and explicit preparation of machine installation paths.
+//!
+//! 0.5.22 removed the owner/DACL/app-package admission policy: the user picks
+//! the machine installation root and Windows itself enforces access control.
+//! Everything here is read-only and never requests READ_CONTROL, never reads an
+//! owner or DACL, and never changes the security of an existing directory.
 use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
 use std::os::windows::ffi::OsStrExt;
@@ -6,66 +11,22 @@ use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 
-use windows::core::{PCWSTR, PWSTR};
+use windows::core::PCWSTR;
 use windows::Win32::Foundation::{LocalFree, HANDLE, HLOCAL};
-use windows::Win32::Security::Authorization::{
-    ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo,
-    SE_FILE_OBJECT,
-};
-use windows::Win32::Security::{
-    GetAce, IsValidSid, ACL, DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION,
-    PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES,
-};
+use windows::Win32::Security::Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW;
+use windows::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
 use windows::Win32::Storage::FileSystem::{
     CreateDirectoryW, GetDriveTypeW, GetFileInformationByHandle, QueryDosDeviceW,
-    BY_HANDLE_FILE_INFORMATION, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ,
+    BY_HANDLE_FILE_INFORMATION,
 };
 use windows::Win32::System::SystemInformation::GetWindowsDirectoryW;
 
-const SYSTEM: &str = "S-1-5-18";
-const ADMINS: &str = "S-1-5-32-544";
-const INSTALLER: &str = "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464";
-const CREATOR_OWNER: &str = "S-1-3-0";
-const APP_PACKAGES: &str = "S-1-15-2-1";
-const RESTRICTED_APP_PACKAGES: &str = "S-1-15-2-2";
-const OBJECT_AND_CONTAINER_INHERIT: u8 = 0x03;
-const INHERIT_ONLY: u8 = 0x08;
 const REPARSE_POINT: u32 = 0x400;
-// DELETE, WRITE_DAC, WRITE_OWNER, GENERIC_ALL, MAXIMUM_ALLOWED, FILE_DELETE_CHILD.
-const ANCESTOR_MUTATION: u32 = 0x120d_0040;
-const TREE_MUTATION: u32 = ANCESTOR_MUTATION | 0x4000_0116;
+/// Descriptor used only when creating a missing Flower directory: the system,
+/// administrators, users and app containers get read/execute. It is never used
+/// to judge or repair an object that already exists.
 const INSTALL_DIRECTORY_SDDL: &str =
     "O:BAG:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;GRGX;;;BU)(A;OICI;GRGX;;;AC)(A;OICI;GRGX;;;S-1-15-2-2)";
-
-fn trusted(sid: &str) -> bool {
-    matches!(sid, SYSTEM | ADMINS | INSTALLER)
-}
-
-fn allow_is_safe(sid: &str, mask: u32, flags: u8, strict: bool) -> bool {
-    if !strict && flags & INHERIT_ONLY != 0 {
-        return true;
-    }
-    if trusted(sid) || (sid == CREATOR_OWNER && flags & INHERIT_ONLY != 0) {
-        return true;
-    }
-    mask & if strict {
-        TREE_MUTATION
-    } else {
-        ANCESTOR_MUTATION
-    } == 0
-}
-
-fn path_allow_is_safe(sid: &str, mask: u32, flags: u8, strict: bool, volume_root: bool) -> bool {
-    // A verified local volume root cannot itself be removed or renamed like a
-    // directory. DELETE on it does not grant FILE_DELETE_CHILD. Never ignore
-    // deletion on ordinary ancestors, or DACL/owner/child replacement rights.
-    let mask = if volume_root && !strict {
-        mask & !0x0001_0000
-    } else {
-        mask
-    };
-    allow_is_safe(sid, mask, flags, strict)
-}
 
 fn validate_spelling(text: &str) -> Result<(), String> {
     let b = text.as_bytes();
@@ -137,29 +98,12 @@ impl Drop for LocalAllocation {
     }
 }
 
-unsafe fn sid_string(sid: PSID) -> Result<String, String> {
-    if sid.0.is_null() || !IsValidSid(sid).as_bool() {
-        return Err("无效 SID".into());
-    }
-    let mut result = PWSTR::null();
-    ConvertSidToStringSidW(sid, &mut result).map_err(|e| e.to_string())?;
-    let _memory = LocalAllocation(result.0.cast());
-    result.to_string().map_err(|e| e.to_string())
-}
-
-fn inspect(path: &Path, strict: bool) -> Result<(bool, File), String> {
-    inspect_with_package_access(path, strict, None)
-}
-
-fn inspect_with_package_access(
-    path: &Path,
-    strict: bool,
-    required_package_flags: Option<u8>,
-) -> Result<(bool, File), String> {
+fn inspect(path: &Path) -> Result<(bool, File), String> {
     // Do not follow the final component; every ancestor is independently inspected.
-    // Keep a no-delete-share handle open throughout the descriptor inspection.
+    // Keep a no-delete-share handle open throughout the structural inspection.
+    // FILE_READ_ATTRIBUTES only: no READ_CONTROL, so no owner/DACL is touched.
     let file = OpenOptions::new()
-        .access_mode(0x0002_0000) // READ_CONTROL
+        .access_mode(0x80) // FILE_READ_ATTRIBUTES
         .share_mode(3)
         .custom_flags(0x0220_0000) // BACKUP_SEMANTICS | OPEN_REPARSE_POINT
         .open(path)
@@ -178,97 +122,15 @@ fn inspect_with_package_access(
         if !metadata.is_dir() && info.nNumberOfLinks != 1 {
             return Err("不允许多硬链接文件".into());
         }
-        let mut owner = PSID::default();
-        let mut acl: *mut ACL = std::ptr::null_mut();
-        let mut descriptor = PSECURITY_DESCRIPTOR::default();
-        let status = GetSecurityInfo(
-            handle,
-            SE_FILE_OBJECT,
-            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
-            Some(&mut owner),
-            None,
-            Some(&mut acl),
-            None,
-            Some(&mut descriptor),
-        );
-        let _memory = LocalAllocation(descriptor.0);
-        status.ok().map_err(|e| e.to_string())?;
-        let volume_root = path.parent().is_none() && path.has_root();
-        inspect_acl(owner, acl, strict, volume_root, required_package_flags)?;
     }
     Ok((metadata.is_dir(), file))
 }
 
-// The pointers must belong to a live, OS-validated security descriptor.
-unsafe fn inspect_acl(
-    owner: PSID,
-    acl: *const ACL,
-    strict: bool,
-    volume_root: bool,
-    required_package_flags: Option<u8>,
-) -> Result<(), String> {
-    if !trusted(&sid_string(owner)?) {
-        return Err("owner 必须为 SYSTEM、Administrators 或 TrustedInstaller".into());
-    }
-    if acl.is_null() {
-        return Err("不允许 null DACL".into());
-    }
-    let mut packages = [false; 2];
-    for index in 0..(*acl).AceCount {
-        let mut ace = std::ptr::null_mut();
-        GetAce(acl, u32::from(index), &mut ace).map_err(|e| e.to_string())?;
-        let header = std::slice::from_raw_parts(ace.cast::<u8>(), 4);
-        let size = u16::from_le_bytes([header[2], header[3]]) as usize;
-        match header[0] {
-            1 => continue, // ACCESS_DENIED_ACE never grants rights.
-            0 => {}
-            _ => return Err("无法识别的 DACL ACE，保守拒绝".into()),
-        }
-        if size < 16 {
-            return Err("无效 allow ACE".into());
-        }
-        let bytes = std::slice::from_raw_parts(ace.cast::<u8>(), size);
-        let mask = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
-        let sid = sid_string(PSID(ace.cast::<u8>().add(8).cast()))?;
-        if !path_allow_is_safe(&sid, mask, header[1], strict, volume_root) {
-            return Err(format!("非可信 SID {sid} 具有写入或替换权限"));
-        }
-        if let Some(flags) = required_package_flags {
-            // Require an allow ACE that applies to this object. For the install
-            // root it must also propagate to files and subdirectories.
-            if matches_package_read_execute(mask, header[1], flags) {
-                match sid.as_str() {
-                    APP_PACKAGES => packages[0] = true,
-                    RESTRICTED_APP_PACKAGES => packages[1] = true,
-                    _ => {}
-                }
-            }
-        }
-    }
-    if required_package_flags.is_some() && !packages.into_iter().all(|allowed| allowed) {
-        return Err("缺少 Windows 应用容器的读取和执行权限".into());
-    }
-    Ok(())
-}
-
-fn matches_package_read_execute(mask: u32, flags: u8, required_flags: u8) -> bool {
-    const GENERIC_READ: u32 = 0x8000_0000;
-    const GENERIC_EXECUTE: u32 = 0x2000_0000;
-    const NO_PROPAGATE_INHERIT: u8 = 0x04;
-    let read = mask & GENERIC_READ != 0 || mask & FILE_GENERIC_READ.0 == FILE_GENERIC_READ.0;
-    let execute =
-        mask & GENERIC_EXECUTE != 0 || mask & FILE_GENERIC_EXECUTE.0 == FILE_GENERIC_EXECUTE.0;
-    flags & INHERIT_ONLY == 0
-        && flags & required_flags == required_flags
-        && (required_flags == 0 || flags & NO_PROPAGATE_INHERIT == 0)
-        && read
-        && execute
-}
-
-/// Require sandbox read/execute grants on the actual image before advertising
-/// immersive support. This does not modify the DLL or its descriptor.
-pub(super) fn check_input_method_image_access(path: &Path) -> Result<(), String> {
-    let (is_directory, _) = inspect_with_package_access(path, true, Some(0))?;
+/// Require the input-method image to be a plain file at its fixed location.
+/// Whether a host may load it is decided by Windows when loading, not by a
+/// Windows app-container ACE gate, and the image descriptor is never touched.
+pub(super) fn check_input_method_image(path: &Path) -> Result<(), String> {
+    let (is_directory, _) = inspect(path)?;
     if is_directory {
         return Err("输入法 DLL 路径不能是目录".into());
     }
@@ -276,26 +138,25 @@ pub(super) fn check_input_method_image_access(path: &Path) -> Result<(), String>
 }
 
 /// Validate a prospective root or an existing installation tree, without writes.
+/// Structural only: see the module note on the removed ACL admission policy.
 pub fn check_install_path(path: &Path) -> Result<(), String> {
     check_path(path, false).map(|_| ())
 }
 
-/// Create only missing directories with their final protected descriptor.
-/// Existing objects are never repaired, re-owned or removed.
+/// Create only missing directories with their creation descriptor. Existing
+/// objects are never repaired, re-owned, re-ACLed or removed.
 pub fn prepare_install_path(path: &Path) -> Result<(), String> {
     let (mut guards, components) = check_path(path, false)?;
     for component in components {
         create_protected_directory(&component)?;
-        let (directory, guard) = inspect(&component, true)?;
+        let (directory, guard) = inspect(&component)?;
         if !directory {
             return Err("新建组件不是目录。".into());
         }
         guards.push(guard);
     }
-    // Keep every earlier no-delete handle alive until the strict recheck ends.
+    // Keep every earlier no-delete handle alive until the recheck ends.
     let final_guards = check_path(path, true)?;
-    inspect_with_package_access(path, true, Some(OBJECT_AND_CONTAINER_INHERIT))
-        .map_err(|error| format!("安装目标 {}：{error}", path.display()))?;
     drop(final_guards);
     drop(guards);
     Ok(())
@@ -380,12 +241,12 @@ fn check_path(path: &Path, require_existing: bool) -> Result<(Vec<File>, Vec<Pat
     }
     let mut guards = Vec::new();
     for (index, ancestor) in existing.iter().enumerate() {
-        let strict = !missing && index + 1 == existing.len();
-        let (directory, guard) = inspect(ancestor, strict).map_err(|e| {
+        let target = !missing && index + 1 == existing.len();
+        let (directory, guard) = inspect(ancestor).map_err(|e| {
             format!(
-                "{}不安全：{}：{e}",
-                if strict {
-                    "已有安装目标"
+                "{} {}：{e}",
+                if target {
+                    "现有安装目标"
                 } else {
                     "安装路径祖先"
                 },
@@ -407,7 +268,7 @@ fn check_path(path: &Path, require_existing: bool) -> Result<(Vec<File>, Vec<Pat
                 if count > 4096 {
                     return Err("安装树过大，拒绝检查未知目录。".into());
                 }
-                let (directory, guard) = inspect(&entry.path(), true)
+                let (directory, guard) = inspect(&entry.path())
                     .map_err(|e| format!("{}：{e}", entry.path().display()))?;
                 guards.push(guard);
                 if directory {
@@ -790,21 +651,124 @@ mod tests {
         }
     }
 
-    fn check_sddl(sddl: &str, strict: bool) -> Result<(), String> {
-        check_sddl_with_package_access(sddl, strict, None)
+    /// Owner SID plus every DACL ACE of one object, read through its own handle.
+    /// Tests may request READ_CONTROL; the product never does after 0.5.22.
+    fn sd_text(path: &Path) -> String {
+        use windows::Win32::Security::Authorization::{GetSecurityInfo, SE_FILE_OBJECT};
+        use windows::Win32::Security::{
+            GetAce, ACL, DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION, PSID,
+        };
+        unsafe {
+            let file = OpenOptions::new()
+                .access_mode(0x0002_0000) // READ_CONTROL, test-only
+                .share_mode(3)
+                .custom_flags(0x0220_0000)
+                .open(path)
+                .unwrap();
+            let mut owner = PSID::default();
+            let mut acl: *mut ACL = std::ptr::null_mut();
+            let mut descriptor = PSECURITY_DESCRIPTOR::default();
+            GetSecurityInfo(
+                HANDLE(file.as_raw_handle()),
+                SE_FILE_OBJECT,
+                OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                Some(&mut owner),
+                None,
+                Some(&mut acl),
+                None,
+                Some(&mut descriptor),
+            )
+            .ok()
+            .unwrap();
+            let _allocation = LocalAllocation(descriptor.0);
+            let mut text = format!("owner={}", sid_text(owner));
+            if acl.is_null() {
+                return text + " dacl=null";
+            }
+            for index in 0..(*acl).AceCount {
+                let mut ace = std::ptr::null_mut();
+                GetAce(acl, u32::from(index), &mut ace).unwrap();
+                let header = std::slice::from_raw_parts(ace.cast::<u8>(), 4);
+                let mask = u32::from_ne_bytes(
+                    std::slice::from_raw_parts(ace.cast::<u8>().add(4), 4)
+                        .try_into()
+                        .unwrap(),
+                );
+                let sid = sid_text(PSID(ace.cast::<u8>().add(8).cast()));
+                text.push_str(&format!(
+                    " | ace{index} type={} flags={} mask={mask:#010x} {sid}",
+                    header[0], header[1]
+                ));
+            }
+            text
+        }
     }
 
-    fn check_sddl_with_package_access(
-        sddl: &str,
-        strict: bool,
-        required_package_flags: Option<u8>,
-    ) -> Result<(), String> {
-        use windows::Win32::Foundation::BOOL;
-        use windows::Win32::Security::Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW;
-        use windows::Win32::Security::{GetSecurityDescriptorDacl, GetSecurityDescriptorOwner};
+    fn sid_text(sid: windows::Win32::Security::PSID) -> String {
+        use windows::core::PWSTR;
+        use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
+        use windows::Win32::Security::IsValidSid;
         unsafe {
+            assert!(IsValidSid(sid).as_bool());
+            let mut encoded = PWSTR::null();
+            ConvertSidToStringSidW(sid, &mut encoded).unwrap();
+            let _allocation = LocalAllocation(encoded.0.cast());
+            encoded.to_string().unwrap()
+        }
+    }
+
+    /// Explicit opt-in real filesystem fixtures for the 0.5.22 free-path
+    /// contract. The runner supplies this Thread's scratch; there is no global
+    /// temporary directory fallback. Each fixture owns one newly created child.
+    struct InstallPathFixture {
+        root: PathBuf,
+    }
+
+    impl InstallPathFixture {
+        fn new() -> Self {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            require_non_elevated()
+                .expect("隔离安装路径测试必须非提升运行；提升令牌已在 I/O 前拒绝");
+            let scratch = PathBuf::from(
+                std::env::var_os("FLOWER_INSTALL_PATH_TEST_SCRATCH")
+                    .expect("请显式指定本 Thread 的 scratch；没有全局临时目录回退"),
+            );
+            assert!(scratch.is_absolute(), "scratch 必须为绝对路径");
+            assert_eq!(scratch.file_name(), Some(OsStr::new("scratch")));
+            let root = scratch.join(format!(
+                "install-path-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir(&root).expect("无法独占创建测试目录");
+            Self { root }
+        }
+
+        fn target(&self) -> PathBuf {
+            self.root.join("Flower")
+        }
+    }
+
+    impl Drop for InstallPathFixture {
+        fn drop(&mut self) {
+            // Only this test's own tree: plain directories and inert files.
+            if let Err(error) = fs::remove_dir_all(&self.root) {
+                eprintln!("保留本次测试目录 {}：{error}", self.root.display());
+            }
+        }
+    }
+
+    #[test]
+    fn install_directory_creation_descriptor_is_protected_and_inheritable() {
+        use windows::Win32::Foundation::BOOL;
+        use windows::Win32::Security::{
+            GetAce, GetSecurityDescriptorControl, GetSecurityDescriptorDacl,
+            GetSecurityDescriptorOwner, ACL, PSID, SE_DACL_PROTECTED,
+        };
+        unsafe {
+            let input = wide(OsStr::new(INSTALL_DIRECTORY_SDDL));
             let mut descriptor = PSECURITY_DESCRIPTOR::default();
-            let input = wide(OsStr::new(sddl));
             ConvertStringSecurityDescriptorToSecurityDescriptorW(
                 PCWSTR(input.as_ptr()),
                 1,
@@ -816,84 +780,98 @@ mod tests {
             let mut owner = PSID::default();
             let mut defaulted = BOOL::default();
             let mut present = BOOL::default();
-            let mut acl = std::ptr::null_mut();
+            let mut acl: *mut ACL = std::ptr::null_mut();
             GetSecurityDescriptorOwner(descriptor, &mut owner, &mut defaulted).unwrap();
             GetSecurityDescriptorDacl(descriptor, &mut present, &mut acl, &mut defaulted).unwrap();
-            if sddl == INSTALL_DIRECTORY_SDDL {
-                use windows::Win32::Security::{GetSecurityDescriptorControl, SE_DACL_PROTECTED};
-                let mut control = 0u16;
-                let mut revision = 0u32;
-                GetSecurityDescriptorControl(descriptor, &mut control, &mut revision).unwrap();
-                assert_ne!(control & SE_DACL_PROTECTED.0, 0);
-                assert_eq!(sid_string(owner).unwrap(), ADMINS);
-                assert!(present.as_bool());
-                assert_eq!((*acl).AceCount, 5);
-                for index in 0..5 {
-                    let mut ace = std::ptr::null_mut();
-                    GetAce(acl, index, &mut ace).unwrap();
-                    let header = std::slice::from_raw_parts(ace.cast::<u8>(), 4);
-                    assert_eq!(header[0], 0); // allow
-                    assert_eq!(header[1], 3); // object + container inheritance
+            let mut control = 0u16;
+            let mut revision = 0u32;
+            GetSecurityDescriptorControl(descriptor, &mut control, &mut revision).unwrap();
+            assert!(present.as_bool());
+            assert_ne!(control & SE_DACL_PROTECTED.0, 0, "创建描述符必须禁止继承");
+            assert_eq!(sid_text(owner), "S-1-5-32-544");
+            assert_eq!((*acl).AceCount, 5);
+            let mut packages = 0;
+            for index in 0..5 {
+                let mut ace = std::ptr::null_mut();
+                GetAce(acl, index, &mut ace).unwrap();
+                let header = std::slice::from_raw_parts(ace.cast::<u8>(), 4);
+                assert_eq!(header[0], 0, "allow ACE");
+                assert_eq!(header[1], 3, "object + container inheritance");
+                let sid = sid_text(PSID(ace.cast::<u8>().add(8).cast()));
+                if sid == "S-1-15-2-1" || sid == "S-1-15-2-2" {
+                    packages += 1;
                 }
             }
-            inspect_acl(owner, acl, strict, false, required_package_flags)
+            // "AC" expands to S-1-15-2-1, and S-1-15-2-2 is granted explicitly.
+            assert_eq!(packages, 2, "新建目录仍授予应用容器读/执行");
         }
     }
 
     #[test]
-    fn native_descriptors_are_fail_closed_without_changing_filesystem_acl() {
-        assert!(check_sddl(INSTALL_DIRECTORY_SDDL, true).is_ok());
-        assert!(check_sddl("O:BAD:(A;;GW;;;BU)", false).is_ok());
-        assert!(check_sddl("O:BAD:(A;;GW;;;BU)", true).is_err());
-        assert!(check_sddl("O:BAD:(A;;FA;;;BA)(A;;FRFX;;;BU)", true).is_ok());
-        assert!(check_sddl("O:SYD:", true).is_ok()); // empty DACL
-        assert!(check_sddl("O:BAD:NO_ACCESS_CONTROL", true).is_err());
-        assert!(check_sddl("O:BUD:(A;;FA;;;BA)", true).is_err()); // untrusted owner
-        assert!(check_sddl("O:BAD:(A;;FW;;;AU)", true).is_err());
-        assert!(check_sddl("O:BAD:(D;;FA;;;AU)(A;;FA;;;AU)", true).is_err());
-        assert!(check_sddl("O:BAD:(A;OICIIO;FA;;;CO)(A;;FA;;;BA)", true).is_ok());
-        assert!(check_sddl("O:BAD:(A;OICIIO;FA;;;AU)", true).is_err());
-        assert!(check_sddl("O:BAD:(A;OICIIO;FA;;;AU)", false).is_ok());
-        // FILE_DELETE_CHILD (SDDL "DC" is a directory-service right, not this bit).
-        assert!(check_sddl("O:BAD:(A;;0x40;;;AU)", false).is_err());
-        // Object ACEs are intentionally outside this conservative policy.
-        assert!(check_sddl(
-            "O:BAD:(OA;;FA;00112233-4455-6677-8899-aabbccddeeff;;BA)",
-            true
-        )
-        .is_err());
-    }
-
-    #[test]
-    fn app_container_access_requires_both_groups_and_never_allows_mutation() {
-        let directory = Some(OBJECT_AND_CONTAINER_INHERIT);
-        let image = Some(0);
-        assert!(check_sddl_with_package_access(INSTALL_DIRECTORY_SDDL, true, directory).is_ok());
-
-        let old_install = "O:BAD:P(A;OICI;FA;;;BA)(A;OICI;GRGX;;;BU)";
-        assert!(
-            check_sddl(old_install, true).is_ok(),
-            "still safe to uninstall"
+    #[ignore = "requires non-elevated token and explicit Thread scratch"]
+    fn isolated_check_accepts_user_owned_writable_root_without_app_package_ace() {
+        let fixture = InstallPathFixture::new();
+        let target = fixture.target();
+        fs::create_dir(&target).unwrap();
+        let before = sd_text(&target);
+        let parent_before = sd_text(&fixture.root);
+        // Created by this ordinary user: not SYSTEM/Administrators owned and
+        // without any Windows app-container grant.
+        assert!(!before.starts_with("owner=S-1-5-32-544"), "{before}");
+        assert!(!before.starts_with("owner=S-1-5-18"), "{before}");
+        assert!(!before.contains("S-1-15-2-1"), "{before}");
+        assert!(!before.contains("S-1-15-2-2"), "{before}");
+        check_install_path(&target).expect("用户自有、可修改、无应用包 ACE 的目录必须通过");
+        assert_eq!(sd_text(&target), before, "check 不得改目标 ACL");
+        assert_eq!(
+            sd_text(&fixture.root),
+            parent_before,
+            "check 不得改祖先 ACL"
         );
-        assert!(check_sddl_with_package_access(old_install, true, directory).is_err());
-        let one_level_only = "O:BAD:(A;OICINP;FRFX;;;AC)(A;OICI;FRFX;;;S-1-15-2-2)";
-        assert!(check_sddl_with_package_access(one_level_only, true, directory).is_err());
+    }
 
-        // The inherited DLL ACEs usually carry mapped file rights rather than GR/GX.
-        let inherited_image = "O:BAD:(A;ID;FRFX;;;AC)(A;ID;FRFX;;;S-1-15-2-2)";
-        assert!(check_sddl_with_package_access(inherited_image, true, image).is_ok());
-        assert!(check_sddl_with_package_access(inherited_image, true, directory).is_err());
-        for invalid in [
-            "O:BAD:(A;;FRFX;;;AC)",
-            "O:BAD:(A;;FRFX;;;AC)(A;;FR;;;S-1-15-2-2)",
-            "O:BAD:(A;OICIIO;FRFX;;;AC)(A;;FRFX;;;S-1-15-2-2)",
-            "O:BAD:(A;;FRFWFX;;;AC)(A;;FRFX;;;S-1-15-2-2)",
-        ] {
-            assert!(
-                check_sddl_with_package_access(invalid, true, image).is_err(),
-                "{invalid}"
-            );
-        }
+    #[test]
+    #[ignore = "requires non-elevated token and explicit Thread scratch"]
+    fn isolated_check_rejects_existing_regular_file_and_still_allows_missing_root() {
+        let fixture = InstallPathFixture::new();
+        let target = fixture.target();
+        fs::create_dir(&target).unwrap();
+        let file = target.join("not-a-directory.txt");
+        fs::write(&file, b"inert fixture").unwrap();
+        let error = check_install_path(&file).unwrap_err();
+        assert!(error.contains("不是目录"), "{error}");
+        // A missing root is still inspected only up to its existing ancestors.
+        assert!(check_install_path(&target.join("new").join("deeper")).is_ok());
+    }
+
+    #[test]
+    #[ignore = "requires non-elevated token and explicit Thread scratch"]
+    fn isolated_prepare_leaves_existing_directory_security_untouched() {
+        let fixture = InstallPathFixture::new();
+        let target = fixture.target();
+        fs::create_dir(&target).unwrap();
+        let before = sd_text(&target);
+        let parent_before = sd_text(&fixture.root);
+        prepare_install_path(&target).expect("已存在的完整目录无需创建");
+        assert_eq!(sd_text(&target), before, "prepare 不得改已有目录 ACL");
+        assert_eq!(
+            sd_text(&fixture.root),
+            parent_before,
+            "prepare 不得改祖先 ACL"
+        );
+    }
+
+    #[test]
+    #[ignore = "requires non-elevated token and explicit Thread scratch"]
+    fn isolated_prepare_missing_component_fails_loudly_without_leftovers() {
+        let fixture = InstallPathFixture::new();
+        let target = fixture.target();
+        // The creation descriptor names an Administrators owner, which an
+        // ordinary token cannot set: the real failure must surface.
+        let error = prepare_install_path(&target)
+            .expect_err("非提升令牌不能把新目录 owner 设为管理员，必须如实失败");
+        assert!(!error.is_empty());
+        assert!(!target.exists(), "失败时不得留下半成品目录：{error}");
     }
 
     #[test]
@@ -1006,45 +984,5 @@ mod tests {
         ] {
             assert!(validate_spelling(p).is_err(), "{p}");
         }
-    }
-
-    #[test]
-    fn acl_policy_rejects_untrusted_writes_and_ancestor_replacement() {
-        for mask in [
-            2, 4, 0x10, 0x40, 0x100, 0x10000, 0x40000, 0x80000, 0x40000000, 0x10000000,
-        ] {
-            assert!(!allow_is_safe("S-1-5-11", mask, 0, true));
-            assert!(allow_is_safe(ADMINS, mask, 0, true));
-        }
-        assert!(allow_is_safe("S-1-5-11", 0x1200a9, 0, true)); // read/execute
-        assert!(allow_is_safe("S-1-5-11", 4, 0, false)); // root may create new dirs
-        for mask in [2, 4, 0x10, 0x100, 0x40000000] {
-            assert!(allow_is_safe("S-1-5-11", mask, 0, false));
-            assert!(!allow_is_safe("S-1-5-11", mask, 0, true));
-        }
-        for mask in [0x40, 0x10000, 0x40000, 0x80000, 0x10000000, 0x02000000] {
-            assert!(!allow_is_safe("S-1-5-11", mask, 0, false));
-            assert!(!allow_is_safe("S-1-5-11", mask, 0, true));
-        }
-        assert!(!allow_is_safe("S-1-5-11", 0x40, 0, false)); // not replace children
-        assert!(allow_is_safe("S-1-5-11", 0x1f01ff, INHERIT_ONLY, false));
-        assert!(!allow_is_safe("S-1-5-11", 0x1f01ff, INHERIT_ONLY, true));
-        assert!(allow_is_safe(CREATOR_OWNER, 0x1f01ff, INHERIT_ONLY, true));
-        assert!(!allow_is_safe(CREATOR_OWNER, 0x1f01ff, 0, true));
-    }
-
-    #[test]
-    fn volume_root_delete_is_not_a_child_replacement_right() {
-        let users = "S-1-5-11";
-        // Typical data-volume root: Modify without FILE_DELETE_CHILD.
-        assert!(path_allow_is_safe(users, 0x1301bf, 0, false, true));
-        assert!(!path_allow_is_safe(users, 0x1301bf, 0, false, false));
-        assert!(!path_allow_is_safe(users, 0x1301bf, 0, true, true));
-        for mask in [0x40, 0x40000, 0x80000, 0x10000000, 0x02000000] {
-            assert!(!path_allow_is_safe(users, mask, 0, false, true));
-        }
-        assert!(Path::new(r"D:\").parent().is_none());
-        assert!(Path::new(r"D:\").has_root());
-        assert!(Path::new(r"D:\Apps").parent().is_some());
     }
 }
