@@ -352,7 +352,8 @@ mod windows_exports {
         pending_lexicon: Option<String>,
         context_generation: Rc<Cell<u64>>,
         _thread_events: Option<ThreadEvents>,
-        _key_trace: Option<KeyTraceEvents>,
+        _keyboard_events: Option<KeyboardEvents>,
+        observed_key: Option<ObservedPhysicalKey>,
         /// Activation snapshot; script override is never written to disk.
         settings: Settings,
         lexicon: Lexicon,
@@ -2783,6 +2784,16 @@ mod windows_exports {
                 binding,
                 active.settings.writing_shortcuts,
             );
+            if active.shift.context_generation != active.context_generation.get()
+                || active
+                    .shift
+                    .pressed
+                    .is_some_and(|(_, old_context, old_epoch)| {
+                        old_context != key || old_epoch != epoch
+                    })
+            {
+                active.shift.pressed = None;
+            }
             let was_pressed = active.shift.pressed.is_some();
             active.shift.down(
                 shift_identity(wparam.0, lparam),
@@ -2816,82 +2827,7 @@ mod windows_exports {
         Ok(())
     }
 
-    #[implement(windows::Win32::UI::TextServices::ITfKeyTraceEventSink)]
-    struct PhysicalKeyObserver {
-        shared: std::rc::Weak<RefCell<Option<Activation>>>,
-        token: ActivationToken,
-        owner: ThreadId,
-        _registration: ObjectRegistration,
-    }
-
-    impl PhysicalKeyObserver {
-        fn target(&self) -> Option<(SharedActivation, Option<ITfContext>)> {
-            if self.owner != std::thread::current().id() {
-                return None;
-            }
-            let shared = self.shared.upgrade()?;
-            let manager = {
-                let state = shared.try_borrow().ok()?;
-                let active = state.as_ref().filter(|a| {
-                    a.token == self.token && a.owner_thread == self.owner && !a.processing
-                })?;
-                active.thread_manager.clone()
-            };
-            let context = unsafe { manager.GetFocus().and_then(|doc| doc.GetTop()) }.ok();
-            Some((shared, context))
-        }
-    }
-
-    impl windows::Win32::UI::TextServices::ITfKeyTraceEventSink_Impl for PhysicalKeyObserver_Impl {
-        fn OnKeyTraceDown(&self, wparam: WPARAM, lparam: LPARAM) -> Result<()> {
-            if let Some((shared, context)) = self.get_impl().target() {
-                observe_key_down(&shared, context.as_ref(), wparam, lparam)?;
-            }
-            Ok(())
-        }
-        fn OnKeyTraceUp(&self, wparam: WPARAM, lparam: LPARAM) -> Result<()> {
-            if let Some((shared, context)) = self.get_impl().target() {
-                let _ = observe_key_up(&shared, context.as_ref(), wparam, lparam)?;
-            }
-            Ok(())
-        }
-    }
-
-    struct KeyTraceEvents {
-        source: windows::Win32::UI::TextServices::ITfSource,
-        cookie: u32,
-        #[cfg(test)]
-        sink: windows::Win32::UI::TextServices::ITfKeyTraceEventSink,
-    }
-    impl KeyTraceEvents {
-        fn subscribe(
-            manager: &ITfThreadMgr,
-            shared: &SharedActivation,
-            token: ActivationToken,
-        ) -> Result<Self> {
-            use windows::Win32::UI::TextServices::ITfKeyTraceEventSink;
-            let source: windows::Win32::UI::TextServices::ITfSource = manager.cast()?;
-            let sink: ITfKeyTraceEventSink = PhysicalKeyObserver {
-                shared: Rc::downgrade(shared),
-                token,
-                owner: std::thread::current().id(),
-                _registration: ObjectRegistration::new(),
-            }
-            .into();
-            let cookie = unsafe { source.AdviseSink(&ITfKeyTraceEventSink::IID, &sink) }?;
-            Ok(Self {
-                source,
-                cookie,
-                #[cfg(test)]
-                sink,
-            })
-        }
-    }
-    impl Drop for KeyTraceEvents {
-        fn drop(&mut self) {
-            let _ = unsafe { self.source.UnadviseSink(self.cookie) };
-        }
-    }
+    include!("keyboard_observer.rs");
 
     fn map_key_event(wparam: WPARAM) -> Option<KeyEvent> {
         let modifiers = Modifiers {
@@ -5120,10 +5056,9 @@ mod windows_exports {
             if let Err(error) = popup.set_settings_action_sink(Some(settings_sink)) {
                 return Err(popup_activation_hresult(&error).into());
             }
-            let key_trace =
-                KeyTraceEvents::subscribe(thread_manager, &self.get_impl().activation, token);
-            record_result(Stage::AdviseKeyTrace, &key_trace);
-            let key_trace = key_trace?;
+            let keyboard_events = KeyboardEvents::subscribe(&self.get_impl().activation, token);
+            record_result(Stage::ObserveKeyboard, &keyboard_events);
+            let keyboard_events = keyboard_events?;
             if !register_thread_popup(token, popup) {
                 return Err(E_UNEXPECTED.into());
             }
@@ -5157,7 +5092,8 @@ mod windows_exports {
                         pending_lexicon: Some(pending_lexicon),
                         context_generation: Rc::clone(&context_generation),
                         _thread_events: Some(thread_events),
-                        _key_trace: Some(key_trace),
+                        _keyboard_events: Some(keyboard_events),
+                        observed_key: None,
                         settings,
                         lexicon,
                         rankings,
@@ -5601,6 +5537,7 @@ mod windows_exports {
                 };
                 activation.as_mut().and_then(|active| {
                     active.focus_epoch = active.focus_epoch.wrapping_add(1);
+                    active.observed_key = None;
                     if let Some(ai) = active.ai.as_mut() {
                         ai.invalidate();
                     }
@@ -5651,7 +5588,7 @@ mod windows_exports {
             &self,
             context: Option<&ITfContext>,
             wparam: WPARAM,
-            _lparam: LPARAM,
+            lparam: LPARAM,
         ) -> Result<BOOL> {
             record(Stage::TestKeyDown, S_OK);
             if !self.get_impl().owns_current_thread() {
@@ -5665,6 +5602,15 @@ mod windows_exports {
                 record(Stage::TestKeyFocus, S_FALSE);
                 return Ok(FALSE);
             };
+            if needs_physical_key_callback(
+                &self.get_impl().activation,
+                Some(context),
+                wparam,
+                lparam,
+                false,
+            ) {
+                return Ok(TRUE);
+            }
             if current_writing_shortcut(&self.get_impl().activation, wparam.0).is_some() {
                 return Ok(TRUE);
             }
@@ -5733,11 +5679,22 @@ mod windows_exports {
             }
         }
 
-        fn OnTestKeyUp(&self, _: Option<&ITfContext>, _: WPARAM, _: LPARAM) -> Result<BOOL> {
+        fn OnTestKeyUp(
+            &self,
+            context: Option<&ITfContext>,
+            wparam: WPARAM,
+            lparam: LPARAM,
+        ) -> Result<BOOL> {
             if !self.get_impl().owns_current_thread() {
                 return Err(E_UNEXPECTED.into());
             }
-            Ok(FALSE)
+            Ok(BOOL::from(needs_physical_key_callback(
+                &self.get_impl().activation,
+                context,
+                wparam,
+                lparam,
+                true,
+            )))
         }
 
         fn OnKeyDown(
@@ -5763,11 +5720,20 @@ mod windows_exports {
                     if let Some(active) = state.as_mut() {
                         active.writing_gesture = WritingGesture::default();
                         active.shift.pressed = None;
+                        active.observed_key = None;
                     }
                 }
                 return Ok(FALSE);
             };
             let shift = shift_identity(wparam.0, lparam);
+            let _ = observe_physical_key(
+                &self.get_impl().activation,
+                Some(context),
+                wparam,
+                lparam,
+                false,
+                PhysicalKeySource::Tsf,
+            )?;
             record(Stage::KeyModeQuery, S_OK);
             let Some((epoch, english)) = self.key_mode(context) else {
                 record(Stage::KeyFocus, S_FALSE);
@@ -5856,10 +5822,23 @@ mod windows_exports {
             self.apply_engine_key(context, Some(event))
         }
 
-        fn OnKeyUp(&self, _: Option<&ITfContext>, _: WPARAM, _: LPARAM) -> Result<BOOL> {
+        fn OnKeyUp(
+            &self,
+            context: Option<&ITfContext>,
+            wparam: WPARAM,
+            lparam: LPARAM,
+        ) -> Result<BOOL> {
             if !self.get_impl().owns_current_thread() {
                 return Err(E_UNEXPECTED.into());
             }
+            let _ = observe_physical_key(
+                &self.get_impl().activation,
+                context,
+                wparam,
+                lparam,
+                true,
+                PhysicalKeySource::Tsf,
+            )?;
             Ok(FALSE)
         }
 
@@ -6701,7 +6680,7 @@ mod windows_exports {
                     let _keys = LocalKeyboard::set(mods);
                     let held = shared.borrow().as_ref().unwrap().writing_gesture.held;
                     for _ in 0..3 {
-                        assert!(!unsafe {
+                        assert!(unsafe {
                             sink.OnTestKeyDown(&host.context, WPARAM(vk), LPARAM(0))
                         }
                         .unwrap()
@@ -6775,12 +6754,15 @@ mod windows_exports {
                     let _keys = LocalKeyboard::set(mods);
                     if cancel != 4 {
                         let held = shared.borrow().as_ref().unwrap().writing_gesture.held;
+                        let predicted =
+                            unsafe { sink.OnTestKeyUp(&host.context, WPARAM(vk), LPARAM(0)) }
+                                .unwrap();
                         for _ in 0..3 {
-                            assert!(!unsafe {
-                                sink.OnTestKeyUp(&host.context, WPARAM(vk), LPARAM(0))
-                            }
-                            .unwrap()
-                            .as_bool());
+                            assert_eq!(
+                                unsafe { sink.OnTestKeyUp(&host.context, WPARAM(vk), LPARAM(0)) }
+                                    .unwrap(),
+                                predicted
+                            );
                         }
                         assert_eq!(shared.borrow().as_ref().unwrap().writing_gesture.held, held);
                     }
@@ -7999,7 +7981,8 @@ mod windows_exports {
                 pending_lexicon: None,
                 context_generation: Rc::new(Cell::new(0)),
                 _thread_events: None,
-                _key_trace: None,
+                _keyboard_events: None,
+                observed_key: None,
                 settings: fixture_settings,
                 lexicon: Lexicon::from_tsv("ni\t你\t100\nhao\t好\t100\nni'hao\t你好\t200").unwrap(),
                 rankings: Arc::new(Vec::new()),
@@ -9822,6 +9805,8 @@ mod windows_exports {
 
         #[test]
         fn native_scope_commit_publishes_rankings_and_worker() {
+            // Keep the scope/commit fixture in the current builtin homophone band.
+            // HUIYI's 会议/回忆 pair is independently covered by the numeric feedback test.
             use crate::engine::{Key, PinyinSession};
             use windows::core::w;
             use windows::Win32::UI::Input::KeyboardAndMouse::{GetFocus, SetFocus};
@@ -9971,7 +9956,8 @@ mod windows_exports {
                     pending_lexicon: None,
                     context_generation: Rc::new(Cell::new(0)),
                     _thread_events: None,
-                    _key_trace: None,
+                    _keyboard_events: None,
+                    observed_key: None,
                     settings: Settings {
                         ai_correction_enabled: index < 19,
                         ai_undeclared_scope_compatibility: !matches!(index, 21 | 22),
@@ -9995,7 +9981,7 @@ mod windows_exports {
                     ai_unavailable: AiStatus::Unavailable,
                 });
                 let sink: ITfKeyEventSink = service.cast().unwrap();
-                for key in b"WENTI" {
+                for key in b"HUIYI" {
                     send_key(&sink, &host.context, *key);
                 }
                 send_key(&sink, &host.context, 0x1B);
@@ -10007,7 +9993,7 @@ mod windows_exports {
                     .rankings
                     .is_empty());
                 assert_eq!(read_document(&host, None), "");
-                for key in b"WENTI" {
+                for key in b"HUIYI" {
                     send_key(&sink, &host.context, *key);
                 }
                 // An actual TSF write with no valid edit cookie must fail and
@@ -10135,7 +10121,7 @@ mod windows_exports {
                         }
                     }
                 }
-                assert_eq!(read_document(&host, None), "文体");
+                assert_eq!(read_document(&host, None), "回忆");
                 assert!(calls.get() > 0);
                 let orders = implementation
                     .activation
@@ -10146,19 +10132,19 @@ mod windows_exports {
                     .clone();
                 assert_eq!(!orders.is_empty(), allowed, "scope case {index}");
                 if allowed {
-                    assert_eq!(orders[0].candidates[0].text, "文体");
-                    assert_eq!(orders[0].candidates[0].pinyin, "wen'ti");
+                    assert_eq!(orders[0].candidates[0].text, "回忆");
+                    assert_eq!(orders[0].candidates[0].pinyin, "hui'yi");
                     assert_eq!(orders[0].candidates[0].consumed, 5);
                 }
-                for key in b"WENTI " {
+                for key in b"HUIYI " {
                     send_key(&sink, &host.context, *key);
                 }
                 assert_eq!(
                     read_document(&host, None),
                     if allowed {
-                        "文体文体"
+                        "回忆回忆"
                     } else {
-                        "文体问题"
+                        "回忆会议"
                     },
                     "only a safe successful selection may gain the independent recent preference"
                 );
@@ -10179,7 +10165,7 @@ mod windows_exports {
                     fresh_document.Push(&fresh).unwrap();
                     host.manager.SetFocus(&fresh_document).unwrap();
                 }
-                for key in b"WENTI" {
+                for key in b"HUIYI" {
                     send_key(&sink, &fresh, *key);
                 }
                 {
@@ -10187,7 +10173,7 @@ mod windows_exports {
                     let entry = &state.as_ref().unwrap().contexts[&context_key(&fresh)];
                     assert_eq!(
                         entry.popup_model.snapshot().unwrap().candidates[0].text,
-                        if allowed { "文体" } else { "问题" },
+                        if allowed { "回忆" } else { "会议" },
                     );
                 }
                 send_key(&sink, &fresh, 0x1B);
@@ -10207,20 +10193,20 @@ mod windows_exports {
                 assert_eq!(persisted.selection_sequence, if allowed { 2 } else { 0 });
                 assert_eq!(persisted.learned.len(), if allowed { 1 } else { 0 });
                 if allowed {
-                    assert!(persisted.learned.iter().any(|word| word.pinyin == "wen'ti"
-                        && word.text == "文体"
+                    assert!(persisted.learned.iter().any(|word| word.pinyin == "hui'yi"
+                        && word.text == "回忆"
                         && word.count == 2));
-                    assert_eq!(persisted.rankings[0].candidates[0].text, "文体");
+                    assert_eq!(persisted.rankings[0].candidates[0].text, "回忆");
                     let mut restarted =
                         PinyinSession::from_lexicon(Lexicon::builtin().unwrap(), 9).unwrap();
                     restarted.set_ranking_snapshot(Arc::new(persisted.ranking_snapshot()));
                     restarted.set_ranking_orders(Arc::new(persisted.rankings));
-                    for letter in "wenti".chars() {
+                    for letter in "huiyi".chars() {
                         restarted
                             .process_key(KeyEvent::plain(Key::Char(letter)))
                             .unwrap();
                     }
-                    assert_eq!(restarted.candidates_on_current_page()[0].text, "文体");
+                    assert_eq!(restarted.candidates_on_current_page()[0].text, "回忆");
                 }
                 COMPAT_VIEW.with(|v| v.set(Default::default()));
                 let _ = unsafe { SetFocus(previous) };
@@ -10368,7 +10354,8 @@ mod windows_exports {
                     pending_lexicon: None,
                     context_generation: Rc::new(Cell::new(0)),
                     _thread_events: None,
-                    _key_trace: None,
+                    _keyboard_events: None,
+                    observed_key: None,
                     settings: Settings {
                         ai_correction_enabled: false,
                         ai_undeclared_scope_compatibility: compat,
@@ -10976,7 +10963,8 @@ mod windows_exports {
                 pending_lexicon: None,
                 context_generation: generation,
                 _thread_events: Some(events),
-                _key_trace: None,
+                _keyboard_events: None,
+                observed_key: None,
                 settings: Settings::default(),
                 lexicon: Lexicon::from_tsv("jin'tian'xin'qing\t今天新情\t100").unwrap(),
                 rankings: Arc::new(Vec::new()),
@@ -12197,9 +12185,9 @@ mod windows_exports {
                         .snapshot()
                         .unwrap()
                         .clone();
-                    // Combined local ranking retains 悬在 and now prefers 哪.
+                    // Spoken ranking retains 悬在 and now prefers 那.
                     // The positive response repairs only the edited first syllable.
-                    assert_eq!(snapshot.candidates[0].text, "悬在在哪里上班");
+                    assert_eq!(snapshot.candidates[0].text, "悬在在那里上班");
                     (active.token, active.owner_thread, snapshot)
                 };
                 struct PopupGuard(ActivationToken, ThreadId);
@@ -12241,17 +12229,17 @@ mod windows_exports {
                         let requests = capture.requests.borrow();
                         assert_eq!(requests.len(), 1);
                         let request = &requests[0];
-                        assert_eq!(request.text, "悬在在哪里上班");
+                        assert_eq!(request.text, "悬在在那里上班");
                         assert_eq!(request.raw, "xuanzaizainalishangban");
                         assert_eq!(request.reading, "xuan'zai'zai'na'li'shang'ban");
                         *capture.response.borrow_mut() = Some(Response {
                             id: request.id,
                             corrected: Some(
                                 if accepted {
-                                    "现在在哪里上班"
-                                } else {
-                                    // A valid first repair cannot authorize an unrelated 哪→那.
                                     "现在在那里上班"
+                                } else {
+                                    // A valid first repair cannot authorize an unrelated 那→哪.
+                                    "现在在哪里上班"
                                 }
                                 .into(),
                             ),
@@ -12290,7 +12278,7 @@ mod windows_exports {
                         .unwrap();
                     assert_eq!(snapshot.candidates[0], original.candidates[0]);
                     if accepted {
-                        assert_eq!(snapshot.candidates[1].text, "现在在哪里上班");
+                        assert_eq!(snapshot.candidates[1].text, "现在在那里上班");
                         assert!(snapshot.candidates[1].is_ai());
                         assert_eq!(ai_status(active), AiStatus::Suggested);
                     } else {
@@ -12300,7 +12288,7 @@ mod windows_exports {
                 }
                 if accepted {
                     send_key(&sink, &host.context, b'2');
-                    assert_eq!(read_document(&host, None), "现在在哪里上班");
+                    assert_eq!(read_document(&host, None), "现在在那里上班");
                 }
                 {
                     let state = shared.borrow();
@@ -12853,7 +12841,8 @@ mod windows_exports {
                 pending_lexicon: None,
                 context_generation: Rc::new(Cell::new(0)),
                 _thread_events: None,
-                _key_trace: None,
+                _keyboard_events: None,
+                observed_key: None,
                 settings: Settings::default(),
                 lexicon: Lexicon::from_tsv("ni\t你\t100\nhao\t好\t100\nni'hao\t你好\t200").unwrap(),
                 rankings: Arc::new(Vec::new()),
@@ -12939,12 +12928,12 @@ mod windows_exports {
                 .unwrap();
             send_key(&sink, &host.context, b'1' + partial as u8);
             assert_eq!(read_document(&host, None), "你hao");
-            assert!(!test_down(0xA0));
-            assert!(!test_down(0xA0)); // Prediction does not arm or toggle.
+            assert!(test_down(0xA0));
+            assert!(test_down(0xA0)); // Request observation without arming or toggling.
             assert!(!test_up());
             assert!(!down(0xA0));
-            assert!(!test_up());
-            assert!(!test_up()); // Prediction does not commit.
+            assert!(test_up());
+            assert!(test_up()); // Request the release callback without committing.
             assert_eq!(read_document(&host, None), "你hao");
             assert!(!implementation.activation.borrow().as_ref().unwrap().english);
             assert!(up());
@@ -12966,7 +12955,7 @@ mod windows_exports {
             assert!(!down(b'N' as usize)); // Host handles English; test never injects keys.
             assert_eq!(read_document(&host, None), "nihao");
             assert!(!down(0xA0));
-            assert!(!test_down(b'A' as usize)); // Route chord solely to disarm.
+            assert!(test_down(b'A' as usize)); // Observe cancellation; actual callback passes it through.
             assert!(!down(b'A' as usize));
             assert!(!up());
             assert!(implementation.activation.borrow().as_ref().unwrap().english);
@@ -13124,7 +13113,8 @@ mod windows_exports {
                 pending_lexicon: None,
                 context_generation: Rc::new(Cell::new(0)),
                 _thread_events: None,
-                _key_trace: None,
+                _keyboard_events: None,
+                observed_key: None,
                 settings: Settings::default(),
                 lexicon: Lexicon::builtin().unwrap(),
                 rankings: Arc::new(Vec::new()),

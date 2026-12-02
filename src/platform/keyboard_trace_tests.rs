@@ -1,19 +1,38 @@
-// Included in native_tests. Only owned TSF documents and this thread's keyboard table.
+// Included in native_tests. Owned TSF documents, this thread's queue/keyboard table.
+
+fn remove_key_message(
+    message: u32,
+    vk: usize,
+    lparam: LPARAM,
+) -> windows::Win32::UI::WindowsAndMessaging::MSG {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        PeekMessageW, PostThreadMessageW, MSG, PM_REMOVE,
+    };
+    let thread = unsafe { windows::Win32::System::Threading::GetCurrentThreadId() };
+    unsafe { PostThreadMessageW(thread, message, WPARAM(vk), lparam) }.unwrap();
+    let mut removed = MSG::default();
+    assert!(unsafe { PeekMessageW(&mut removed, None, message, message, PM_REMOVE) }.as_bool());
+    // The observer must leave the host's native message untouched.
+    assert_eq!(removed.message, message);
+    assert_eq!(removed.wParam, WPARAM(vk));
+    assert_eq!(removed.lParam, lparam);
+    removed
+}
 
 struct RoutedKeys {
-    trace: KeyTraceEvents,
+    _events: KeyboardEvents,
     sink: ITfKeyEventSink,
     shared: SharedActivation,
 }
 impl RoutedKeys {
     fn new(
-        host: &NativeDocument,
+        _host: &NativeDocument,
         service: &ITfTextInputProcessor,
         shared: &SharedActivation,
     ) -> Self {
         let token = shared.borrow().as_ref().unwrap().token;
         Self {
-            trace: KeyTraceEvents::subscribe(&host.manager, shared, token).unwrap(),
+            _events: KeyboardEvents::subscribe(shared, token).unwrap(),
             sink: service.cast().unwrap(),
             shared: shared.clone(),
         }
@@ -29,7 +48,11 @@ impl RoutedKeys {
     }
     fn down(&self, context: &ITfContext, vk: usize, modifiers: Modifiers, caps: bool) -> bool {
         let _keyboard = Self::keyboard(modifiers, caps);
-        unsafe { self.trace.sink.OnKeyTraceDown(WPARAM(vk), LPARAM(0)) }.unwrap();
+        remove_key_message(
+            windows::Win32::UI::WindowsAndMessaging::WM_KEYDOWN,
+            vk,
+            LPARAM(0),
+        );
         let before = self
             .shared
             .borrow()
@@ -61,7 +84,11 @@ impl RoutedKeys {
     }
     fn up(&self, context: &ITfContext, vk: usize, modifiers: Modifiers, caps: bool) {
         let _keyboard = Self::keyboard(modifiers, caps);
-        unsafe { self.trace.sink.OnKeyTraceUp(WPARAM(vk), LPARAM(0)) }.unwrap();
+        remove_key_message(
+            windows::Win32::UI::WindowsAndMessaging::WM_KEYUP,
+            vk,
+            LPARAM(0),
+        );
         // An application must receive balanced native modifier releases.
         assert!(
             !unsafe { self.sink.OnTestKeyUp(context, WPARAM(vk), LPARAM(0)) }
@@ -176,6 +203,397 @@ fn native_trace_shift_uppercase_and_caps_restore_base_mode() {
 }
 
 #[test]
+fn native_tsf_direct_shift_switches_without_window_messages() {
+    unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }
+        .ok()
+        .unwrap();
+    let _apartment = Apartment;
+    let host = NativeDocument::new().unwrap();
+    let (service, shared) = basic_service(&host);
+    let sink: ITfKeyEventSink = service.cast().unwrap();
+    for (vk, scan, expected_english) in [(0x10, 0x2a, true), (0xa1, 0x36, false)] {
+        {
+            let _keyboard = RoutedKeys::keyboard(Modifiers::SHIFT, false);
+            let lp = LPARAM((scan << 16) | 1);
+            for _ in 0..3 {
+                assert!(
+                    unsafe { sink.OnTestKeyDown(&host.context, WPARAM(vk), lp) }
+                        .unwrap()
+                        .as_bool(),
+                    "a TSF-only Shift needs its actual callback"
+                );
+                assert!(shared.borrow().as_ref().unwrap().shift.pressed.is_none());
+                assert_eq!(shared.borrow().as_ref().unwrap().english, !expected_english);
+            }
+            assert!(!unsafe { sink.OnKeyDown(&host.context, WPARAM(vk), lp) }
+                .unwrap()
+                .as_bool());
+        }
+        {
+            let _keyboard = RoutedKeys::keyboard(Modifiers::NONE, false);
+            let lp = LPARAM(0xc0000001 | (scan << 16));
+            for _ in 0..3 {
+                assert!(unsafe { sink.OnTestKeyUp(&host.context, WPARAM(vk), lp) }
+                    .unwrap()
+                    .as_bool());
+                assert_eq!(shared.borrow().as_ref().unwrap().english, !expected_english);
+            }
+            assert!(!unsafe { sink.OnKeyUp(&host.context, WPARAM(vk), lp) }
+                .unwrap()
+                .as_bool());
+        }
+        assert_eq!(shared.borrow().as_ref().unwrap().english, expected_english);
+    }
+    assert_eq!(read_document(&host, None), "");
+}
+
+#[test]
+fn native_tsf_direct_chords_caps_and_focus_preserve_mode() {
+    unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }
+        .ok()
+        .unwrap();
+    let _apartment = Apartment;
+    let host = NativeDocument::new().unwrap();
+    let (service, shared) = basic_service(&host);
+    let sink: ITfKeyEventSink = service.cast().unwrap();
+    shared.borrow_mut().as_mut().unwrap().english = true;
+    let key = |down, vk, modifiers, caps, lp| {
+        let _keyboard = RoutedKeys::keyboard(modifiers, caps);
+        let predicted = if down {
+            unsafe { sink.OnTestKeyDown(&host.context, WPARAM(vk), LPARAM(lp)) }
+        } else {
+            unsafe { sink.OnTestKeyUp(&host.context, WPARAM(vk), LPARAM(lp)) }
+        }
+        .unwrap();
+        if !predicted.as_bool() {
+            return false;
+        }
+        if down {
+            unsafe { sink.OnKeyDown(&host.context, WPARAM(vk), LPARAM(lp)) }
+        } else {
+            unsafe { sink.OnKeyUp(&host.context, WPARAM(vk), LPARAM(lp)) }
+        }
+        .unwrap()
+        .as_bool()
+    };
+    // Native English Shift+letter must cancel the tap even when no WM_KEY exists.
+    assert!(!key(true, 0xa0, Modifiers::SHIFT, false, 0));
+    assert!(!key(true, b'A' as usize, Modifiers::SHIFT, false, 0));
+    assert!(!key(false, b'A' as usize, Modifiers::SHIFT, false, 0));
+    assert!(!key(false, 0xa0, Modifiers::NONE, false, 0));
+    assert!(shared.borrow().as_ref().unwrap().english);
+    let control_shift = Modifiers {
+        control: true,
+        ..Modifiers::SHIFT
+    };
+    for (down, vk, modifiers) in [
+        (true, 0xa2, Modifiers::CONTROL),
+        (true, 0xa0, control_shift),
+        (true, b'V' as usize, control_shift),
+        (false, b'V' as usize, control_shift),
+        (false, 0xa0, Modifiers::CONTROL),
+        (false, 0xa2, Modifiers::NONE),
+    ] {
+        assert!(!key(down, vk, modifiers, false, 0));
+    }
+    assert!(shared.borrow().as_ref().unwrap().english);
+    assert!(!key(true, 0x14, Modifiers::NONE, true, 0));
+    assert!(!key(true, 0xa0, Modifiers::SHIFT, true, 0));
+    assert!(!key(false, 0xa0, Modifiers::NONE, true, 0));
+    assert!(!key(true, 0x14, Modifiers::NONE, false, 0));
+    assert!(shared.borrow().as_ref().unwrap().english);
+    assert!(!key(true, 0xa0, Modifiers::SHIFT, false, 0));
+    unsafe { sink.OnSetFocus(FALSE) }.unwrap();
+    unsafe { sink.OnSetFocus(TRUE) }.unwrap();
+    assert!(!key(true, 0xa0, Modifiers::SHIFT, false, 1 << 30));
+    assert!(shared.borrow().as_ref().unwrap().shift.pressed.is_none());
+    assert!(!key(false, 0xa0, Modifiers::NONE, false, 0));
+    assert!(shared.borrow().as_ref().unwrap().english);
+    assert!(!key(true, 0xa0, Modifiers::SHIFT, false, 0));
+    assert!(!key(false, 0xa0, Modifiers::NONE, false, 0));
+    assert!(!shared.borrow().as_ref().unwrap().english);
+    assert!(!key(true, 0xa0, Modifiers::SHIFT, false, 0));
+    assert!(key(true, b'V' as usize, Modifiers::SHIFT, false, 0));
+    assert!(!key(false, b'V' as usize, Modifiers::SHIFT, false, 0));
+    assert!(!key(false, 0xa0, Modifiers::NONE, false, 0));
+    assert!(!shared.borrow().as_ref().unwrap().english);
+    assert_eq!(read_document(&host, None), "V");
+}
+
+#[test]
+fn native_tsf_and_message_observers_share_each_shift_once() {
+    unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }
+        .ok()
+        .unwrap();
+    let _apartment = Apartment;
+    let host = NativeDocument::new().unwrap();
+    let (service, shared) = basic_service(&host);
+    let keys = RoutedKeys::new(&host, &service, &shared);
+    use windows::Win32::UI::WindowsAndMessaging::{WM_KEYDOWN, WM_KEYUP};
+    for (tsf_first, expected_english) in [(false, true), (true, false)] {
+        {
+            let _keyboard = RoutedKeys::keyboard(Modifiers::SHIFT, false);
+            let lp = LPARAM(0x2a0001);
+            if !tsf_first {
+                remove_key_message(WM_KEYDOWN, 0x10, lp);
+            }
+            assert_eq!(
+                unsafe { keys.sink.OnTestKeyDown(&host.context, WPARAM(0x10), lp) }
+                    .unwrap()
+                    .as_bool(),
+                tsf_first
+            );
+            assert!(
+                !unsafe { keys.sink.OnKeyDown(&host.context, WPARAM(0x10), lp) }
+                    .unwrap()
+                    .as_bool()
+            );
+            if tsf_first {
+                remove_key_message(WM_KEYDOWN, 0x10, lp);
+            }
+            assert!(shared.borrow().as_ref().unwrap().shift.pressed.is_some());
+            assert_eq!(shared.borrow().as_ref().unwrap().english, !expected_english);
+        }
+        {
+            let _keyboard = RoutedKeys::keyboard(Modifiers::NONE, false);
+            let lp = LPARAM(0xc02a0001);
+            if !tsf_first {
+                remove_key_message(WM_KEYUP, 0x10, lp);
+            }
+            assert_eq!(
+                unsafe { keys.sink.OnTestKeyUp(&host.context, WPARAM(0x10), lp) }
+                    .unwrap()
+                    .as_bool(),
+                tsf_first
+            );
+            assert!(
+                !unsafe { keys.sink.OnKeyUp(&host.context, WPARAM(0x10), lp) }
+                    .unwrap()
+                    .as_bool()
+            );
+            if tsf_first {
+                remove_key_message(WM_KEYUP, 0x10, lp);
+            }
+        }
+        assert_eq!(shared.borrow().as_ref().unwrap().english, expected_english);
+        assert!(shared.borrow().as_ref().unwrap().shift.pressed.is_none());
+        assert_eq!(shared.borrow().as_ref().unwrap().writing_gesture.held, 0);
+    }
+}
+
+#[test]
+fn native_tsf_direct_shift_commits_raw_composition_without_learning() {
+    unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }
+        .ok()
+        .unwrap();
+    let _apartment = Apartment;
+    let host = NativeDocument::new().unwrap();
+    let (service, shared) = basic_service(&host);
+    let sink: ITfKeyEventSink = service.cast().unwrap();
+    {
+        let _keyboard = RoutedKeys::keyboard(Modifiers::NONE, false);
+        for vk in b"NI" {
+            assert!(
+                unsafe { sink.OnTestKeyDown(&host.context, WPARAM(*vk as usize), LPARAM(0)) }
+                    .unwrap()
+                    .as_bool()
+            );
+            assert!(
+                unsafe { sink.OnKeyDown(&host.context, WPARAM(*vk as usize), LPARAM(0)) }
+                    .unwrap()
+                    .as_bool()
+            );
+        }
+    }
+    {
+        let _keyboard = RoutedKeys::keyboard(Modifiers::SHIFT, false);
+        assert!(
+            unsafe { sink.OnTestKeyDown(&host.context, WPARAM(0xa0), LPARAM(0)) }
+                .unwrap()
+                .as_bool()
+        );
+        assert!(
+            !unsafe { sink.OnKeyDown(&host.context, WPARAM(0xa0), LPARAM(0)) }
+                .unwrap()
+                .as_bool()
+        );
+    }
+    {
+        let _keyboard = RoutedKeys::keyboard(Modifiers::NONE, false);
+        assert!(
+            unsafe { sink.OnTestKeyUp(&host.context, WPARAM(0xa0), LPARAM(0)) }
+                .unwrap()
+                .as_bool()
+        );
+        assert!(
+            !unsafe { sink.OnKeyUp(&host.context, WPARAM(0xa0), LPARAM(0)) }
+                .unwrap()
+                .as_bool()
+        );
+    }
+    assert!(shared.borrow().as_ref().unwrap().english);
+    assert_eq!(read_document(&host, None), "ni");
+    let state = shared.borrow();
+    let router = &state.as_ref().unwrap().contexts[&context_key(&host.context)].router;
+    assert!(!router.is_composing());
+    assert!(router.pending_learning().is_empty());
+    assert!(router.pending_promotions().is_empty());
+}
+
+#[test]
+fn native_tsf_direct_key_releases_expire_observation_history() {
+    unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }
+        .ok()
+        .unwrap();
+    let _apartment = Apartment;
+    let host = NativeDocument::new().unwrap();
+    let (service, shared) = basic_service(&host);
+    let sink: ITfKeyEventSink = service.cast().unwrap();
+    for caps in [true, false, true] {
+        let _keyboard = RoutedKeys::keyboard(Modifiers::NONE, caps);
+        assert!(
+            unsafe { sink.OnTestKeyDown(&host.context, WPARAM(0x14), LPARAM(0)) }
+                .unwrap()
+                .as_bool()
+        );
+        assert!(
+            !unsafe { sink.OnKeyDown(&host.context, WPARAM(0x14), LPARAM(0)) }
+                .unwrap()
+                .as_bool()
+        );
+        assert!(
+            unsafe { sink.OnTestKeyUp(&host.context, WPARAM(0x14), LPARAM(1 << 31)) }
+                .unwrap()
+                .as_bool()
+        );
+        assert!(
+            !unsafe { sink.OnKeyUp(&host.context, WPARAM(0x14), LPARAM(1 << 31)) }
+                .unwrap()
+                .as_bool()
+        );
+        assert!(!shared.borrow().as_ref().unwrap().english);
+    }
+    assert_eq!(read_document(&host, None), "");
+}
+
+#[test]
+fn native_tsf_direct_context_roundtrip_accepts_new_tap_but_not_repeat() {
+    unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }
+        .ok()
+        .unwrap();
+    let _apartment = Apartment;
+    for repeat in [false, true] {
+        let host = NativeDocument::new().unwrap();
+        let (service, shared) = basic_service(&host);
+        let sink: ITfKeyEventSink = service.cast().unwrap();
+        let generation = shared.borrow().as_ref().unwrap().context_generation.clone();
+        let _events = ThreadEvents::subscribe(&host.manager, generation.clone()).unwrap();
+        {
+            let _keyboard = RoutedKeys::keyboard(Modifiers::SHIFT, false);
+            assert!(
+                unsafe { sink.OnTestKeyDown(&host.context, WPARAM(0xa0), LPARAM(0)) }
+                    .unwrap()
+                    .as_bool()
+            );
+            assert!(
+                !unsafe { sink.OnKeyDown(&host.context, WPARAM(0xa0), LPARAM(0)) }
+                    .unwrap()
+                    .as_bool()
+            );
+        }
+        let before = generation.get();
+        let mut extra = None;
+        let mut cookie = 0;
+        unsafe {
+            host.document
+                .CreateContext(host.client, 0, None::<&IUnknown>, &mut extra, &mut cookie)
+                .unwrap();
+            host.document.Push(extra.as_ref().unwrap()).unwrap();
+            host.document.Pop(0).unwrap();
+        }
+        assert!(generation.get() > before);
+        assert_eq!(
+            focused_context_key(&host.manager),
+            Some(context_key(&host.context))
+        );
+        {
+            let _keyboard = RoutedKeys::keyboard(Modifiers::SHIFT, false);
+            let lp = LPARAM(if repeat { 1 << 30 } else { 0 });
+            assert!(
+                unsafe { sink.OnTestKeyDown(&host.context, WPARAM(0xa0), lp) }
+                    .unwrap()
+                    .as_bool()
+            );
+            assert!(!unsafe { sink.OnKeyDown(&host.context, WPARAM(0xa0), lp) }
+                .unwrap()
+                .as_bool());
+            assert_eq!(
+                shared.borrow().as_ref().unwrap().shift.pressed.is_some(),
+                !repeat
+            );
+        }
+        {
+            let _keyboard = RoutedKeys::keyboard(Modifiers::NONE, false);
+            assert!(
+                unsafe { sink.OnTestKeyUp(&host.context, WPARAM(0xa0), LPARAM(0)) }
+                    .unwrap()
+                    .as_bool()
+            );
+            assert!(
+                !unsafe { sink.OnKeyUp(&host.context, WPARAM(0xa0), LPARAM(0)) }
+                    .unwrap()
+                    .as_bool()
+            );
+        }
+        assert_eq!(shared.borrow().as_ref().unwrap().english, !repeat);
+    }
+}
+
+#[test]
+fn native_message_queue_standalone_shift_roundtrip() {
+    unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }
+        .ok()
+        .unwrap();
+    let _apartment = Apartment;
+    let host = NativeDocument::new().unwrap();
+    let (service, shared) = basic_service(&host);
+    let keys = RoutedKeys::new(&host, &service, &shared);
+    use windows::Win32::UI::WindowsAndMessaging::{
+        PeekMessageW, PostThreadMessageW, MSG, PM_NOREMOVE, PM_REMOVE, WM_KEYDOWN, WM_KEYUP,
+    };
+    let mut message = MSG::default();
+    let thread = unsafe { windows::Win32::System::Threading::GetCurrentThreadId() };
+    let _keyboard = RoutedKeys::keyboard(Modifiers::SHIFT, false);
+    unsafe { PostThreadMessageW(thread, WM_KEYDOWN, WPARAM(0x10), LPARAM(0x2a0001)) }.unwrap();
+    assert!(
+        unsafe { PeekMessageW(&mut message, None, WM_KEYDOWN, WM_KEYUP, PM_NOREMOVE) }.as_bool()
+    );
+    assert!(shared.borrow().as_ref().unwrap().shift.pressed.is_none());
+    assert!(unsafe { PeekMessageW(&mut message, None, WM_KEYDOWN, WM_KEYUP, PM_REMOVE) }.as_bool());
+    assert!(
+        shared.borrow().as_ref().unwrap().shift.pressed.is_some(),
+        "a removed Shift message must reach the gesture observer"
+    );
+    assert!(!unsafe {
+        keys.sink
+            .OnTestKeyDown(&host.context, message.wParam, message.lParam)
+    }
+    .unwrap()
+    .as_bool());
+    drop(_keyboard);
+    let _keyboard = RoutedKeys::keyboard(Modifiers::NONE, false);
+    unsafe { PostThreadMessageW(thread, WM_KEYUP, WPARAM(0x10), LPARAM(0xc02a0001)) }.unwrap();
+    assert!(unsafe { PeekMessageW(&mut message, None, WM_KEYDOWN, WM_KEYUP, PM_REMOVE) }.as_bool());
+    assert!(shared.borrow().as_ref().unwrap().english);
+    assert!(!unsafe {
+        keys.sink
+            .OnTestKeyUp(&host.context, message.wParam, message.lParam)
+    }
+    .unwrap()
+    .as_bool());
+}
+
+#[test]
 fn native_trace_standalone_shift_and_focus_invalidation() {
     unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }
         .ok()
@@ -209,14 +627,90 @@ fn native_trace_subscription_releases_observer_and_stale_token_is_inert() {
     let (_service, shared) = basic_service(&host);
     let token = shared.borrow().as_ref().unwrap().token;
     let before = OBJECT_COUNT.load(Ordering::SeqCst);
-    let trace = KeyTraceEvents::subscribe(&host.manager, &shared, token).unwrap();
-    assert_eq!(OBJECT_COUNT.load(Ordering::SeqCst), before + 1);
+    let events = KeyboardEvents::subscribe(&shared, token).unwrap();
+    assert_eq!(OBJECT_COUNT.load(Ordering::SeqCst), before + 2);
     shared.borrow_mut().as_mut().unwrap().token = next_activation_token();
     let _keyboard = RoutedKeys::keyboard(Modifiers::SHIFT, false);
-    unsafe { trace.sink.OnKeyTraceDown(WPARAM(0xa0), LPARAM(0)) }.unwrap();
+    remove_key_message(
+        windows::Win32::UI::WindowsAndMessaging::WM_KEYDOWN,
+        0xa0,
+        LPARAM(0),
+    );
     assert!(shared.borrow().as_ref().unwrap().shift.pressed.is_none());
-    drop(trace);
+    let current =
+        KeyboardEvents::subscribe(&shared, shared.borrow().as_ref().unwrap().token).unwrap();
+    remove_key_message(
+        windows::Win32::UI::WindowsAndMessaging::WM_KEYDOWN,
+        0xa0,
+        LPARAM(0),
+    );
+    assert!(shared.borrow().as_ref().unwrap().shift.pressed.is_some());
+    drop(events);
+    assert!(KEYBOARD_HOOK.with(|registry| registry.borrow().hook.is_some()));
+    drop(_keyboard);
+    let _keyboard = RoutedKeys::keyboard(Modifiers::NONE, false);
+    remove_key_message(
+        windows::Win32::UI::WindowsAndMessaging::WM_KEYUP,
+        0xa0,
+        LPARAM(0),
+    );
+    assert!(shared.borrow().as_ref().unwrap().english);
+    drop(current);
+    assert!(KEYBOARD_HOOK.with(|registry| registry.borrow().hook.is_none()));
     assert_eq!(OBJECT_COUNT.load(Ordering::SeqCst), before);
+}
+
+#[test]
+fn native_message_queue_right_shift_restores_mode_and_flushes_raw_spelling() {
+    unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }
+        .ok()
+        .unwrap();
+    let _apartment = Apartment;
+    let host = NativeDocument::new().unwrap();
+    let (service, shared) = basic_service(&host);
+    let keys = RoutedKeys::new(&host, &service, &shared);
+    for vk in b"NI" {
+        assert!(keys.down(&host.context, *vk as usize, Modifiers::NONE, false));
+    }
+    {
+        let _keyboard = RoutedKeys::keyboard(Modifiers::SHIFT, false);
+        remove_key_message(
+            windows::Win32::UI::WindowsAndMessaging::WM_KEYDOWN,
+            0x10,
+            LPARAM(0x360001),
+        );
+        // Repeated predictions cannot cancel or execute the physical gesture.
+        for _ in 0..3 {
+            assert!(!unsafe {
+                keys.sink
+                    .OnTestKeyDown(&host.context, WPARAM(0x10), LPARAM(0x360001))
+            }
+            .unwrap()
+            .as_bool());
+        }
+    }
+    {
+        let _keyboard = RoutedKeys::keyboard(Modifiers::NONE, false);
+        remove_key_message(
+            windows::Win32::UI::WindowsAndMessaging::WM_KEYUP,
+            0x10,
+            LPARAM(0xc0360001),
+        );
+    }
+    assert!(shared.borrow().as_ref().unwrap().english);
+    assert_eq!(read_document(&host, None), "ni");
+    let key = context_key(&host.context);
+    {
+        let state = shared.borrow();
+        let router = &state.as_ref().unwrap().contexts[&key].router;
+        assert!(!router.is_composing());
+        assert!(router.pending_learning().is_empty());
+    }
+    assert!(!keys.down(&host.context, 0xa1, Modifiers::SHIFT, false));
+    keys.up(&host.context, 0xa1, Modifiers::NONE, false);
+    assert!(!shared.borrow().as_ref().unwrap().english);
+    assert!(keys.down(&host.context, b'N' as usize, Modifiers::NONE, false));
+    assert_eq!(read_document(&host, None), "nin");
 }
 // Legacy low-level tests explicitly drive observation before their old direct
 // callbacks. Return value for release records the action, NOT native consumption.
@@ -227,7 +721,14 @@ unsafe fn legacy_trace_key_down(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> Result<BOOL> {
-    observe_key_down(shared, Some(context), wparam, lparam)?;
+    let _ = observe_physical_key(
+        shared,
+        Some(context),
+        wparam,
+        lparam,
+        false,
+        PhysicalKeySource::Message,
+    )?;
     sink.OnKeyDown(context, wparam, lparam)
 }
 unsafe fn legacy_trace_key_up(
@@ -237,7 +738,14 @@ unsafe fn legacy_trace_key_up(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> Result<BOOL> {
-    let action = observe_key_up(shared, Some(context), wparam, lparam)?;
+    let action = observe_physical_key(
+        shared,
+        Some(context),
+        wparam,
+        lparam,
+        true,
+        PhysicalKeySource::Message,
+    )?;
     assert!(!sink.OnKeyUp(context, wparam, lparam)?.as_bool());
     Ok(action)
 }

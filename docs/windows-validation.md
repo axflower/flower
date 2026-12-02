@@ -1,5 +1,39 @@
 # Flower Windows 验证记录
 
+## 0.5.24 开始菜单与直接 TSF 回调
+
+- 用户现场反馈 Edge 可切、开始菜单不可切。只读模块查询确认 SearchHost 与 Edge 均加载
+  `0.5.23-cb8b23dce473/flower.dll`，当前 COM 路径同版，排除简单的旧 DLL 路径解释。
+- 无 WM 消息的 `native_tsf_direct_shift_switches_without_window_messages` 在旧实现实际失败，
+  补齐两阶段 TSF 通路后通过。随后新增真实 context Push/Pop 和释放边界用例，初版分别失败，
+  清理旧手势及结束观察记录后均通过。共 6 项直接 TSF/双路用例通过，原消息队列回归保持。
+- 本轮完整库一轮 323 通过、2 项旧测试失败、44 忽略；两项失败都仍要求预测恒为 FALSE。
+  按新契约更新预测请求及重复查询纯度断言，保留实际透传、拼音提交、学习及失焦断言，
+  两项分别定向复验通过。有效覆盖为 325 项，不把重跑叠加计数；44 项未执行。
+  行为验证在版本提升前运行，同一按键实现随后用于 0.5.24 严格静态检查及正式构包。
+- 这验证原生接口通路，不等于真实开始菜单硬件验收。不自动安装、注册、结束 SearchHost
+  或修改用户配置；本版安装后须确认常驻搜索进程已加载新 DLL，再现场复测。
+
+## 0.5.23 Shift 消息队列回归
+
+- 当前观察契约见 `design/shift-message-observation-0.5.23.md`。生产采用当前线程
+  WH_GETMESSAGE，取代只依赖 TSF Trace 的通路；只有 HC_ACTION/PM_REMOVE 的按键消息
+  推进手势，保持原始 MSG 与修饰键透传，保留 token、焦点、上下文及重复检查。
+- `native_message_queue_standalone_shift_roundtrip` 在 0.5.22 旧实现中实际运行，
+  因“已取出的 Shift 消息未进入观察器”断言失败；换为线程消息观察后通过。
+  测试真实经过 PostThreadMessageW/PeekMessageW，包含 PM_NOREMOVE 不推进，
+  PM_REMOVE 建立手势、预测不接管 Shift 和松开切换。
+- 同组原生测试接入消息队列，覆盖组合键/英文符号透传、大写与 Caps 覆盖、失焦失效，
+  并补充右 Shift 双向切换、原始拼音完整提交、不残留学习，以及重叠订阅与解除后的 DLL 登记释放。
+- 此为隔离 TSF 文档及本线程队列验证，不注入全局键、不安装或注册，不代表故障机实际硬件输入验收。
+  未注册 TIP 的 AdviseKeyEventSink 返回 E_INVALIDARG 的早期探针不算行为复现；
+  单独的 Trace 计数为零也不等于故障机 Trace 未送达。
+- 全库验证须设置隔离的 `FLOWER_TEST_SCRATCH` 和 `FLOWER_WRITING_FIXTURE_DIR`。
+  同步两处旧词库夹具：AI 拼写样例按当前首选“悬在在那里上班”验证仅修正首音节，
+  额外“那→哪”仍拒绝；scope/提交用例采用已有独立数键反馈测试覆盖的“会议/回忆”同音对，
+  保留安全与敏感范围、失败提交、跨 context、Store 重载及学习计数的正负断言。
+  此处仅更新测试数据，不改变候选排序、学习或隐私门禁实现。
+
 ## 0.5.22 用户自行选择路径
 
 - 用户明确取消机器安装路径owner/DACL及应用包ACE准入，见

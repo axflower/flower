@@ -41,6 +41,15 @@ Shift+字母大写、中文状态的 Caps Lock 大写和英文符号输入。
 
 ## TSF 按键观察与落实
 
+0.5.24 以 [直接 TSF 兼容契约](shift-tsf-direct-routing-0.5.24.md) 补齐无窗口消息的宿主。
+必要预测可请求真实回调而不改状态，实际返回 FALSE 时仍透传；队列与 TSF 实际观察按身份去重。
+下方 0.5.23 的单来源约定不再限制兼容通路，组合键、焦点及预览无副作用要求继续生效。
+
+0.5.23 的生产物理观察机制由 [Shift 消息观察契约](shift-message-observation-0.5.23.md)
+取代下方 Trace 订阅及手动 Trace 路由约定。当前仅使用线程级 WH_GETMESSAGE，
+只在 PM_REMOVE 时推进；原生回归须从真实本线程消息队列进入，不能手动调用观察器代替。
+预测无副作用、修饰键透传及身份/焦点门禁继续生效。
+
 - 在线程管理器的 ITfSource 订阅 ITfKeyTraceEventSink，RAII 解除；
   sink 仅弱持有 activation，保存 token/owner thread 和 DLL登记，不形成COM环。
   激活时订阅失败则激活失败，不以错误预测吞键作为回退。

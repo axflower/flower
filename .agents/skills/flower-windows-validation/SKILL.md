@@ -5,6 +5,27 @@ description: 在 Flower 仓库执行 Windows x64 原生构建、ZIP 验证、COM
 
 # Flower Windows 验证
 
+## 0.5.24 直接 TSF 与消息队列兼容
+
+当 Edge 可切换而开始菜单搜索不可切换，先只读核对各宿主实际加载模块路径；不能仅因系统进程常驻便归因旧 DLL。当前契约见 `design/shift-tsf-direct-routing-0.5.24.md`：保留 WH_GETMESSAGE，并为未经过该队列的 ITfKeyEventSink 事件请求真实回调。微软 TestKeyDown/Up 示例会再次检查实际 KeyDown/Up 的 pfEaten；必要时预测 TRUE、实际 FALSE 是观察后透传，不能再把预测 TRUE 一概当吞键。预测仍不得更新模式、手势或文档。
+
+去重记录绑定 activation/context/focus epoch/context generation、按键身份、方向及 repeat；跳过跨来源的同一次实际观察，不能让 TSF 自己留下的戳压掉下一次真实 Down。应观察需要结束的 Up 边界；新按下前先清理旧 context/epoch/generation 的 Shift，随后仍用 bit 30 防止失焦后的 repeat 重新起手。无 WM 的 TSF 两阶段、真实消息队列、两路先后次序都要验证，尤其英文 Shift+字母取消、Ctrl 组合、拼音提交和预测重复。
+
+本节取代 0.5.23 下文“只能有一条生产观察来源”的旧约定。接口回归不等于 SearchHost 实机硬件验收；键态快照仍按原规则处理，不把失败或缺证据解释成无其它按键。常驻 SearchHost 升级后需确认新模块已加载，不自动结束进程、安装注册或改用户配置。
+
+## 默认原生测试准备
+
+运行默认 Windows 全库测试前，将 `FLOWER_TEST_SCRATCH` 设为本 Thread scratch 下已创建的独占绝对目录，并将 `FLOWER_WRITING_FIXTURE_DIR` 指向该隔离目录；部分默认 UIElement、写作和学习用例会明确要求这些前置条件。测试不得回退真实用户设置或词典，默认 ignored 也不能算通过。完整 Cargo 编译可能先生成大词库索引，长命令使用工具托管 background+足够的总 deadline，依靠原始 taskId 收终态，不用未确认成功的分离进程和缺失完成标记代替命令证据。
+
+## 0.5.23 Shift 消息观察
+
+单独 Shift 失效须区分手势判断和操作系统接线。当前生产机制为线程限定 WH_GETMESSAGE，见 `design/shift-message-observation-0.5.23.md`；下方历史 Trace 唯一入口或为接收修饰键而预测 TRUE 的方案不再是当前约定。GetMsgProc 的回调 wParam 表示 PM_REMOVE/PM_NOREMOVE，MSG.wParam 才是虚拟键，不能混淆；仅 HC_ACTION/PM_REMOVE 推进，不对消息预览做行为，不改 MSG，始终 CallNextHookEx。
+
+回归由本线程 PostThreadMessage/PeekMessage 驱动真实生产观察器，覆盖左右 Shift、双向模式、组词原拼音提交、不学习、组合/Caps/失焦，以及重叠激活 token、解除观察器和 DLL 登记回落。手动调用观察函数仅证明状态机；未注册 TIP 的 AdviseKeyEventSink E_INVALIDARG 不算行为失败或成功，消息队列通过也不冒充故障机硬件验收。
+
+只保留一条生产物理观察通路，避免 Trace 与消息钩子重复 down 取消手势。注册表借用必须在 COM/编辑/嵌套消息泵前释放，回调和析构用 try_with 避免 TLS 析构 panic；release panic=abort 不能依赖 catch_unwind 保证宿主存活。钩子和在途观察器都要保留 DLL 登记，解除失败不能释放仍可能被系统回调的代码。
+
+
 ## 0.5.22 用户自选路径决定
 
 用户明确取消机器安装目录及父目录的owner/DACL、应用包ACE准入限制，当前契约为 `design/user-selected-install-path-0.5.22.md`。下方历史“受信owner、不可写祖先、ACL安全检查失败”的机器安装约定不再阻止新策略；个人数据、命名管道、隐私scope、PE/摘要和注册归属门禁保持。不要只删安装目录页检查却让注册image、设置启动、AI helper或卸载重用旧ACL门禁。
