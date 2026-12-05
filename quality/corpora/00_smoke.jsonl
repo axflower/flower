@@ -1,0 +1,5 @@
+# Harness smoke scenarios. They prove the simulated host, the personal
+# dictionary round trip, and the metric probes before the real suites run.
+{"id":"smoke.hermetic.commit","suite":"smoke","title":"A hermetic dictionary commits the intended word","profile":{"lexicon":{"kind":"tsv","data":"ni\t你\t100\nhao\t好\t100\nni'hao\t你好\t1000\nshi\t是\t900\nshi\t时\t800"}},"steps":[{"op":"type","text":"nihao"},{"op":"expect","top1":"你好","composing":true},{"op":"probe","gold":"你好"},{"op":"key","name":"space"},{"op":"expect","doc":"你好","composing":false}]}
+{"id":"smoke.builtin.greeting","suite":"smoke","title":"The built-in dictionary offers an everyday greeting","steps":[{"op":"type","text":"nihao"},{"op":"probe","gold":"你好"},{"op":"expect","contains_anywhere":"你好"}]}
+{"id":"smoke.learning.restart","suite":"smoke","title":"A chosen word is learned and survives a restart","profile":{"lexicon":{"kind":"tsv","data":"shi\t是\t900\nshi\t时\t800\nshi\t十\t700"}},"steps":[{"op":"type","text":"shi"},{"op":"expect","top1":"是"},{"op":"pick","n":2},{"op":"expect","doc":"时"},{"op":"restart"},{"op":"type","text":"shi"},{"op":"probe","gold":"时"},{"op":"expect","contains_anywhere":"时"}]}
