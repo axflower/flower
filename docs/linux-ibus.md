@@ -11,7 +11,7 @@ Ubuntu 的 GNOME 桌面可通过 IBus 把 Flower 添加为输入源。Flower 不
 在下载目录运行：
 
 ```sh
-sudo apt install ./flower-ibus_0.5.24_amd64.deb
+sudo apt install ./flower-ibus_0.5.25_amd64.deb
 ```
 
 `amd64` 对应 Intel/AMD 64 位。安装完成后注销并重新登录，再打开

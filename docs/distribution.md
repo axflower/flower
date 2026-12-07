@@ -1,8 +1,15 @@
 # Flower Windows x64 分发与使用
 
-Flower 支持 Windows 10/11 x64。当前版本为 0.5.24，提供完整离线 EXE
+Flower 支持 Windows 10/11 x64。当前版本为 0.5.25，提供完整离线 EXE
 测试安装器与 ZIP 包；下文安装示例使用本版本文件名。
 测试包尚未签名，校验哈希不等于验证发布者身份。不支持 x86 或 ARM64 宿主。
+
+## 0.5.25 词库升级
+
+- 词库依赖升级到 `flower-dict` 固定提交 `1c575d04f9205a8739e3fc149e7e68bc5f8fac1c`：
+  新增项目人工近年网络与日常词组表（MIT，1,288 个词对）和 rime-ice 来源表（GPL-3.0-only）。
+  既有扩充词目的 `NOASSERTION` 状态与“仅本地测试”限制不变；组包会随包发出 GPL-3.0 正文与来源通知。
+- 排序变化与两处已知行为变化（个人选词需重复选择、个别错字组合结果变化）见 `docs/dictionary-crate.md`。
 
 ## 0.5.24 开始菜单的 Shift 兼容
 
@@ -272,7 +279,7 @@ Flower 支持 Windows 10/11 x64。当前版本为 0.5.24，提供完整离线 EX
 
 1. 校验下载文件旁的 `.sha256`。例如：
    ```powershell
-    Get-FileHash .\flower-0.5.24-windows-x64-setup.exe -Algorithm SHA256
+    Get-FileHash .\flower-0.5.25-windows-x64-setup.exe -Algorithm SHA256
    ```
 2. EXE 安装器请求管理员权限，仅进行机器级安装与注册，不更改默认输入法。
 3. 在普通用户桌面从开始菜单运行“启动 Flower”，再按 `Win + Space`
