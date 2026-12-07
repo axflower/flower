@@ -33,7 +33,8 @@ EXPECTED_ROOT_LICENSE = "MIT OR Apache-2.0"
 EXPECTED_DLL_EXPORTS = frozenset({"DllGetClassObject", "DllCanUnloadNow"})
 SAFE_FILE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+-]{0,127}\Z")
 SUPPORTED_LICENSE_IDS = frozenset(
-    {"MIT", "Apache-2.0", "Unlicense", "Unicode-3.0", "ISC", "CC-BY-SA-4.0", "Zlib", "0BSD"}
+    {"MIT", "Apache-2.0", "Unlicense", "Unicode-3.0", "ISC", "CC-BY-SA-4.0", "Zlib", "0BSD",
+     "GPL-3.0-only"}
 )
 LICENSE_FILE_PREFIXES = (
     "LICENSE",
@@ -408,6 +409,10 @@ def _classify_license_text(name: str, text: str, *, raw: bytes | None = None) ->
         "f7db81051789b729fea528a63ec4c938fdcb93d9d61d97dc8cc2e9df6d47f2a1",
     }:
         classes.add("Unicode-3.0")
+    if digest == "3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986":
+        classes.add("GPL-3.0-only")
+    if "GNU GENERAL PUBLIC LICENSE" in text.upper() and "VERSION 3" in text.upper():
+        classes.add("GPL-3.0-only")
     if (
         "UNLICENSE" in upper_name
         or "FREE AND UNENCUMBERED SOFTWARE RELEASED INTO THE PUBLIC DOMAIN"
@@ -517,18 +522,36 @@ def _license_files_for_package(package: dict) -> list[Path]:
             )
         candidates.add(declared)
 
+    if _is_dictionary_package(package):
+        for relative in DICTIONARY_EXTRA_LICENSES:
+            extra = (package_dir / relative).resolve()
+            try:
+                extra.relative_to(package_dir)
+            except ValueError as error:
+                raise PackagingError(
+                    f"字典来源许可路径越出包目录：{relative}"
+                ) from error
+            if not extra.is_file():
+                raise PackagingError(f"字典缺少来源许可正文：{relative}")
+            candidates.add(extra)
+
     return sorted(candidates, key=lambda path: (path.name.casefold(), path.name))
 
 
-DICTIONARY_SOURCE = "git+https://github.com/axflower/flower-dict.git?branch=main#d01e9ac5f6309e05344017ebce4680cf537854a9"
-DICTIONARY_NOTICE_SHA256 = "689de482c01fb308d0f04b9accc6875452070e2f645907f94f82609d35c82447"
+DICTIONARY_SOURCE = "git+https://github.com/axflower/flower-dict.git?branch=main#1c575d04f9205a8739e3fc149e7e68bc5f8fac1c"
+DICTIONARY_NOTICE_SHA256 = "22f5c9cf352cf02cfd573a73ea266aa54bf1c92224168d6135392a75ecaaf5fb"
+DICTIONARY_NOTICE_SIZE = 3116
+DICTIONARY_EXTRA_LICENSES = (
+    "data/pinyin/sources/rime_ice/LICENSE",
+    "data/pinyin/rime_ice/NOTICE.md",
+)
 MAX_PAYLOAD = 512 * 1024 * 1024
 MAX_TOTAL_PAYLOAD = 1024 * 1024 * 1024
 VOCABULARY_PREFIX = "data/pinyin/vocabulary/"
 VOCABULARY_IDENTITIES = {
-    "expanded.tsv": (59302671, "12669ecc1bda04813d5fdb9bd8196972ccbdca022f1b03050e217ae477043c34"),
-    "catalog.tsv": (31158596, "17a0aceedb52fbf2c671073178ba91befdb21927a3309d33f90f6c0f04220e9b"),
-    "coverage.json": (2900, "e9b410e6751f39d69720d67b73e9acf24962ac658e7d219db57c4fe7fc5f9b12"),
+    "expanded.tsv": (59317314, "92296efb1ba49aa1f3ae69b41c9a9e344ebebf203096d78fb1100e5fa16742cc"),
+    "catalog.tsv": (31165828, "d05de8db6f0a5cd798a29d8e5d7a02a782f18fea0444e5bf6738d3ec72d3562e"),
+    "coverage.json": (2900, "43ede374c66243cd4220afe7825a6e6d6f834226ac05b5026ad4ca218e23505b"),
     "unresolved.txt": (225804, "c3b1dfce035f061f4a8d7c93e8c582e31f4d537fbbbbf99d79dc2acc40ff8ac0"),
 }
 VOCABULARY_FILES = frozenset(VOCABULARY_PREFIX + name for name in VOCABULARY_IDENTITIES)
@@ -646,9 +669,9 @@ def _verify_vocabulary_payload(payload: Mapping[str, bytes]) -> dict:
             raise PackagingError(f"扩充词库可信长度或摘要不匹配：{path}")
         files[path] = {"size": size, "sha256": digest}
     return {
-        "files": files, "unique_entries": 2168043, "default_pinyin_pairs": 2088650,
-        "automatic_pronunciations": 1887541, "unresolved_entries": 45313,
-        "non_pinyin_entries": 42662, "existing_pronunciation_entries": 192527,
+        "files": files, "unique_entries": 2168595, "default_pinyin_pairs": 2112575,
+        "automatic_pronunciations": 1888092, "unresolved_entries": 45313,
+        "non_pinyin_entries": 42663, "existing_pronunciation_entries": 192527,
         "automatic_pronunciations_manually_reviewed": False,
         "license_status": "NOASSERTION", "distribution_status": "local-test-only",
     }
@@ -657,6 +680,12 @@ def _verify_vocabulary_payload(payload: Mapping[str, bytes]) -> dict:
 def _vocabulary_bundle(root: Path) -> tuple[dict[str, bytes], dict]:
     payload = {path: _read_bytes(root / path, "扩充词库") for path in sorted(VOCABULARY_FILES)}
     return payload, _verify_vocabulary_payload(payload)
+
+
+def _is_dictionary_package(package: dict) -> bool:
+    return (package.get("name"), package.get("version"), package.get("source")) == (
+        "flower-dict", "0.2.0", DICTIONARY_SOURCE
+    )
 
 
 def _file_license_dictionary(package: dict) -> bool:
@@ -676,7 +705,7 @@ def _file_license_dictionary(package: dict) -> bool:
     if path.resolve() != root / "NOTICE.md":
         raise PackagingError("字典许可声明必须解析为包根 NOTICE.md")
     data = _read_bytes(path, "字典 NOTICE.md")
-    if len(data) != 2370 or _sha256(data) != DICTIONARY_NOTICE_SHA256:
+    if len(data) != DICTIONARY_NOTICE_SIZE or _sha256(data) != DICTIONARY_NOTICE_SHA256:
         raise PackagingError("字典 NOTICE.md 长度或可信摘要不匹配")
     return True
 
@@ -694,7 +723,7 @@ def _dependency_license_bundle(
         label = f"依赖 {name} {version}"
         expression = package.get("license")
         file_license = _file_license_dictionary(package)
-        terms = ({"MIT", "Unicode-3.0", "CC-BY-SA-4.0"} if file_license
+        terms = ({"MIT", "Unicode-3.0", "CC-BY-SA-4.0", "GPL-3.0-only"} if file_license
                  else _license_expression_terms(expression, label))
         files = _license_files_for_package(package)
         if not files:
@@ -1297,8 +1326,9 @@ def _notices_text(
             [
                 f"### {dependency['name']} {dependency['version']}",
                 "",
-                (f"- 文件许可：`{dependency['license_file']}`；NOASSERTION；"
-                 "新增数据再分发条件未核定，仅本地测试。"
+                (f"- 文件许可：`{dependency['license_file']}`；分层数据许可："
+                 "MIT、Unicode-3.0、CC-BY-SA-4.0、GPL-3.0-only；"
+                 "扩充词目数据再分发条件未核定（NOASSERTION），仅本地测试。"
                  if dependency.get("license_status") == "NOASSERTION"
                  else f"- SPDX 标识：`{dependency['spdx']}`"),
                 f"- 来源：`{dependency['source']}`",

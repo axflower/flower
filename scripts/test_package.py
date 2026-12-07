@@ -1645,7 +1645,7 @@ class ExpandedVocabularyTests(unittest.TestCase):
     def test_real_bundle_and_fixed_record(self):
         payload, record = flower_package._vocabulary_bundle(dictionary_root())
         self.assertEqual(set(payload), flower_package.VOCABULARY_FILES)
-        self.assertEqual(record["unique_entries"], 2168043)
+        self.assertEqual(record["unique_entries"], 2168595)
         self.assertFalse(record["automatic_pronunciations_manually_reviewed"])
         for path in payload:
             broken = dict(payload)
@@ -1672,7 +1672,10 @@ class ExpandedVocabularyTests(unittest.TestCase):
                            ("license_file", "../NOTICE.md")):
             with self.subTest(key=key, value=value), self.assertRaises(flower_package.PackagingError):
                 flower_package._dependency_license_bundle([{**package, key: value}])
-        with mock.patch.object(flower_package, "_read_bytes", return_value=b"x" * 2370):
+        with mock.patch.object(
+            flower_package, "_read_bytes",
+            return_value=b"x" * flower_package.DICTIONARY_NOTICE_SIZE,
+        ):
             with self.assertRaises(flower_package.PackagingError):
                 flower_package._dependency_license_bundle([package])
 

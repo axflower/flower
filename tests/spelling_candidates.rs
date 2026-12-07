@@ -29,7 +29,7 @@ fn guided_builtin_user_examples_and_old_positives() {
             "学鄂如逆水行舟",
             "xue'e'ru'ni'shui'xing'zhou",
             "学如逆水行舟",
-            6, // The expanded 0.2.0 dictionary changes the bounded candidate order.
+            5, // The expanded 0.2.0 dictionary with rime-ice changes the bounded order.
         ),
         ("xuexo", "学校哦", "xue'xiao'o", "学习", 1),
         (

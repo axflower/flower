@@ -6,11 +6,13 @@
 ## 字典身份与许可
 
 当前字典为 `flower-dict 0.2.0`，Cargo source 必须精确为
-`git+https://github.com/axflower/flower-dict.git?branch=main#d01e9ac5f6309e05344017ebce4680cf537854a9`。
+`git+https://github.com/axflower/flower-dict.git?branch=main#1c575d04f9205a8739e3fc149e7e68bc5f8fac1c`。
 该包使用 `license-file = "NOTICE.md"` 而非 SPDX 表达式。仅对此精确身份，
-允许缺失 SPDX；声明路径须解析为包根 NOTICE.md，正文须为 2370 字节且 SHA256
-为 `689de482c01fb308d0f04b9accc6875452070e2f645907f94f82609d35c82447`。
-继续校验并附带 MIT、Unicode-3.0、CC-BY-SA-4.0、pypinyin MIT 的完整正文；
+允许缺失 SPDX；声明路径须解析为包根 NOTICE.md，正文须为 3116 字节且 SHA256
+为 `22f5c9cf352cf02cfd573a73ea266aa54bf1c92224168d6135392a75ecaaf5fb`。
+继续校验并附带 MIT、Unicode-3.0、CC-BY-SA-4.0、GPL-3.0-only、pypinyin MIT 的完整正文；
+GPL-3.0 正文与来源通知固定取自字典内 `data/pinyin/sources/rime_ice/LICENSE` 与
+`data/pinyin/rime_ice/NOTICE.md`，缺失即失败关闭；
 其余依赖仍要求受支持的 SPDX 与对应完整正文，不能泛化接受任意 license-file。
 
 manifest 保留真实 `spdx: null`，另记 `license_file: "NOTICE.md"`、
@@ -26,14 +28,14 @@ manifest 保留真实 `spdx: null`，另记 `license_file: "NOTICE.md"`、
 
 | data/pinyin/vocabulary/ 下文件 | 字节 | SHA256 |
 | --- | ---: | --- |
-| expanded.tsv | 59302671 | 12669ecc1bda04813d5fdb9bd8196972ccbdca022f1b03050e217ae477043c34 |
-| catalog.tsv | 31158596 | 17a0aceedb52fbf2c671073178ba91befdb21927a3309d33f90f6c0f04220e9b |
-| coverage.json | 2900 | e9b410e6751f39d69720d67b73e9acf24962ac658e7d219db57c4fe7fc5f9b12 |
+| expanded.tsv | 59317314 | 92296efb1ba49aa1f3ae69b41c9a9e344ebebf203096d78fb1100e5fa16742cc |
+| catalog.tsv | 31165828 | d05de8db6f0a5cd798a29d8e5d7a02a782f18fea0444e5bf6738d3ec72d3562e |
+| coverage.json | 2900 | 43ede374c66243cd4220afe7825a6e6d6f834226ac05b5026ad4ca218e23505b |
 | unresolved.txt | 225804 | c3b1dfce035f061f4a8d7c93e8c582e31f4d537fbbbbf99d79dc2acc40ff8ac0 |
 
-manifest 新增 `expanded_vocabulary`，记录上述固定文件身份及 2168043 个不同词目、
-2088650 个默认拼音词对、1887541 个自动读音、45313 个待补音、
-42662 个非拼音文本、192527 个既有读音词目；
+manifest 新增 `expanded_vocabulary`，记录上述固定文件身份及 2168595 个不同词目、
+2112575 个默认拼音词对、1888092 个自动读音、45313 个待补音、
+42663 个非拼音文本、192527 个既有读音词目；
 标明自动读音未经逐词人工核对、许可 NOASSERTION 和仅本地测试状态。
 安装器将记录与可信资产验证结果精确比较，缺失或篡改失败关闭。
 0.4.21 以前不强制新增记录；如果旧包携带扩充资产也必须完整验证。

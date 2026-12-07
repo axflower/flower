@@ -93,11 +93,12 @@ fn core_mixed_ranks_are_measured_not_assumed_first() {
     let lexicon = Lexicon::builtin().unwrap();
     let mut measurements = Vec::new();
     for (raw, text, reading, rank) in [
-        // Measured with the full 0.2.0 dictionary and simplified projection;
+        // Measured with the full 0.2.0 dictionary (including the rime-ice source
+        // table and the project-authored recent phrases) and simplified projection;
         // These are the pre-quota ranks, not an assumption every gold is first.
         ("zheshism", "这是什么", "zhe'shi'shen'me", 1),
         ("zhesm", "这什么", "zhe'shen'me", 4),
-        ("shenmeys", "什么意思", "shen'me'yi'si", 2),
+        ("shenmeys", "什么意思", "shen'me'yi'si", 1),
         ("womensr", "我们输入", "wo'men'shu'ru", 4),
         ("weixinxx", "微信消息", "wei'xin'xiao'xi", 2),
     ] {

@@ -21,7 +21,8 @@ fn spelling_suggestions_keep_original_first_and_commit_without_learning() {
         ("xuanzaizainalishangban", "现在在那里上班"),
         ("xainzaizainalishangban", "现在在哪里上班"),
         ("xianzaizainalishangbn", "现在在哪里上班"),
-        ("xianzaizainalishangbann", "现在在那里上班"),
+        // rime-ice 权重让这一输入的组合改用"哪"，可修复目标随之调整。
+        ("xianzaizainalishangbann", "现在在哪里上班"),
     ] {
         let mut router = typed(raw);
         let input = router.ai_input().unwrap();

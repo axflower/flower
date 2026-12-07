@@ -718,7 +718,9 @@ python scripts/package.py --ai-assets "<固定完整AI资产目录>" --output-di
 python scripts/installer.py --package "<新ZIP路径>" --output-dir "<新输出目录>"
 ```
 
-公开字词数据来自GitHub上的`flower-dict 0.2.0`，Cargo.lock已固定实际提交`d01e9ac5f6309e05344017ebce4680cf537854a9`，不在Flower仓库重复维护；来源验收见`docs/dictionary-crate.md`。
+公开字词数据来自GitHub上的`flower-dict 0.2.0`，Cargo.lock已固定实际提交`1c575d04f9205a8739e3fc149e7e68bc5f8fac1c`，不在Flower仓库重复维护；来源验收见`docs/dictionary-crate.md`。
+该提交新增项目人工词组表（MIT）和rime-ice来源表（GPL-3.0-only）；组包会把GPL-3.0正文与rime-ice通知随包发出，
+既有扩充词目的`NOASSERTION`状态与"仅本地测试"限制不变。
 组包通过Cargo metadata的直接依赖package ID找到实际manifest目录，支持registry及明确的开发path，
 不会扫描缓存、猜兄弟目录或在缺依赖时回退旧数据树。`Cargo.lock`和原数据可信摘要仍须匹配。
 公开原料、重建和词库生成测试位于独立的`flower-dict`仓库；

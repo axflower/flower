@@ -158,22 +158,33 @@ fn a_common_collocation_keeps_its_homophone_and_respects_personal_selection() {
     let mut session = compose(&data);
     let candidates = session.candidates_on_current_page();
     assert_eq!(candidates[0].text, "靠后");
-    let exam = candidates
-        .iter()
-        .position(|candidate| candidate.text == "考后" && candidate.comment == "kao'hou")
+    // rime-ice 给出"靠后"203、"考后"21 的来源权重后，一次选择不再足以翻盘；
+    // 个人选词仍然有效，但需要重复选择才能压过更高的来源权重。
+    let mut rounds = 0;
+    loop {
+        let mut session = compose(&data);
+        let exam = session
+            .candidates_on_current_page()
+            .iter()
+            .position(|candidate| candidate.text == "考后" && candidate.comment == "kao'hou")
+            .expect("考后 must stay reachable");
+        assert_eq!(
+            session.select_candidate(exam).unwrap().commit.as_deref(),
+            Some("考后")
+        );
+        data.remember_commit(
+            session.pending_promotions(),
+            session.pending_phrase_learning(),
+            session.pending_learning(),
+            "",
+        )
         .unwrap();
-    assert_eq!(
-        session.select_candidate(exam).unwrap().commit.as_deref(),
-        Some("考后")
-    );
-    data.remember_commit(
-        session.pending_promotions(),
-        session.pending_phrase_learning(),
-        session.pending_learning(),
-        "",
-    )
-    .unwrap();
-    assert_eq!(compose(&data).candidates_on_current_page()[0].text, "考后");
+        rounds += 1;
+        if compose(&data).candidates_on_current_page()[0].text == "考后" {
+            break;
+        }
+        assert!(rounds < 24, "个人选词应在有限次重复后压过来源权重");
+    }
 }
 
 #[test]
@@ -530,11 +541,12 @@ fn builtin_same_reading_preserves_context_with_independent_recent_preference() {
     };
     assert_eq!(
         compose(&data, "").candidates_on_current_page()[0].text,
-        "影射"
+        "映射",
+        "rime-ice 权重让映射成为该读音的来源词频首选"
     );
     assert_eq!(
         compose(&data, "函数").candidates_on_current_page()[0].text,
-        "影射",
+        "映射",
         "before personal context evidence, the builtin frequency winner is unchanged"
     );
     for _ in 0..32 {
@@ -590,7 +602,7 @@ fn builtin_same_reading_preserves_context_with_independent_recent_preference() {
     without_links.recent_words.clear();
     assert_eq!(
         compose(&without_links, "函数").candidates_on_current_page()[0].text,
-        "影射",
+        "映射",
         "equal word counts and public prior alone still fall back to source frequency"
     );
     assert_eq!(

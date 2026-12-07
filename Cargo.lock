@@ -89,7 +89,7 @@ dependencies = [
 [[package]]
 name = "flower-dict"
 version = "0.2.0"
-source = "git+https://github.com/axflower/flower-dict.git?branch=main#d01e9ac5f6309e05344017ebce4680cf537854a9"
+source = "git+https://github.com/axflower/flower-dict.git?branch=main#1c575d04f9205a8739e3fc149e7e68bc5f8fac1c"
 
 [[package]]
 name = "generic-array"
