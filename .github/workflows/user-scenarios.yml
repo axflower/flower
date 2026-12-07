@@ -1,0 +1,87 @@
+name: User scenarios
+
+on:
+  workflow_dispatch:
+  pull_request:
+  push:
+    branches:
+      - main
+  schedule:
+    - cron: "0 18 * * *"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: user-scenarios-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  scenarios:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    env:
+      FLOWER_QUALITY_SCRATCH: ${{ github.workspace }}\quality-scratch
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+          targets: x86_64-pc-windows-msvc
+
+      - name: Product workspace must not know the harness
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $metadata = cargo metadata --no-deps --format-version 1 | Out-String
+          if ($metadata -match "flower-quality") {
+            throw "The scenario harness became part of the product workspace."
+          }
+
+      - name: Isolation guard
+        shell: pwsh
+        run: cargo run --locked --manifest-path quality/Cargo.toml --bin flower-sim -- guard
+
+      - name: Harness lint
+        shell: pwsh
+        run: cargo clippy --locked --manifest-path quality/Cargo.toml --all-targets -- -D warnings
+
+      - name: User scenario suites
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          cargo run --locked --manifest-path quality/Cargo.toml --bin flower-sim -- run --json quality-report.json --md quality-report.md
+
+      - name: Random typing
+        shell: pwsh
+        run: cargo run --locked --manifest-path quality/Cargo.toml --bin flower-sim -- fuzz --cases 300 --keys 150
+
+      - name: Keystroke latency
+        shell: pwsh
+        run: cargo run --release --locked --manifest-path quality/Cargo.toml --bin flower-sim -- perf --iterations 3
+
+      - name: Harness test suite
+        shell: pwsh
+        run: cargo test --locked --manifest-path quality/Cargo.toml
+
+      - name: Publish report summary
+        if: always()
+        shell: pwsh
+        run: |
+          if (Test-Path -LiteralPath "quality-report.md") {
+            Get-Content -LiteralPath "quality-report.md" -Raw | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append
+          }
+
+      - name: Upload scenario report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: flower-user-scenarios
+          path: |
+            quality-report.json
+            quality-report.md
+          if-no-files-found: warn

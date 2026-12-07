@@ -1,0 +1,116 @@
+{
+  "suites": {
+    "ai_assist": {
+      "top1_rate": 0.6,
+      "first_page_rate": 1.0,
+      "mean_rank": 1.4,
+      "mean_keystrokes_per_char": 3.5897,
+      "failed": 0,
+      "gold_missing": 0
+    },
+    "candidates_paging": {
+      "top1_rate": 0.0,
+      "first_page_rate": 0.3333,
+      "mean_rank": 18.6667,
+      "mean_keystrokes_per_char": 2.3333,
+      "failed": 0,
+      "gold_missing": 0
+    },
+    "daily_chat": {
+      "top1_rate": 0.9259,
+      "first_page_rate": 1.0,
+      "mean_rank": 1.4074,
+      "mean_keystrokes_per_char": 3.0,
+      "failed": 0,
+      "gold_missing": 0
+    },
+    "editing_keys": {
+      "top1_rate": 1.0,
+      "first_page_rate": 1.0,
+      "mean_rank": 1.0,
+      "mean_keystrokes_per_char": 6.5,
+      "failed": 0,
+      "gold_missing": 0
+    },
+    "habits_learning": {
+      "top1_rate": 0.8824,
+      "first_page_rate": 1.0,
+      "mean_rank": 1.1176,
+      "mean_keystrokes_per_char": 5.7632,
+      "failed": 0,
+      "gold_missing": 0
+    },
+    "limits_privacy": {
+      "top1_rate": 1.0,
+      "first_page_rate": 1.0,
+      "mean_rank": 0.0,
+      "mean_keystrokes_per_char": 0.0,
+      "failed": 0,
+      "gold_missing": 0
+    },
+    "mixed_cn_en": {
+      "top1_rate": 1.0,
+      "first_page_rate": 1.0,
+      "mean_rank": 1.0,
+      "mean_keystrokes_per_char": 4.2308,
+      "failed": 0,
+      "gold_missing": 0
+    },
+    "numbers_symbols": {
+      "top1_rate": 1.0,
+      "first_page_rate": 1.0,
+      "mean_rank": 1.0,
+      "mean_keystrokes_per_char": 2.8333,
+      "failed": 0,
+      "gold_missing": 0
+    },
+    "office_writing": {
+      "top1_rate": 0.8421,
+      "first_page_rate": 0.9474,
+      "mean_rank": 2.0,
+      "mean_keystrokes_per_char": 3.0103,
+      "failed": 0,
+      "gold_missing": 0
+    },
+    "punctuation": {
+      "top1_rate": 1.0,
+      "first_page_rate": 1.0,
+      "mean_rank": 1.0,
+      "mean_keystrokes_per_char": 2.8636,
+      "failed": 0,
+      "gold_missing": 0
+    },
+    "script_conversion": {
+      "top1_rate": 1.0,
+      "first_page_rate": 1.0,
+      "mean_rank": 1.0,
+      "mean_keystrokes_per_char": 3.24,
+      "failed": 0,
+      "gold_missing": 0
+    },
+    "shift_english": {
+      "top1_rate": 0.5,
+      "first_page_rate": 1.0,
+      "mean_rank": 1.5,
+      "mean_keystrokes_per_char": 4.1667,
+      "failed": 0,
+      "gold_missing": 0
+    },
+    "smoke": {
+      "top1_rate": 1.0,
+      "first_page_rate": 1.0,
+      "mean_rank": 1.0,
+      "mean_keystrokes_per_char": 3.4,
+      "failed": 0,
+      "gold_missing": 0
+    },
+    "typos_correction": {
+      "top1_rate": 0.2308,
+      "first_page_rate": 1.0,
+      "mean_rank": 2.0769,
+      "mean_keystrokes_per_char": 2.1429,
+      "failed": 0,
+      "gold_missing": 0
+    }
+  }
+}

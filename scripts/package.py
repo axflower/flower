@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import errno
 import hashlib
+import io
 import json
 import os
 import re
@@ -15,9 +16,16 @@ import subprocess
 import sys
 import tempfile
 import zipfile
+import zlib
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Mapping, Sequence
+
+try:
+    from scripts import dictionary_data, package_ai_assets
+except ModuleNotFoundError:
+    import dictionary_data
+    import package_ai_assets
 
 
 TARGET = "x86_64-pc-windows-msvc"
@@ -25,7 +33,7 @@ EXPECTED_ROOT_LICENSE = "MIT OR Apache-2.0"
 EXPECTED_DLL_EXPORTS = frozenset({"DllGetClassObject", "DllCanUnloadNow"})
 SAFE_FILE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+-]{0,127}\Z")
 SUPPORTED_LICENSE_IDS = frozenset(
-    {"MIT", "Apache-2.0", "Unlicense", "Unicode-3.0"}
+    {"MIT", "Apache-2.0", "Unlicense", "Unicode-3.0", "ISC", "CC-BY-SA-4.0", "Zlib", "0BSD"}
 )
 LICENSE_FILE_PREFIXES = (
     "LICENSE",
@@ -178,9 +186,13 @@ def _sha256(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def _package_paths(version: str) -> tuple[str, str, str]:
+def _package_paths(version: str, variant: str = "base") -> tuple[str, str, str]:
+    if variant not in ("base", "ai"):
+        raise PackagingError(f"未知分发变体：{variant!r}")
     base = f"flower-{version}-windows-x64"
-    return base, f"{base}.zip", f"{base}.zip.sha256"
+    release = tuple(int(part) for part in re.split(r"[-+]", version, maxsplit=1)[0].split("."))
+    stem = base + ("-ai" if variant == "ai" and release < (0, 4, 7) else "")
+    return base, f"{stem}.zip", f"{stem}.zip.sha256"
 
 
 def _exists_even_dangling(path: Path) -> bool:
@@ -312,6 +324,8 @@ def _resolved_dependencies(
 def _license_expression_terms(expression: object, label: str) -> set[str]:
     if not isinstance(expression, str) or not expression.strip():
         raise PackagingError(f"{label}缺少 SPDX 许可表达式")
+    if expression == "MIT/Apache-2.0":
+        expression = "MIT OR Apache-2.0"
 
     tokens: list[str] = []
     position = 0
@@ -377,11 +391,22 @@ def _license_expression_terms(expression: object, label: str) -> set[str]:
     return terms
 
 
-def _classify_license_text(name: str, text: str) -> set[str]:
+def _classify_license_text(name: str, text: str, *, raw: bytes | None = None) -> set[str]:
     upper_name = name.upper()
     normalized = text.casefold()
     classes: set[str] = set()
-    if "UNICODE LICENSE V3" in text.upper() or "UNICODE-3.0" in text.upper():
+    # Exact original bytes: dictionary source manifests and audited unicode-ident 1.0.27.
+    digest = _sha256(text.encode("utf-8") if raw is None else raw)
+    if digest == "0a54e647fe54104658b5e563c04c6f9edf251710e47bce692e0bd990a4ddaa39":
+        classes.add("Zlib")
+    if digest == "861399f8c21c042b110517e76dc6b63a2b334276c8cf17412fc3c8908ca8dc17":
+        classes.add("0BSD")
+    if digest == "28a9529c7d0bb4dc51f4bf5c116a3d16ef247a052f7591466768ddf563fd1cf5":
+        classes.add("CC-BY-SA-4.0")
+    if digest in {
+        "e7a93b009565cfce55919a381437ac4db883e9da2126fa28b91d12732bc53d96",
+        "f7db81051789b729fea528a63ec4c938fdcb93d9d61d97dc8cc2e9df6d47f2a1",
+    }:
         classes.add("Unicode-3.0")
     if (
         "UNLICENSE" in upper_name
@@ -398,6 +423,52 @@ def _classify_license_text(name: str, text: str) -> set[str]:
         classes.add("MIT")
     if "COPYRIGHT" in upper_name and "permission is hereby granted" in normalized:
         classes.add("MIT")
+    mit_body = (
+        "Permission is hereby granted, free of charge, to any person obtaining a "
+        'copy of this software and associated documentation files (the "Software"), '
+        "to deal in the Software without restriction, including without limitation "
+        "the rights to use, copy, modify, merge, publish, distribute, sublicense, "
+        "and/or sell copies of the Software, and to permit persons to whom the "
+        "Software is furnished to do so, subject to the following conditions: "
+        "The above copyright notice and this permission notice shall be included "
+        "in all copies or substantial portions of the Software. "
+        'THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR '
+        "IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, "
+        "FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL "
+        "THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR "
+        "OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, "
+        "ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR "
+        "OTHER DEALINGS IN THE SOFTWARE."
+    )
+    if re.fullmatch(
+        r"Copyright (?:©|\(c\))? ?"
+        r"[0-9]{4}(?:[-, ]+[0-9]{4})*,? [^\r\n]+? "
+        + re.escape(mit_body),
+        " ".join(text.split()),
+    ) is not None:
+        classes.add("MIT")
+    isc_body = (
+        "Permission to use, copy, modify, and/or distribute this software for any "
+        "purpose with or without fee is hereby granted, provided that the above "
+        "copyright notice and this permission notice appear in all copies. "
+        'THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES '
+        "WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF "
+        "MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR "
+        "ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES "
+        "WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN "
+        "ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF "
+        "OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE."
+    )
+    # 只折叠空白；正文的措辞、大小写和标点必须保持完整。
+    isc_text = " ".join(text.split())
+    isc_match = re.fullmatch(
+        r"(?:ISC License )?Copyright (?:©|\(c\))? ?"
+        r"[0-9]{4}(?:[-, ]+[0-9]{4})*,? [^\r\n]+? "
+        + re.escape(isc_body),
+        isc_text,
+    )
+    if isc_match is not None:
+        classes.add("ISC")
     return classes
 
 
@@ -419,6 +490,13 @@ def _license_files_for_package(package: dict) -> list[Path]:
     for path in direct_entries:
         if path.is_file() and path.name.upper().startswith(LICENSE_FILE_PREFIXES):
             candidates.add(path)
+    licenses_dir = package_dir / "licenses"
+    if licenses_dir.is_dir():
+        for path in licenses_dir.rglob("*"):
+            if path.is_file():
+                if not path.resolve().is_relative_to(package_dir):
+                    raise PackagingError("依赖许可证路径越出包目录")
+                candidates.add(path)
 
     license_file = package.get("license_file")
     if isinstance(license_file, str) and license_file:
@@ -442,6 +520,167 @@ def _license_files_for_package(package: dict) -> list[Path]:
     return sorted(candidates, key=lambda path: (path.name.casefold(), path.name))
 
 
+DICTIONARY_SOURCE = "git+https://github.com/axflower/flower-dict.git?branch=main#d01e9ac5f6309e05344017ebce4680cf537854a9"
+DICTIONARY_NOTICE_SHA256 = "689de482c01fb308d0f04b9accc6875452070e2f645907f94f82609d35c82447"
+MAX_PAYLOAD = 512 * 1024 * 1024
+MAX_TOTAL_PAYLOAD = 1024 * 1024 * 1024
+VOCABULARY_PREFIX = "data/pinyin/vocabulary/"
+VOCABULARY_IDENTITIES = {
+    "expanded.tsv": (59302671, "12669ecc1bda04813d5fdb9bd8196972ccbdca022f1b03050e217ae477043c34"),
+    "catalog.tsv": (31158596, "17a0aceedb52fbf2c671073178ba91befdb21927a3309d33f90f6c0f04220e9b"),
+    "coverage.json": (2900, "e9b410e6751f39d69720d67b73e9acf24962ac658e7d219db57c4fe7fc5f9b12"),
+    "unresolved.txt": (225804, "c3b1dfce035f061f4a8d7c93e8c582e31f4d537fbbbbf99d79dc2acc40ff8ac0"),
+}
+VOCABULARY_FILES = frozenset(VOCABULARY_PREFIX + name for name in VOCABULARY_IDENTITIES)
+VOCABULARY_ARCHIVE = "data/pinyin/vocabulary-audit.zip"
+CONVERSION_PREFIX = "data/chinese_conversion/"
+CONVERSION_IDENTITIES = {
+    "STCharacters.txt": (38602, "ab3eda5e4e7c2eec9074213d5cf7acf6da93dd0ecd2a182ef716af7c8af4f949"),
+    "STPhrases.txt": (1056281, "b17bbee4442b8a7f9f2678baa93baaccca5afffba14874b8cf3d129d5a6a0add"),
+    "TSCharacters.txt": (39009, "9d148f979257bdf51f2bf69bf5005a5e3876d89233a8a0f525246cb540e2f6fc"),
+    "TSPhrases.txt": (5710, "3b381aa65de657de807136f00d008a00697c6723ac90002170332c7b3add8ce5"),
+    "manifest.json": (1037, "75b251a2f216685b3fa98fd6a11339ee0318bd7984a1ab35b32f528b1a2ac343"),
+    "NOTICE.md": (804, "84cdaa9f93c1e6c354c147a59c0debf55b4080f85d46fce4d35b5690e615ad1f"),
+    "LICENSE-APACHE-2.0.txt": (11558, "1eb85fc97224598dad1852b5d6483bbcf0aa8608790dcc657a5a2a761ae9c8c6"),
+}
+CONVERSION_FILES = frozenset(CONVERSION_PREFIX + name for name in CONVERSION_IDENTITIES)
+SPOKEN_RANKING_PREFIX = "data/spoken_ranking/"
+SPOKEN_RANKING_INTRODUCED = (0, 5, 20)
+SPOKEN_RANKING_TABLE = SPOKEN_RANKING_PREFIX + "word-diversity.bin"
+SPOKEN_RANKING_IDENTITIES = {
+    SPOKEN_RANKING_TABLE: "a8f63e844690609baad348f6503758e4449944d883c19e68e6d5ca5574676dc7",
+    SPOKEN_RANKING_PREFIX + "LICENSE-CC-BY-4.0.txt":
+        "9ba9550ad48438d0836ddab3da480b3b69ffa0aac7b7878b5a0039e7ab429411",
+    SPOKEN_RANKING_PREFIX + "NOTICE.md":
+        "052c86154fd03d1799bc99a1b158f7e1eeb4ddbe0ff6da01df14cb332081602c",
+}
+
+
+def _verify_spoken_ranking_payload(payload: Mapping[str, bytes]) -> dict:
+    if {p for p in payload if p.startswith(SPOKEN_RANKING_PREFIX)} != set(SPOKEN_RANKING_IDENTITIES):
+        raise PackagingError("字幕排序数据、归属或完整许可缺失，或者包含未知路径")
+    files = {}
+    for path, digest in SPOKEN_RANKING_IDENTITIES.items():
+        if _sha256(payload[path]) != digest:
+            raise PackagingError(f"字幕排序数据可信摘要不匹配：{path}")
+        files[path] = {"size": len(payload[path]), "sha256": digest}
+    if payload[SPOKEN_RANKING_TABLE] not in payload["flower.dll"]:
+        raise PackagingError("Flower DLL 未内嵌本包的字幕排序数据")
+    return {"files": files, "license": "CC-BY-4.0", "source_doi": "10.1371/journal.pone.0010729.s002"}
+
+
+def _verify_conversion_payload(payload: Mapping[str, bytes]) -> dict:
+    if {p for p in payload if p.startswith(CONVERSION_PREFIX)} != CONVERSION_FILES:
+        raise PackagingError("简繁转换文件集合不完整或包含未知路径")
+    files = {}
+    for name, (size, digest) in CONVERSION_IDENTITIES.items():
+        path = CONVERSION_PREFIX + name
+        if len(payload[path]) != size or _sha256(payload[path]) != digest:
+            raise PackagingError(f"简繁转换可信长度或摘要不匹配：{path}")
+        files[path] = {"size": size, "sha256": digest}
+    return {"files": files, "license": "Apache-2.0"}
+
+
+def _verify_vocabulary_archive(payload: Mapping[str, bytes]) -> dict:
+    if VOCABULARY_ARCHIVE not in payload or any(p.startswith(VOCABULARY_PREFIX) for p in payload):
+        raise PackagingError("审计 ZIP 缺失或同时携带原始词库")
+    data = payload[VOCABULARY_ARCHIVE]
+    limit = sum(size for size, _ in VOCABULARY_IDENTITIES.values())
+    if len(data) > limit + 65536:
+        raise PackagingError("审计 ZIP 超过固定上界")
+    try:
+        with zipfile.ZipFile(io.BytesIO(data)) as source:
+            entries = source.infolist()
+            if len(entries) != len(VOCABULARY_IDENTITIES):
+                raise PackagingError("审计 ZIP 成员数量不匹配")
+            seen = set()
+            for entry in entries:
+                name = entry.filename
+                if (name != entry.orig_filename or name not in VOCABULARY_IDENTITIES
+                        or name in seen or entry.is_dir() or entry.flag_bits & 1
+                        or entry.compress_type != zipfile.ZIP_DEFLATED
+                        or stat.S_IFMT(entry.external_attr >> 16) not in (0, stat.S_IFREG)
+                        or entry.external_attr & 0x400
+                        or entry.file_size != VOCABULARY_IDENTITIES[name][0]):
+                    raise PackagingError("审计 ZIP 成员元数据无效")
+                seen.add(name)
+            # Validate every central-directory record before any decompression.
+            original = {}
+            for entry in entries:
+                size = VOCABULARY_IDENTITIES[entry.filename][0]
+                with source.open(entry) as stream:
+                    value = stream.read(size + 1)
+                if len(value) != size:
+                    raise PackagingError("审计 ZIP 成员长度无效")
+                original[VOCABULARY_PREFIX + entry.filename] = value
+        record = _verify_vocabulary_payload(original)
+    except (OSError, ValueError, RuntimeError, zipfile.BadZipFile, EOFError, zlib.error) as error:
+        raise PackagingError(f"审计 ZIP 损坏：{error}") from error
+    record["representation"] = "audit-zip"
+    record["archive"] = {"path": VOCABULARY_ARCHIVE, "size": len(data), "sha256": _sha256(data)}
+    return record
+
+
+def _vocabulary_archive_bundle(root: Path) -> tuple[dict[str, bytes], dict]:
+    original, _ = _vocabulary_bundle(root)
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as target:
+        for name in VOCABULARY_IDENTITIES:
+            entry = zipfile.ZipInfo(name, (1980, 1, 1, 0, 0, 0))
+            entry.compress_type = zipfile.ZIP_DEFLATED
+            entry.external_attr = (stat.S_IFREG | 0o644) << 16
+            target.writestr(entry, original[VOCABULARY_PREFIX + name], compresslevel=9)
+    payload = {VOCABULARY_ARCHIVE: buffer.getvalue()}
+    return payload, _verify_vocabulary_archive(payload)
+
+
+def _verify_vocabulary_payload(payload: Mapping[str, bytes]) -> dict:
+    paths = {path for path in payload if path.startswith(VOCABULARY_PREFIX)}
+    if paths != VOCABULARY_FILES:
+        raise PackagingError("扩充词库文件集合不完整或包含未知路径")
+    files = {}
+    for name, (size, digest) in VOCABULARY_IDENTITIES.items():
+        path = VOCABULARY_PREFIX + name
+        data = payload[path]
+        if len(data) != size or _sha256(data) != digest:
+            raise PackagingError(f"扩充词库可信长度或摘要不匹配：{path}")
+        files[path] = {"size": size, "sha256": digest}
+    return {
+        "files": files, "unique_entries": 2168043, "default_pinyin_pairs": 2088650,
+        "automatic_pronunciations": 1887541, "unresolved_entries": 45313,
+        "non_pinyin_entries": 42662, "existing_pronunciation_entries": 192527,
+        "automatic_pronunciations_manually_reviewed": False,
+        "license_status": "NOASSERTION", "distribution_status": "local-test-only",
+    }
+
+
+def _vocabulary_bundle(root: Path) -> tuple[dict[str, bytes], dict]:
+    payload = {path: _read_bytes(root / path, "扩充词库") for path in sorted(VOCABULARY_FILES)}
+    return payload, _verify_vocabulary_payload(payload)
+
+
+def _file_license_dictionary(package: dict) -> bool:
+    if package.get("license") is not None:
+        return False
+    if (package.get("name"), package.get("version"), package.get("source")) != (
+        "flower-dict", "0.2.0", DICTIONARY_SOURCE
+    ):
+        return False
+    root = Path(package["manifest_path"]).parent.resolve()
+    declared = package.get("license_file")
+    if not isinstance(declared, str) or not declared:
+        raise PackagingError("字典缺少 NOTICE.md 许可声明")
+    path = Path(declared)
+    if not path.is_absolute():
+        path = root / path
+    if path.resolve() != root / "NOTICE.md":
+        raise PackagingError("字典许可声明必须解析为包根 NOTICE.md")
+    data = _read_bytes(path, "字典 NOTICE.md")
+    if len(data) != 2370 or _sha256(data) != DICTIONARY_NOTICE_SHA256:
+        raise PackagingError("字典 NOTICE.md 长度或可信摘要不匹配")
+    return True
+
+
 def _dependency_license_bundle(
     dependencies: Sequence[dict],
 ) -> tuple[dict[str, bytes], list[dict]]:
@@ -454,7 +693,9 @@ def _dependency_license_bundle(
         version = _safe_component(package.get("version"), "依赖版本")
         label = f"依赖 {name} {version}"
         expression = package.get("license")
-        terms = _license_expression_terms(expression, label)
+        file_license = _file_license_dictionary(package)
+        terms = ({"MIT", "Unicode-3.0", "CC-BY-SA-4.0"} if file_license
+                 else _license_expression_terms(expression, label))
         files = _license_files_for_package(package)
         if not files:
             raise PackagingError(
@@ -467,8 +708,9 @@ def _dependency_license_bundle(
         for source in files:
             data = _read_bytes(source, f"{label}许可证")
             text = data.decode("utf-8", errors="replace")
-            classes.update(_classify_license_text(source.name, text))
-            destination = f"{destination_dir}/{source.name}"
+            classes.update(_classify_license_text(source.name, text, raw=data))
+            relative = source.relative_to(Path(package["manifest_path"]).parent.resolve())
+            destination = f"{destination_dir}/{relative.as_posix()}"
             folded = destination.casefold()
             if folded in casefold_paths:
                 raise PackagingError(
@@ -479,6 +721,14 @@ def _dependency_license_bundle(
             license_paths.append(destination)
 
         missing = terms - classes
+        if file_license:
+            root = Path(package["manifest_path"]).parent.resolve()
+            for relative, digest in {
+                "LICENSE-MIT": "1f048536437e3a32817a4dc0590c6ebac203d60e15fee9aa7db3df32eada2752",
+                "licenses/LICENSE-pypinyin.txt": "1e6c90014b4912815c296ee64bb6f6280af47e6d4c5d80e86232dfc5defe764c",
+            }.items():
+                if _sha256(_read_bytes(root / relative, label)) != digest:
+                    raise PackagingError(f"字典 MIT 完整正文不匹配：{relative}")
         if missing:
             names = "、".join(sorted(missing))
             raise PackagingError(
@@ -491,6 +741,8 @@ def _dependency_license_bundle(
                 "name": name,
                 "version": version,
                 "spdx": expression,
+                **({"license_file": "NOTICE.md", "license_status": "NOASSERTION",
+                    "distribution_status": "local-test-only"} if file_license else {}),
                 "source": package.get("source") or "path dependency",
                 "repository": package.get("repository") or "not declared",
                 "license_paths": license_paths,
@@ -1045,7 +1297,10 @@ def _notices_text(
             [
                 f"### {dependency['name']} {dependency['version']}",
                 "",
-                f"- SPDX 标识：`{dependency['spdx']}`",
+                (f"- 文件许可：`{dependency['license_file']}`；NOASSERTION；"
+                 "新增数据再分发条件未核定，仅本地测试。"
+                 if dependency.get("license_status") == "NOASSERTION"
+                 else f"- SPDX 标识：`{dependency['spdx']}`"),
                 f"- 来源：`{dependency['source']}`",
                 f"- 仓库：`{dependency['repository']}`",
                 "- 许可证正文：",
@@ -1158,6 +1413,284 @@ def _publish_no_overwrite(source: Path, destination: Path) -> PublishedFile:
     return PublishedFile(destination, destination_identity[0], destination_identity[1])
 
 
+def _dictionary_bundle(repo_root: Path) -> tuple[dict[str, bytes], dict]:
+    build_lexicon = dictionary_data.load_generator(repo_root)
+    """Validate the distributable data without depending on dev-only raw Unihan."""
+    names = (
+        "data/pinyin/base_lexicon.tsv",
+        "data/pinyin/coverage.json",
+        "data/pinyin/sources/manifest.json",
+        "data/pinyin/sources/kMandarin_8105.txt",
+    )
+    payload = {name: _read_bytes(repo_root / name, "单字库及来源") for name in names}
+    for name in ("UNICODE-LICENSE.txt", "LICENSE-pinyin-data.txt", "NOTICE.md"):
+        payload[f"licenses/dictionaries/{name}"] = _read_bytes(
+            repo_root / "data/pinyin/sources" / name, "字库许可和归属")
+    try:
+        coverage = json.loads(payload["data/pinyin/coverage.json"])
+        sources = json.loads(payload["data/pinyin/sources/manifest.json"])
+        base = payload["data/pinyin/base_lexicon.tsv"]
+        if coverage.get("ranking") != build_lexicon.RANKING:
+            raise ValueError("单字排序来源元数据不一致")
+        # Validate only the ranking snapshot, not dev-only Unihan or CC-CEDICT.
+        try:
+            build_lexicon.load_frequencies(repo_root)
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            raise ValueError(f"单字排序来源校验失败：{error}") from error
+        if (coverage["schema_version"] != 1 or sources["schema_version"] != 1
+                or coverage["baseline_expected"] != 8105 or coverage["baseline_covered"] != 8105
+                or coverage["missing_characters"] != []
+                or coverage["base_lexicon_sha256"] != _sha256(base)):
+            raise ValueError("覆盖声明或生成词库哈希不一致")
+        rows = [line.split("\t") for line in base.decode("utf-8").splitlines()
+                if line and not line.startswith("#")]
+        pairs = set()
+        for row in rows:
+            if (len(row) != 3 or not re.fullmatch("[a-z]{1,8}", row[0])
+                    or len(row[1]) != 1 or not row[2].isascii() or not row[2].isdigit()
+                    or not 0 < int(row[2]) <= 0xffffffff):
+                raise ValueError("无效单字库记录")
+            pairs.add((row[0], row[1]))
+        characters = {char for _, char in pairs}
+        baseline = []
+        for line in payload["data/pinyin/sources/kMandarin_8105.txt"].decode("utf-8").splitlines():
+            if not line or line.startswith("#"):
+                continue
+            match = re.fullmatch(r"U\+([0-9A-F]{4,6}):\s*\S+\s+#\s*(\S).*", line)
+            if not match or chr(int(match[1], 16)) != match[2]:
+                raise ValueError("无效 8105 检查集")
+            baseline.append(match[2])
+        if (len(baseline) != 8105 or len(set(baseline)) != 8105
+                or not set(baseline) <= characters or len(pairs) != len(rows)
+                or len(rows) != coverage["pinyin_character_pairs"]
+                or len(characters) != coverage["unique_characters"]):
+            raise ValueError("字库实际覆盖与报告不一致")
+        for name, path in (
+            ("kMandarin_8105.txt", "data/pinyin/sources/kMandarin_8105.txt"),
+            ("UNICODE-LICENSE.txt", "licenses/dictionaries/UNICODE-LICENSE.txt"),
+            ("LICENSE-pinyin-data.txt", "licenses/dictionaries/LICENSE-pinyin-data.txt"),
+        ):
+            if _sha256(payload[path]) != sources["files"][name]["sha256"]:
+                raise ValueError("来源或许可正文哈希不一致")
+        if (b"UNICODE LICENSE V3" not in payload["licenses/dictionaries/UNICODE-LICENSE.txt"]
+                or b"The MIT License" not in payload["licenses/dictionaries/LICENSE-pinyin-data.txt"]):
+            raise ValueError("字库许可正文缺失")
+    except (ValueError, KeyError, TypeError, OverflowError) as error:
+        raise PackagingError(f"单字库校验失败：{error}") from error
+    return payload, {
+        "base_lexicon_sha256": _sha256(base),
+        "coverage": coverage,
+        "sources": sources,
+        "licenses": ["Unicode-3.0", "MIT"],
+        "notice_path": "licenses/dictionaries/NOTICE.md",
+    }
+
+
+def _phrase_bundle(repo_root: Path) -> tuple[dict[str, bytes], dict]:
+    prefix = "data/pinyin/phrases/"
+    payload = {prefix + name: _read_bytes(repo_root / prefix / name, "词组数据")
+               for name in ("phrase_lexicon.tsv", "proper_lexicon.tsv", "coverage.json",
+                            "manifest.json", "quality-cases.json")}
+    for name in ("CC-BY-SA-4.0.txt", "LICENSE-jieba.txt"):
+        payload["licenses/phrases/" + name] = _read_bytes(
+            repo_root / prefix / "sources" / name, "词组数据许可")
+    payload["licenses/phrases/NOTICE.md"] = _read_bytes(repo_root / prefix / "NOTICE.md", "词组归属")
+    try:
+        manifest = json.loads(payload[prefix + "manifest.json"])
+        coverage = json.loads(payload[prefix + "coverage.json"])
+        if manifest["derived_data_license"] != "CC-BY-SA-4.0":
+            raise ValueError("词组数据许可不一致")
+        for name in ("phrase_lexicon.tsv", "proper_lexicon.tsv"):
+            if _sha256(payload[prefix + name]) != coverage[name.replace(".tsv", "_sha256")]:
+                raise ValueError("词组数据哈希不一致")
+        for name in ("CC-BY-SA-4.0.txt", "LICENSE-jieba.txt"):
+            if _sha256(payload["licenses/phrases/" + name]) != manifest["files"][name]["sha256"]:
+                raise ValueError("词组许可正文哈希不一致")
+        if b"Attribution-ShareAlike 4.0 International" not in payload["licenses/phrases/CC-BY-SA-4.0.txt"]:
+            raise ValueError("词组许可正文缺失")
+        actual = []
+        for name in ("phrase_lexicon.tsv", "proper_lexicon.tsv"):
+            pairs = set()
+            for line in payload[prefix + name].decode("utf-8").splitlines():
+                if not line or line.startswith("#"):
+                    continue
+                key, word, weight = line.split("\t")
+                if (not re.fullmatch("[a-z]+(?:'[a-z]+)+", key)
+                        or len(key.split("'")) != len(word)
+                        or not 0 < int(weight) <= 0xffffffff or (key, word) in pairs):
+                    raise ValueError("无效或重复词组记录")
+                pairs.add((key, word))
+            actual.append(pairs)
+        if (actual[0] & actual[1] or len(actual[0]) != coverage["core_pairs"]
+                or len(actual[1]) != coverage["optional_pairs"]):
+            raise ValueError("词组分区与覆盖报告不一致")
+    except (KeyError, TypeError, ValueError) as error:
+        raise PackagingError(f"词组数据校验失败：{error}") from error
+    return payload, {"license": "CC-BY-SA-4.0", "sources": manifest,
+                     "coverage": coverage, "notice_path": "licenses/phrases/NOTICE.md"}
+
+
+EVERYDAY_COUNT = 803
+CATEGORY_PREFIX = "data/pinyin/categories/"
+# Updating the offline snapshot requires an explicit code and evidence update.
+CATEGORY_MANIFEST_SHA256 = "ae910264a79644ed146338169411e319c01053be0c5a9dbdbf886fc8e2d95603"
+CATEGORY_TABLES = tuple(name + ".tsv" for name in (
+    "IT", "animal", "caijing", "car", "chengyu", "diming", "food", "law",
+    "lishimingren", "medical", "poem", "cedict_supplement", "erhua",
+))
+CATEGORY_LICENSE_SOURCES = {
+    "data/pinyin/sources/thuocl/LICENSE": ("thuocl", "LICENSE"),
+    "data/pinyin/sources/thuocl/README.md": ("thuocl", "README.md"),
+    "data/pinyin/phrases/sources/CC-BY-SA-4.0.txt": ("phrases", "CC-BY-SA-4.0.txt"),
+    "data/pinyin/phrases/sources/LICENSE-jieba.txt": ("phrases", "LICENSE-jieba.txt"),
+    "data/pinyin/sources/UNICODE-LICENSE.txt": ("characters", "UNICODE-LICENSE.txt"),
+    "data/pinyin/sources/LICENSE-pinyin-data.txt": ("characters", "LICENSE-pinyin-data.txt"),
+}
+CATEGORY_FILES = frozenset(
+    [CATEGORY_PREFIX + name for name in (*CATEGORY_TABLES, "manifest.json", "coverage.json", "NOTICE.md")]
+    + list(CATEGORY_LICENSE_SOURCES)
+)
+
+
+def _verify_category_payload(
+    payload: Mapping[str, bytes], repo_root: Path, *, dictionary_root: Path | None = None,
+) -> dict:
+    if dictionary_root is None:
+        dictionary_root = dictionary_data.resolve_dictionary_root(repo_root)
+    """Verify generated records and independently pinned source-license bytes."""
+    try:
+        manifest_bytes = payload[CATEGORY_PREFIX + "manifest.json"]
+        if _sha256(manifest_bytes) != CATEGORY_MANIFEST_SHA256:
+            raise ValueError("分类 manifest 不匹配代码内可信快照摘要")
+        manifest = json.loads(manifest_bytes)
+        base_data = payload["data/pinyin/base_lexicon.tsv"]
+        base_info = manifest["baseline"]["data/pinyin/base_lexicon.tsv"]
+        if len(base_data) != base_info["bytes"] or _sha256(base_data) != base_info["sha256"]:
+            raise ValueError("分类 base 音节来源摘要不一致")
+        syllables = {
+            line.split("\t", 1)[0] for line in base_data.decode("utf-8").splitlines()
+            if line and not line.startswith("#")
+        } | {"r", "sei"}
+        coverage = json.loads(payload[CATEGORY_PREFIX + "coverage.json"])
+        if manifest["schema_version"] != 1 or manifest["default_loaded"] is not True:
+            raise ValueError("分类 schema/default_loaded 无效")
+        expected = set(CATEGORY_TABLES) | {"coverage.json", "NOTICE.md", "provenance.tsv", "rejected.tsv"}
+        if set(manifest["files"]) != expected:
+            raise ValueError("分类文件清单不是固定白名单")
+        source_paths = {
+            "thuocl": "data/pinyin/sources/thuocl/manifest.json",
+            "phrases": "data/pinyin/phrases/manifest.json",
+            "characters": "data/pinyin/sources/manifest.json",
+        }
+        for source, path in source_paths.items():
+            trusted = json.loads(_read_bytes(dictionary_root / path, "分类来源清单"))
+            if manifest["sources"][source] != trusted:
+                raise ValueError("分类来源清单与固定源不一致")
+        for path, (source, name) in CATEGORY_LICENSE_SOURCES.items():
+            info = manifest["sources"][source]["files"][name]
+            data = payload[path]
+            if _sha256(data) != info["sha256"] or (
+                    "bytes" in info and len(data) != info["bytes"]):
+                raise ValueError("分类许可字节不一致：" + path)
+        union = set()
+        for name in (*CATEGORY_TABLES, "coverage.json", "NOTICE.md"):
+            data = payload[CATEGORY_PREFIX + name]
+            info = manifest["files"][name]
+            lines = data.decode("utf-8").splitlines()
+            if (len(data) != info["bytes"] or _sha256(data) != info["sha256"]
+                    or len(lines) != info["lines"]):
+                raise ValueError("分类文件摘要/字节/行数不一致：" + name)
+            if name not in CATEGORY_TABLES:
+                continue
+            pairs = set()
+            for line in lines:
+                reading, text, weight = line.split("\t")
+                if (not re.fullmatch("[a-z]+(?:'[a-z]+)+", reading)
+                        or not re.fullmatch("[\u4e00-\u9fff]{2,16}", text)
+                        or len(reading.split("'")) != len(text)
+                        or any(part not in syllables for part in reading.split("'"))
+                        or not re.fullmatch("[1-9][0-9]*", weight)
+                        or int(weight) > 0xffffffff or (reading, text) in pairs):
+                    raise ValueError("不规范或重复分类记录：" + name)
+                pairs.add((reading, text))
+            if len(pairs) != info["pairs"]:
+                raise ValueError("分类记录数不一致：" + name)
+            union.update(pairs)
+        if len(union) != manifest["global_unique_pairs"] or len(union) != coverage["global_unique_pairs"]:
+            raise ValueError("分类全局唯一词对不一致")
+        baseline = set()
+        for path, info in manifest["baseline"].items():
+            if path not in {"data/pinyin/base_lexicon.tsv", "data/pinyin/everyday_phrases.tsv",
+                            "data/pinyin/phrases/phrase_lexicon.tsv"}:
+                raise ValueError("分类 baseline 路径无效")
+            data = payload[path]
+            if len(data) != info["bytes"] or _sha256(data) != info["sha256"]:
+                raise ValueError("分类 baseline 摘要不一致")
+            baseline.update(tuple(line.split("\t")[:2]) for line in data.decode("utf-8").splitlines()
+                            if line and not line.startswith("#"))
+        if (len(manifest["baseline"]) != 3
+                or len(union - baseline) != manifest["additional_to_default"]
+                or manifest["additional_to_default"] != coverage["additional_to_default"]):
+            raise ValueError("分类默认增量不一致")
+    except (KeyError, TypeError, ValueError, UnicodeError) as error:
+        raise PackagingError(f"分类词库校验失败：{error}") from error
+    return {
+        "paths": sorted(CATEGORY_FILES), "default_loaded": True,
+        "global_unique_pairs": len(union), "additional_to_default": len(union - baseline),
+        "files": {path: {"bytes": len(payload[path]), "sha256": _sha256(payload[path])}
+                  for path in sorted(CATEGORY_FILES)},
+        "sources": manifest["sources"], "coverage": coverage,
+        "licenses": list(CATEGORY_LICENSE_SOURCES),
+        "weight_kind": "bounded ranking values / existing jieba weights; not global corpus frequency",
+    }
+
+
+def _category_bundle(repo_root: Path) -> tuple[dict[str, bytes], dict]:
+    payload = {path: _read_bytes(repo_root / path, "分类运行数据") for path in CATEGORY_FILES}
+    baseline = {path: _read_bytes(repo_root / path, "分类默认基线") for path in (
+        "data/pinyin/base_lexicon.tsv", "data/pinyin/everyday_phrases.tsv",
+        "data/pinyin/phrases/phrase_lexicon.tsv")}
+    return payload, _verify_category_payload(
+        {**payload, **baseline}, repo_root, dictionary_root=repo_root,
+    )
+
+
+EVERYDAY_SHA256 = "0b61378faaecc1a53f71400b402d1f3af3ae65b7be2b5b545b2785290fc8fdae"
+
+
+def _everyday_bundle(repo_root: Path) -> tuple[dict[str, bytes], dict]:
+    path = "data/pinyin/everyday_phrases.tsv"
+    notice = "data/pinyin/everyday_phrases.md"
+    payload = {name: _read_bytes(repo_root / name, "项目人工短语")
+               for name in (path, notice)}
+    try:
+        pairs = set()
+        for line in payload[path].decode("utf-8").splitlines():
+            if not line or line.startswith("#"):
+                continue
+            key, word, weight = line.split("\t")
+            if (not re.fullmatch("[a-z]+(?:'[a-z]+)+", key)
+                    or len(key.split("'")) != len(word)
+                    or any(ord(c) < 32 for c in word)
+                    or int(weight) != 100 or (key, word) in pairs):
+                raise ValueError("无效或重复人工短语")
+            pairs.add((key, word))
+        if len(pairs) != EVERYDAY_COUNT or _sha256(payload[path]) != EVERYDAY_SHA256:
+            raise ValueError("人工短语数量或哈希不一致")
+        text = payload[notice].decode("utf-8")
+        if ("MIT" not in text or "人工" not in text or "不是统计频率" not in text
+                or EVERYDAY_SHA256 not in text or str(EVERYDAY_COUNT) not in text):
+            raise ValueError("人工短语来源许可说明不一致")
+    except (UnicodeError, ValueError) as error:
+        raise PackagingError(f"项目人工短语校验失败：{error}") from error
+    return payload, {
+        "path": path, "pairs": len(pairs), "sha256": _sha256(payload[path]),
+        "origin": "Flower contributors; project-authored",
+        "license": "MIT", "license_path": "LICENSE-MIT", "notice_path": notice,
+        "weight_kind": "manual, not corpus frequency",
+    }
+
+
 def _build_payloads(
     repo_root: Path,
     version: str,
@@ -1167,12 +1700,31 @@ def _build_payloads(
     dependency_notices: Sequence[dict],
     rust_payload: Mapping[str, bytes],
     rust_std: dict,
+    ai_bundle: tuple[dict[str, bytes], dict] | None = None,
+    dictionary_root: Path | None = None,
 ) -> tuple[dict[str, bytes], str]:
+    if dictionary_root is None:
+        dictionary_root = dictionary_data.resolve_dictionary_root(repo_root)
     top_level, _, _ = _package_paths(version)
     readme = _read_bytes(repo_root / "docs" / "distribution.md", "中文分发说明")
     lexicon = _read_bytes(
-        repo_root / "data" / "pinyin" / "mvp_lexicon.tsv", "MVP 词库"
+        dictionary_root / "data" / "pinyin" / "mvp_lexicon.tsv", "MVP 词库"
     )
+    dictionary_payload, dictionary_record = _dictionary_bundle(dictionary_root)
+    phrase_payload, phrase_record = _phrase_bundle(dictionary_root)
+    everyday_payload, everyday_record = _everyday_bundle(dictionary_root)
+    category_payload, category_record = _category_bundle(dictionary_root)
+    vocabulary_payload = {}
+    vocabulary_record = None
+    release = tuple(int(part) for part in re.split(r"[-+]", version, maxsplit=1)[0].split("."))
+    conversion_payload = {}
+    conversion_record = None
+    if release >= (0, 4, 22):
+        vocabulary_payload, vocabulary_record = _vocabulary_archive_bundle(dictionary_root)
+        conversion_payload = {p: _read_bytes(repo_root / p, "简繁转换数据") for p in sorted(CONVERSION_FILES)}
+        conversion_record = _verify_conversion_payload(conversion_payload)
+    elif release >= (0, 4, 21):
+        vocabulary_payload, vocabulary_record = _vocabulary_bundle(dictionary_root)
     cargo_lock = _read_bytes(repo_root / "Cargo.lock", "Cargo.lock")
     root_mit = _read_bytes(repo_root / "LICENSE-MIT", "MIT 许可证")
     root_apache = _read_bytes(repo_root / "LICENSE-APACHE", "Apache 许可证")
@@ -1202,31 +1754,64 @@ def _build_payloads(
         "data/pinyin/mvp_lexicon.tsv": lexicon,
         "Cargo.lock": cargo_lock,
     }
-    for source in (dependency_payload, rust_payload):
+    spoken_ranking_record = None
+    if release >= SPOKEN_RANKING_INTRODUCED:
+        for path in SPOKEN_RANKING_IDENTITIES:
+            payload[path] = _read_bytes(repo_root / path, "字幕排序数据或许可")
+        spoken_ranking_record = _verify_spoken_ranking_payload(payload)
+    for source in (dependency_payload, rust_payload, dictionary_payload, phrase_payload,
+                   everyday_payload, category_payload, vocabulary_payload, conversion_payload):
         for relative, data in source.items():
             if relative in payload:
                 raise PackagingError(f"分发文件路径重复：{relative}")
             payload[relative] = data
 
-    notices = _notices_text(dependency_notices, rust_std)
+    notices = _notices_text(dependency_notices, rust_std) + (
+        "\n## 汉字读音数据\n\nUnicode-3.0 与 MIT 许可；固定来源、覆盖报告及完整许可见\n"
+        "`data/pinyin/sources/manifest.json` 和 `licenses/dictionaries/NOTICE.md`。\n"
+    ).encode("utf-8")
     payload["THIRD-PARTY-NOTICES.md"] = notices
+    payload["THIRD-PARTY-NOTICES.md"] += (
+        "\n## 词组数据\n\n词组表按独立的 CC BY-SA 4.0 分发，词频另保留 jieba MIT 许可。\n"
+        "归属、修改说明、相同方式共享条件和完整许可见 `licenses/phrases/NOTICE.md`。\n"
+        "数据许可不改写 Flower 程序代码的许可。\n"
+    ).encode("utf-8")
+    if spoken_ranking_record is not None:
+        payload["THIRD-PARTY-NOTICES.md"] += (
+            "\n## SUBTLEX-CH 字幕词语统计\n\nCai Q、Brysbaert M (2010)，CC BY 4.0。"
+            "归属、来源、转换说明及完整许可见 `data/spoken_ranking/NOTICE.md`。\n"
+        ).encode("utf-8")
 
+    if ai_bundle is not None:
+        payload.update(ai_bundle[0])
     manifest = {
         "schema_version": 1,
         "package": "flower",
         "version": version,
+        "variant": "ai" if ai_bundle is not None else "base",
+        "ai": ai_bundle[1] if ai_bundle is not None else {"available": False},
         "target": TARGET,
         "rustc": rust_std["rustc"],
         "cargo_lock_sha256": _sha256(cargo_lock),
         "binaries": list(binary_records),
         "third_party": list(dependency_notices),
         "rust_standard_library": rust_std,
+        "dictionaries": dictionary_record,
+        "phrases": phrase_record,
+        "everyday_phrases": everyday_record,
+        "category_lexicons": category_record,
         "distribution": {
             "format": "zip",
             "authenticode_signed": False,
             "windows_desktop_verified": False,
         },
     }
+    if vocabulary_record is not None:
+        manifest["expanded_vocabulary"] = vocabulary_record
+    if conversion_record is not None:
+        manifest["chinese_conversion"] = conversion_record
+    if spoken_ranking_record is not None:
+        manifest["spoken_ranking"] = spoken_ranking_record
     manifest_bytes = (
         json.dumps(manifest, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
     ).encode("utf-8")
@@ -1236,6 +1821,8 @@ def _build_payloads(
     for relative, data in sorted(payload.items()):
         checksum_lines.append(f"{_sha256(data)}  {relative}")
     payload["SHA256SUMS"] = ("\n".join(checksum_lines) + "\n").encode("utf-8")
+    if any(len(data) > MAX_PAYLOAD for data in payload.values()) or sum(map(len, payload.values())) > MAX_TOTAL_PAYLOAD:
+        raise PackagingError("包内单文件超过 512 MiB 或总 payload 超过 1024 MiB")
     return payload, top_level
 
 
@@ -1282,6 +1869,7 @@ def build_package(
     output_dir: Path | None = None,
     host_platform: str | None = None,
     runner: Runner | None = None,
+    ai_assets: Path | None = None,
 ) -> PackageResult:
     """执行真实校验并构建分发包。
 
@@ -1306,6 +1894,14 @@ def build_package(
             "请在有 MSVC x64 工具链的 Windows 10/11 上运行。"
         )
     invoke = _subprocess_runner if runner is None else runner
+    if ai_assets is None:
+        raise PackagingError("必须显式提供 --ai-assets AI 资产目录；不再构建普通包")
+    ai_bundle = None
+    if ai_assets is not None:
+        try:
+            ai_bundle = package_ai_assets.load_bundle(Path(ai_assets), repo)
+        except (OSError, ValueError, TypeError, KeyError) as error:
+            raise PackagingError(f"AI 资产校验失败：{error}") from error
 
     metadata_stdout = _checked_output(
         invoke,
@@ -1313,6 +1909,7 @@ def build_package(
             "cargo",
             "metadata",
             "--locked",
+            "--offline",
             "--format-version",
             "1",
             "--filter-platform",
@@ -1322,6 +1919,10 @@ def build_package(
         "cargo metadata",
     )
     metadata, root_package, package_by_id = _load_metadata(metadata_stdout)
+    try:
+        dictionary_root = dictionary_data.resolve_dictionary_root(repo, metadata)
+    except ValueError as error:
+        raise PackagingError(str(error)) from error
     root_id = metadata["resolve"]["root"]
     version = _safe_component(root_package.get("version"), "包版本")
     _, zip_name, checksum_name = _package_paths(version)
@@ -1382,6 +1983,8 @@ def build_package(
         dependency_notices,
         rust_payload,
         rust_std,
+        ai_bundle,
+        dictionary_root=dictionary_root,
     )
 
     if _exists_even_dangling(output):
@@ -1459,6 +2062,10 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     parser._optionals.title = "选项"
     parser.add_argument(
+        "--ai-assets", type=Path, metavar="目录", required=True,
+        help="显式指定固定九文件 AI 资产目录，构建完整离线分发包",
+    )
+    parser.add_argument(
         "-h",
         "--help",
         action="help",
@@ -1477,7 +2084,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(argv)
     try:
-        result = build_package(output_dir=args.output_dir)
+        result = build_package(output_dir=args.output_dir, ai_assets=args.ai_assets)
     except PackagingError as error:
         print(f"错误：{error}", file=sys.stderr)
         return 1

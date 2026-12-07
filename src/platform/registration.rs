@@ -14,8 +14,8 @@ use crate::registration::{
     InstallationSnapshot, OperationError, OperationOutcome, RegistrationBackend,
     RegistrationResource, ResourceInstallation, ResourceState, UserLayoutBackend,
     UserLayoutOperation, FLOWER_LANGID_ZH_CN, FLOWER_LANGUAGE_PROFILE_DESCRIPTION,
-    FLOWER_LANGUAGE_PROFILE_GUID_U128, FLOWER_TEXT_SERVICE_CLSID, FLOWER_TEXT_SERVICE_CLSID_U128,
-    FLOWER_TEXT_SERVICE_DESCRIPTION,
+    FLOWER_LANGUAGE_PROFILE_GUID, FLOWER_LANGUAGE_PROFILE_GUID_U128, FLOWER_PROFILE_ICON_INDEX,
+    FLOWER_TEXT_SERVICE_CLSID, FLOWER_TEXT_SERVICE_CLSID_U128, FLOWER_TEXT_SERVICE_DESCRIPTION,
 };
 use windows::core::{s, w, GUID, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
@@ -43,8 +43,9 @@ use windows::Win32::System::Threading::{
 use windows::Win32::UI::Input::KeyboardAndMouse::HKL;
 use windows::Win32::UI::TextServices::{
     CLSID_TF_CategoryMgr, CLSID_TF_InputProcessorProfiles, ITfCategoryMgr,
-    ITfInputProcessorProfileMgr, ITfInputProcessorProfiles, GUID_TFCAT_TIP_KEYBOARD,
-    TF_INPUTPROCESSORPROFILE, TF_PROFILETYPE_INPUTPROCESSOR,
+    ITfInputProcessorProfileMgr, ITfInputProcessorProfiles, GUID_TFCAT_TIPCAP_IMMERSIVESUPPORT,
+    GUID_TFCAT_TIPCAP_UIELEMENTENABLED, GUID_TFCAT_TIP_KEYBOARD, TF_INPUTPROCESSORPROFILE,
+    TF_PROFILETYPE_INPUTPROCESSOR,
 };
 
 const MAX_DLL_SIZE: u64 = 512 * 1024 * 1024;
@@ -818,7 +819,15 @@ fn inspect_language_profile() -> Result<ResourceState, String> {
             return Ok(ResourceState::Conflict);
         }
     }
-    if !found_exact {
+    // EnumProfiles can retain a user/session cache after UnregisterProfile.
+    // That ghost has no description and must not prevent installing again.
+    let machine_profile = open_registry_key(
+        &format!(
+            r"Software\Microsoft\CTF\TIP\{FLOWER_TEXT_SERVICE_CLSID}\LanguageProfile\0x00000804\{FLOWER_LANGUAGE_PROFILE_GUID}"
+        ),
+        KEY_READ,
+    )?;
+    if !profile_requires_description(found_exact, machine_profile.is_some())? {
         return Ok(ResourceState::Missing);
     }
 
@@ -842,13 +851,52 @@ fn inspect_language_profile() -> Result<ResourceState, String> {
     })
 }
 
-fn inspect_keyboard_category() -> Result<ResourceState, String> {
+fn profile_requires_description(enumerated: bool, machine_present: bool) -> Result<bool, String> {
+    match (enumerated, machine_present) {
+        (_, false) => Ok(false),
+        (true, true) => Ok(true),
+        (false, true) => Err("机器语言配置存在但 TSF 未能枚举；未覆盖。".to_owned()),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn cached_profile_without_machine_registration_does_not_require_description() {
+    assert_eq!(profile_requires_description(true, false), Ok(false));
+    assert_eq!(profile_requires_description(false, false), Ok(false));
+    assert_eq!(profile_requires_description(true, true), Ok(true));
+    assert!(profile_requires_description(false, true).is_err());
+}
+
+const FLOWER_CATEGORIES: [GUID; 3] = [
+    GUID_TFCAT_TIP_KEYBOARD,
+    GUID_TFCAT_TIPCAP_UIELEMENTENABLED,
+    GUID_TFCAT_TIPCAP_IMMERSIVESUPPORT,
+];
+
+fn category_state(categories: &[GUID], requested: GUID) -> ResourceState {
+    if categories
+        .iter()
+        .any(|category| !FLOWER_CATEGORIES.contains(category))
+    {
+        ResourceState::Conflict
+    } else if categories.contains(&requested) {
+        ResourceState::PresentOwned
+    } else {
+        ResourceState::Missing
+    }
+}
+
+fn inspect_category(requested: GUID) -> Result<ResourceState, String> {
+    Ok(category_state(&read_categories()?, requested))
+}
+
+fn read_categories() -> Result<Vec<GUID>, String> {
     let manager = category_manager()?;
     // SAFETY: The manager and fixed class identifier are live for the call.
     let categories = unsafe { manager.EnumCategoriesInItem(&FLOWER_CLSID) }
         .map_err(|error| com_error("枚举 Flower TSF 分类", error))?;
-    let mut found_keyboard = false;
-    let mut found_unknown = false;
+    let mut found = Vec::new();
     loop {
         let mut category = [GUID::default()];
         let mut fetched = 0;
@@ -861,22 +909,47 @@ fn inspect_keyboard_category() -> Result<ResourceState, String> {
         if fetched == 0 {
             break;
         }
-        if category[0] == GUID_TFCAT_TIP_KEYBOARD {
-            found_keyboard = true;
-        } else {
-            found_unknown = true;
-        }
+        found.push(category[0]);
     }
-    Ok(if found_unknown {
-        ResourceState::Conflict
-    } else if found_keyboard {
-        ResourceState::PresentOwned
-    } else {
-        ResourceState::Missing
-    })
+    Ok(found)
 }
 
-fn install_language_profile() -> Result<ResourceInstallation, String> {
+#[cfg(test)]
+mod category_pure_tests {
+    use super::*;
+
+    #[test]
+    fn registrationpure_categories_are_exact_and_independent() {
+        let keyboard = GUID_TFCAT_TIP_KEYBOARD;
+        let ui = GUID_TFCAT_TIPCAP_UIELEMENTENABLED;
+        let immersive = GUID::from_u128(0x13a016df_560b_46cd_947a_4c3af1e0e35d);
+        assert_eq!(category_state(&[], keyboard), ResourceState::Missing);
+        assert_eq!(category_state(&[], ui), ResourceState::Missing);
+        assert_eq!(
+            category_state(&[keyboard], keyboard),
+            ResourceState::PresentOwned
+        );
+        assert_eq!(category_state(&[keyboard], ui), ResourceState::Missing);
+        assert_eq!(category_state(&[ui], ui), ResourceState::PresentOwned);
+        assert_eq!(category_state(&[ui], keyboard), ResourceState::Missing);
+        assert_eq!(
+            category_state(&[keyboard, ui], immersive),
+            ResourceState::Missing
+        );
+        for category in [keyboard, ui, immersive] {
+            assert_eq!(
+                category_state(&[keyboard, ui, immersive], category),
+                ResourceState::PresentOwned
+            );
+            assert_eq!(
+                category_state(&[keyboard, ui, immersive, GUID::from_u128(1)], category),
+                ResourceState::Conflict
+            );
+        }
+    }
+}
+
+fn install_language_profile(dll: &Path) -> Result<ResourceInstallation, String> {
     match inspect_language_profile()? {
         ResourceState::PresentOwned => return Ok(ResourceInstallation::AlreadyPresent),
         ResourceState::Conflict => {
@@ -887,8 +960,8 @@ fn install_language_profile() -> Result<ResourceInstallation, String> {
 
     let manager = profile_manager()?;
     let description = wide(FLOWER_LANGUAGE_PROFILE_DESCRIPTION);
-    let no_icon = [0u16];
-    // SAFETY: The fixed identifiers, description, and empty icon expression
+    let icon_file = wide_path(dll);
+    // SAFETY: The fixed identifiers, description, and validated DLL icon path
     // remain live for the call. HKL substitute is NULL, preferred layout is 0,
     // and the profile is not enabled for all users by default.
     unsafe {
@@ -897,8 +970,8 @@ fn install_language_profile() -> Result<ResourceInstallation, String> {
             FLOWER_LANGID_ZH_CN,
             &FLOWER_LANGUAGE_PROFILE,
             &description,
-            &no_icon[..0],
-            0,
+            &icon_file,
+            FLOWER_PROFILE_ICON_INDEX,
             HKL(ptr::null_mut()),
             0,
             FALSE,
@@ -943,45 +1016,42 @@ fn remove_language_profile() -> Result<(), String> {
     Ok(())
 }
 
-fn install_keyboard_category() -> Result<ResourceInstallation, String> {
-    match inspect_keyboard_category()? {
+fn install_category(category: GUID) -> Result<ResourceInstallation, String> {
+    match inspect_category(category)? {
         ResourceState::PresentOwned => return Ok(ResourceInstallation::AlreadyPresent),
         ResourceState::Conflict => {
-            return Err("Flower TSF 键盘分类状态冲突；未覆盖。".to_owned());
+            return Err("Flower TSF 分类状态冲突；未覆盖。".to_owned());
         }
         ResourceState::Missing => {}
     }
 
     let manager = category_manager()?;
-    // SAFETY: The manager and all fixed GUIDs remain live for the call. Flower
-    // implements a keyboard TIP, so this is the only category registered.
-    unsafe { manager.RegisterCategory(&FLOWER_CLSID, &GUID_TFCAT_TIP_KEYBOARD, &FLOWER_CLSID) }
-        .map_err(|error| com_error("注册 TSF 键盘分类", error))?;
+    // SAFETY: The manager and all fixed GUIDs remain live for the call.
+    unsafe { manager.RegisterCategory(&FLOWER_CLSID, &category, &FLOWER_CLSID) }
+        .map_err(|error| com_error("注册 TSF 分类", error))?;
     Ok(ResourceInstallation::Created)
 }
 
-fn remove_keyboard_category() -> Result<(), String> {
-    match inspect_keyboard_category()? {
+fn remove_category(category: GUID) -> Result<(), String> {
+    match inspect_category(category)? {
         ResourceState::Missing => return Ok(()),
         ResourceState::Conflict => {
-            return Err("Flower TSF 键盘分类状态冲突；未删除。".to_owned());
+            return Err("Flower TSF 分类状态冲突；未删除。".to_owned());
         }
         ResourceState::PresentOwned => {}
     }
 
     let manager = category_manager()?;
     // SAFETY: The manager and all fixed GUIDs remain live for the call.
-    let result = unsafe {
-        manager.UnregisterCategory(&FLOWER_CLSID, &GUID_TFCAT_TIP_KEYBOARD, &FLOWER_CLSID)
-    };
+    let result = unsafe { manager.UnregisterCategory(&FLOWER_CLSID, &category, &FLOWER_CLSID) };
     if let Err(error) = result {
-        match inspect_keyboard_category() {
+        match inspect_category(category) {
             Ok(ResourceState::Missing) => return Ok(()),
-            Ok(_) => return Err(com_error("注销 TSF 键盘分类", error)),
+            Ok(_) => return Err(com_error("注销 TSF 分类", error)),
             Err(check_error) => {
                 return Err(format!(
-                    "{}；复核 TSF 键盘分类状态失败：{check_error}",
-                    com_error("注销 TSF 键盘分类", error)
+                    "{}；复核 TSF 分类状态失败：{check_error}",
+                    com_error("注销 TSF 分类", error)
                 ));
             }
         }
@@ -996,10 +1066,13 @@ impl RegistrationBackend for WindowsRegistrationBackend {
         &mut self,
         expected_dll: Option<&Path>,
     ) -> Result<InstallationSnapshot, String> {
+        let categories = read_categories()?;
         Ok(InstallationSnapshot {
             com: inspect_com(expected_dll)?.state,
             language_profile: inspect_language_profile()?,
-            keyboard_category: inspect_keyboard_category()?,
+            keyboard_category: category_state(&categories, GUID_TFCAT_TIP_KEYBOARD),
+            ui_element_category: category_state(&categories, GUID_TFCAT_TIPCAP_UIELEMENTENABLED),
+            immersive_category: category_state(&categories, GUID_TFCAT_TIPCAP_IMMERSIVESUPPORT),
         })
     }
 
@@ -1013,8 +1086,14 @@ impl RegistrationBackend for WindowsRegistrationBackend {
                 let validated = validate_dll(dll).map_err(|error| error.to_string())?;
                 create_com_registration(&validated)
             }
-            RegistrationResource::LanguageProfile => install_language_profile(),
-            RegistrationResource::KeyboardCategory => install_keyboard_category(),
+            RegistrationResource::LanguageProfile => install_language_profile(dll),
+            RegistrationResource::KeyboardCategory => install_category(GUID_TFCAT_TIP_KEYBOARD),
+            RegistrationResource::UiElementCategory => {
+                install_category(GUID_TFCAT_TIPCAP_UIELEMENTENABLED)
+            }
+            RegistrationResource::ImmersiveCategory => {
+                install_category(GUID_TFCAT_TIPCAP_IMMERSIVESUPPORT)
+            }
         }
     }
 
@@ -1022,7 +1101,13 @@ impl RegistrationBackend for WindowsRegistrationBackend {
         match resource {
             RegistrationResource::Com => remove_com_registration(),
             RegistrationResource::LanguageProfile => remove_language_profile(),
-            RegistrationResource::KeyboardCategory => remove_keyboard_category(),
+            RegistrationResource::KeyboardCategory => remove_category(GUID_TFCAT_TIP_KEYBOARD),
+            RegistrationResource::UiElementCategory => {
+                remove_category(GUID_TFCAT_TIPCAP_UIELEMENTENABLED)
+            }
+            RegistrationResource::ImmersiveCategory => {
+                remove_category(GUID_TFCAT_TIPCAP_IMMERSIVESUPPORT)
+            }
         }
     }
 }
@@ -1097,6 +1182,12 @@ pub fn register(dll_path: &Path) -> Result<OperationOutcome, OperationError> {
         message: error.to_string(),
         rollback_errors: Vec::new(),
     })?;
+    super::install_path::check_input_method_image(&validated.path).map_err(|error| {
+        OperationError {
+            message: format!("输入法 DLL 的固定路径结构不受支持：{error}。未注册。"),
+            rollback_errors: Vec::new(),
+        }
+    })?;
     let _apartment = ComApartment::initialize().map_err(|message| OperationError {
         message,
         rollback_errors: Vec::new(),
@@ -1120,6 +1211,33 @@ pub fn unregister() -> Result<OperationOutcome, OperationError> {
     })?;
     let mut backend = WindowsRegistrationBackend;
     execute_unregistration(&mut backend)
+}
+
+/// Read-only ownership gate for the current installed settings executable.
+/// Does not register, enable, or write current-user configuration.
+pub fn validate_current_settings_installation() -> Result<PathBuf, String> {
+    let executable = fs::canonicalize(std::env::current_exe().map_err(|e| e.to_string())?)
+        .map_err(|e| e.to_string())?;
+    if !executable.file_name().is_some_and(|name| {
+        name.to_string_lossy()
+            .eq_ignore_ascii_case("flower-settings.exe")
+    }) {
+        return Err("当前程序不是 Flower 设置载荷。".into());
+    }
+    let directory = super::install_path::normalize_runtime_directory(
+        executable.parent().ok_or("缺少载荷目录。")?,
+    )?;
+    super::install_path::check_install_path(&directory)?;
+    let validated = validate_dll(&directory.join("flower.dll")).map_err(|e| e.to_string())?;
+    let _apartment = ComApartment::initialize()?;
+    let mut backend = WindowsRegistrationBackend;
+    if !backend
+        .inspect_registration(Some(&validated.path))?
+        .is_complete()
+    {
+        return Err("机器注册不属于当前完整 Flower 安装。".into());
+    }
+    Ok(directory.join("flower-settings.exe"))
 }
 
 pub fn enable() -> Result<OperationOutcome, OperationError> {

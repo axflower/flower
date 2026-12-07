@@ -21,7 +21,13 @@ fn test_key_reports_handled_keys_without_an_active_composition() {
     let router = router();
 
     assert_eq!(router.test_key(KeyEvent::plain(Key::Char('n'))), Ok(true));
-    assert_eq!(router.test_key(KeyEvent::plain(Key::Char('!'))), Ok(false));
+    assert_eq!(router.test_key(KeyEvent::plain(Key::Char('!'))), Ok(true));
+    // Shift+2 has been a literal symbol since 0.4.23, not a passthrough key.
+    assert_eq!(router.test_key(KeyEvent::plain(Key::Char('@'))), Ok(true));
+    assert_eq!(
+        router.test_key(KeyEvent::plain(Key::Char('\u{7f}'))),
+        Ok(false)
+    );
 
     for key in [
         Key::Backspace,
@@ -105,7 +111,10 @@ fn test_key_does_not_change_state_or_later_commits() {
 
 #[test]
 fn process_key_advances_selection_commit_cancel_and_paging() {
-    let mut router = router();
+    // Keep a two-page fixture to test the short last page independently of
+    // future expansion of the production dictionary.
+    let mut router =
+        EngineRouter::from_lexicon_tsv(flower_dict::table("legacy-mvp").unwrap().tsv, 9).unwrap();
     let typed = type_text(&mut router, "shi");
     assert!(router.is_composing());
     assert_eq!(typed.page_count, 2);

@@ -1,18 +1,13 @@
 //! 候选弹窗的不可变快照、布局命中、屏幕定位与陈旧动作校验。
 
-use crate::engine::{Candidate, CompositionUpdate};
+use crate::engine::{paging::candidate_cell_width, Candidate, CompositionUpdate};
 use thiserror::Error;
 
 const BASE_DPI: u32 = 96;
 const PADDING: i32 = 8;
-const HEADER_HEIGHT: i32 = 30;
 const CANDIDATE_HEIGHT: i32 = 30;
-const FOOTER_HEIGHT: i32 = 22;
-const FOOTER_BUTTON_WIDTH: i32 = 28;
-const MIN_FOOTER_BUTTON_WIDTH: i32 = 12;
 const MIN_CONTENT_WIDTH: i32 = 240;
-const MAX_CONTENT_WIDTH: i32 = 640;
-const MAX_VISIBLE_CANDIDATES: usize = 32;
+const MAX_CONTENT_WIDTH: i32 = 544;
 
 /// 与平台无关的屏幕或客户区坐标点。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -91,153 +86,112 @@ impl PopupSize {
 pub struct CandidatePopupLayout {
     /// 弹窗客户区尺寸，已限制在传入边界内。
     pub size: PopupSize,
-    /// 顶部拼音预编辑区域。
+    /// 兼容保留的预编辑区域，始终为零面积，不参与绘制或命中。
     pub preedit: PopupRect,
-    /// 当前页每个可见候选行的区域。
+    /// 当前页候选按从左到右单行排列的单元格。
     pub candidates: Vec<PopupRect>,
-    /// 页脚区域；无候选页时为 `None`。
+    /// 兼容保留的页脚区域，始终为 `None`。
     pub footer: Option<PopupRect>,
-    /// “上一页”按钮区域；位于首页时为 `None`。
+    /// 独立设置入口，不参与候选动作协议。
+    pub settings_button: Option<PopupRect>,
+    /// 兼容保留的上一页区域，始终为 `None`。
     pub previous_page: Option<PopupRect>,
-    /// “下一页”按钮区域；位于末页时为 `None`。
+    /// 兼容保留的下一页区域，始终为 `None`。
     pub next_page: Option<PopupRect>,
-    /// 页脚中间的页码区域。
+    /// 兼容保留的页码区域，始终为 `None`。
     pub page_label: Option<PopupRect>,
 }
 
 impl CandidatePopupLayout {
     /// 根据快照、DPI 和可用最大尺寸计算布局。
     ///
-    /// `bounds` 的左上角按客户区原点处理。若空间不足，会减少可见候选行并
-    /// 隐藏放不下的 footer；窗口宽高不会超过边界。
+    /// `bounds` 的左上角按客户区原点处理。单元格限宽，长文字由绘制层省略。
+    /// 空间变窄时按比例压缩整页；每项一物理像素或单行高度放不下时，
+    /// 整体隐藏候选，
+    /// 不截断当前页；键盘选择和引擎分页不受影响。窗口尺寸始终限制在边界内。
     pub fn new(snapshot: &CandidatePopupSnapshot, dpi: u32, bounds: PopupSize) -> Self {
         let dpi = effective_dpi(dpi);
         let width_limit = bounds.width.max(1);
         let height_limit = bounds.height.max(1);
         let padding = scaled(PADDING, dpi);
-        let header_height = scaled(HEADER_HEIGHT, dpi);
         let candidate_height = scaled(CANDIDATE_HEIGHT, dpi).max(1);
-        let footer_height = scaled(FOOTER_HEIGHT, dpi);
-
-        let mut widest = snapshot.preedit.chars().count().max(20);
-        for candidate in &snapshot.candidates {
-            let units = candidate.text.chars().count() + candidate.comment.chars().count() + 6;
-            widest = widest.max(units);
-        }
-        let content_width = (widest.min(48) as i32)
-            .saturating_mul(14)
-            .clamp(MIN_CONTENT_WIDTH, MAX_CONTENT_WIDTH);
-        let natural_width = scaled(content_width.saturating_add(PADDING * 2), dpi);
-        let width = natural_width.min(width_limit).max(1);
-
-        let desired_rows = snapshot.candidates.len().min(MAX_VISIBLE_CANDIDATES);
-        let has_page_count = snapshot.page_count > 0;
-        let fixed_height = padding.saturating_mul(2).saturating_add(header_height);
-        let natural_height = fixed_height
-            .saturating_add(candidate_height.saturating_mul(desired_rows as i32))
-            .saturating_add(if has_page_count { footer_height } else { 0 });
-        let height = natural_height.min(height_limit).max(1);
-        let footer_visible = has_page_count && height >= fixed_height.saturating_add(footer_height);
-        let row_budget = height
-            .saturating_sub(fixed_height)
-            .saturating_sub(if footer_visible { footer_height } else { 0 })
-            .max(0);
-        let visible_rows = desired_rows.min((row_budget / candidate_height) as usize);
-        let footer_top = height.saturating_sub(padding).saturating_sub(footer_height);
-        let body_bottom = if footer_visible {
-            footer_top
-        } else {
-            height.saturating_sub(padding)
-        };
-        let candidates_top = padding.saturating_add(header_height);
-        let candidates = (0..visible_rows)
-            .map(|index| {
-                let top =
-                    candidates_top.saturating_add(candidate_height.saturating_mul(index as i32));
-                PopupRect::new(
-                    padding / 2,
-                    top,
-                    width.saturating_sub(padding / 2),
-                    top.saturating_add(candidate_height).min(body_bottom),
+        // Share the engine's page estimator; comments and preedit never affect geometry.
+        let cell_widths: Vec<i32> = snapshot
+            .candidates
+            .iter()
+            .enumerate()
+            .map(|(index, candidate)| {
+                scaled(
+                    candidate_cell_width(&candidate.display_text(), index) as i32,
+                    dpi,
                 )
+                .max(1)
             })
             .collect();
-
-        let footer = footer_visible.then(|| {
-            PopupRect::new(
-                padding,
-                footer_top,
-                width.saturating_sub(padding),
-                height.saturating_sub(padding),
-            )
-        });
-        let wants_previous = snapshot.page > 0;
-        let wants_next = snapshot.page.saturating_add(1) < snapshot.page_count;
-        let footer_inner_width = width.saturating_sub(padding.saturating_mul(2));
-        let minimum_button_width = scaled(MIN_FOOTER_BUTTON_WIDTH, dpi).max(1);
-        let footer_button_width = if wants_previous && wants_next {
-            let available = footer_inner_width / 2;
-            if available < minimum_button_width {
-                0
-            } else {
-                scaled(FOOTER_BUTTON_WIDTH, dpi).min(available)
+        let total_width = cell_widths
+            .iter()
+            .fold(0i64, |sum, width| sum.saturating_add(i64::from(*width)));
+        let content_width = total_width.clamp(
+            i64::from(scaled(MIN_CONTENT_WIDTH, dpi)),
+            i64::from(scaled(MAX_CONTENT_WIDTH, dpi)),
+        ) as i32;
+        let natural_width = content_width.saturating_add(padding.saturating_mul(2));
+        let width = natural_width.min(width_limit).max(1);
+        let inner_width = width.saturating_sub(padding.saturating_mul(2)).max(0);
+        let mut candidates = Vec::with_capacity(cell_widths.len());
+        let mut x = padding;
+        let count = cell_widths.len();
+        let cells_fit = count <= inner_width as usize;
+        if cells_fit {
+            // Reserve one physical pixel per item, then distribute remaining space
+            // proportionally. Cumulative division preserves every last pixel.
+            let available = i64::from(inner_width).min(total_width);
+            let extra = available - count as i64;
+            let weight_total = total_width - count as i64;
+            let mut weight = 0i64;
+            for (index, cell_width) in cell_widths.iter().enumerate() {
+                weight += i64::from(*cell_width) - 1;
+                let right = if i64::from(inner_width) >= total_width {
+                    x.saturating_add(*cell_width)
+                } else {
+                    padding
+                        + (index + 1) as i32
+                        + if weight_total > 0 {
+                            (extra * weight / weight_total) as i32
+                        } else {
+                            0
+                        }
+                };
+                candidates.push(PopupRect::new(
+                    x,
+                    padding,
+                    right,
+                    padding.saturating_add(candidate_height),
+                ));
+                x = right;
             }
-        } else if wants_previous || wants_next {
-            if footer_inner_width < minimum_button_width {
-                0
-            } else {
-                scaled(FOOTER_BUTTON_WIDTH, dpi).min(footer_inner_width)
-            }
-        } else {
-            0
-        };
-        let previous_page = footer.and_then(|footer| {
-            (wants_previous && footer_button_width > 0).then(|| {
-                PopupRect::new(
-                    footer.left,
-                    footer.top,
-                    footer.left.saturating_add(footer_button_width),
-                    footer.bottom,
-                )
-            })
-        });
-        let next_page = footer.and_then(|footer| {
-            (wants_next && footer_button_width > 0).then(|| {
-                PopupRect::new(
-                    footer.right.saturating_sub(footer_button_width),
-                    footer.top,
-                    footer.right,
-                    footer.bottom,
-                )
-            })
-        });
-        let label_left = previous_page.map_or(padding, |button| button.right);
-        let label_right = next_page.map_or(width.saturating_sub(padding), |button| button.left);
-        let page_label = footer.and_then(|footer| {
-            (label_left < label_right)
-                .then(|| PopupRect::new(label_left, footer.top, label_right, footer.bottom))
-        });
-
+        }
+        let body_bottom = candidates.last().map_or(padding, |cell| cell.bottom);
+        let natural_height = body_bottom.saturating_add(padding);
+        let height = natural_height.min(height_limit).max(1);
+        if !cells_fit || natural_height > height_limit {
+            candidates.clear();
+        }
         Self {
             size: PopupSize::new(width, height),
-            preedit: PopupRect::new(
-                padding,
-                padding,
-                width.saturating_sub(padding),
-                padding.saturating_add(header_height),
-            ),
+            preedit: PopupRect::new(0, 0, 0, 0),
             candidates,
-            footer,
-            previous_page,
-            next_page,
-            page_label,
+            footer: None,
+            settings_button: None,
+            previous_page: None,
+            next_page: None,
+            page_label: None,
         }
     }
 
     /// 将客户区坐标映射为携带快照 revision 的候选动作。
     ///
-    /// header、页脚页码、窗口外和空候选区域都返回 `None`。首页的上一页和
-    /// 末页的下一页没有命中区域，因此不会产生不可用动作。
+    /// 留白、窗口外和空候选区域都返回 `None`。兼容页脚字段不参与命中。
     pub fn hit_test(
         &self,
         snapshot: &CandidatePopupSnapshot,
@@ -256,22 +210,6 @@ impl CandidatePopupLayout {
                     index,
                 });
             }
-        }
-
-        if self
-            .previous_page
-            .is_some_and(|button| button.contains(point))
-        {
-            return Some(CandidatePopupAction::PreviousPage {
-                revision: snapshot.revision,
-                page: snapshot.page,
-            });
-        }
-        if self.next_page.is_some_and(|button| button.contains(point)) {
-            return Some(CandidatePopupAction::NextPage {
-                revision: snapshot.revision,
-                page: snapshot.page,
-            });
         }
 
         None

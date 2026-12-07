@@ -11,7 +11,7 @@ Ubuntu 的 GNOME 桌面可通过 IBus 把 Flower 添加为输入源。Flower 不
 在下载目录运行：
 
 ```sh
-sudo apt install ./flower-ibus_0.1.0_amd64.deb
+sudo apt install ./flower-ibus_0.5.24_amd64.deb
 ```
 
 `amd64` 对应 Intel/AMD 64 位。安装完成后注销并重新登录，再打开
@@ -37,6 +37,8 @@ python3 scripts/package-ubuntu.py
 
 输出到 `dist/flower-ibus_<版本>_<架构>.deb`，可用 `--output-dir` 改路径。
 脚本原生构建 `flower-ibus`、检测 ELF 运行依赖，并附带 Rust 依赖及标准库许可正文。
+当前版本内置词库的部分新增数据尚未核定公开再分发条件，生成的包仅供本地测试；
+详见 [词库分发说明](distribution.md) 和包内 `THIRD-PARTY-NOTICES.md`。
 在较新的 Ubuntu 上构建时，生成的包可能依赖较新的系统库，不能据此承诺向下兼容。
 不要混用 `.deb` 与下面的手动安装方式；若曾使用 `sudo make install-ibus`，
 请在安装 `.deb` 前先用相同 `PREFIX` 手动卸载一次。
@@ -80,7 +82,7 @@ sudo make install-ibus
 }
 ```
 
-默认每页 9 项。Linux 上页大小最多为 9 项，保证每项都有数字键；超过 9 的有效
+默认每页 7 项。Linux 上页大小最多为 9 项，保证每项都有数字键；超过 9 的有效
 值按 9 项处理，配置不存在或无效时使用默认值。设置在引擎实例创建时读取；
 修改后可重启 IBus 以确保生效。主题由 IBus 面板或桌面控制，`theme` 字段不
 影响 Linux 界面；`flower-settings` 图形程序仍仅支持 Windows。

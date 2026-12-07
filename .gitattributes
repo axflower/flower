@@ -1,0 +1,11 @@
+# Pinned data and generated reports are byte-hashed; never rewrite line endings.
+data/pinyin/sources/* -text
+data/pinyin/base_lexicon.tsv -text
+data/pinyin/everyday_phrases.tsv -text
+data/ai/** -text
+data/chinese_conversion/** -text
+data/spoken_ranking/** -text
+data/pinyin/coverage.json -text
+data/pinyin/phrases/** -text
+data/pinyin/categories/** -text
+data/pinyin/sources/thuocl/** -text

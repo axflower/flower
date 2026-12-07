@@ -1,323 +1,160 @@
-# Flower
+<p align="center">
+  <img src="assets/flower.png" width="128" alt="Flower 樱花图标">
+</p>
 
-Flower 是一款离线运行的拼音输入法，支持 Windows 10/11 x64（TSF）
-和 Linux（IBus）。两端共用一个 Rust 拼音引擎及内置词库。
+<h1 align="center">Flower</h1>
 
-Linux 的构建、安装和启用步骤见 [Linux / IBus](docs/linux-ibus.md)。
-以下 TSF、注册和 ZIP 分发说明适用于 Windows。
+<p align="center">适用于 Windows（TSF）和 Linux（IBus）的离线拼音输入法，Windows 提供可选在线 AI 帮写。</p>
 
-## 当前状态
+Flower 希望让中文输入回归简单：打开应用、切换输入法，就能用拼音写下想说的话。
+普通输入不需要账号、不依赖云端服务，也不上传输入内容。
+0.5.24 测试版的 AI 帮写、润色和扩写是独立在线功能，默认关闭，需用户主动启用并自行配置模型 API，
+只有明确生成时才向所选接口发送本次提供的文本。
 
-- `flower::engine` 是一个用安全 Rust 编写、与平台无关的拼音引擎。
-- `flower::platform` 包含平台无关的组词/候选状态适配器以及 Windows
-  TSF/COM 边界。其 `windows` 依赖仅在 Windows 目标上启用。
-- 候选窗已接入 TSF 上下文：编辑会话成功后更新预编辑、编号候选、高亮和页码，
-  并通过 `ITfContextView` 查询预编辑末端位置，以非激活方式显示窗口。
-  提交、取消、退格至空或服务失去前台焦点时隐藏窗口；布局不可用时保持隐藏。
-- 候选行和页脚共用平台无关布局。鼠标点击经窗口自定义消息延迟进入 TSF
-  异步编辑会话，写入前校验激活 token、前台焦点 epoch、当前 TSF top context
-  和快照 revision 后选择候选或翻页；陈旧点击不进入文档写路径。失败时只恢复
-  引擎侧旧快照并隐藏窗口；TSF 的 `SetText`/`EndComposition` 不是事务，不承诺宿主文档
-  自动回滚。
-- 弹窗优先显示在插入符下方，放不下时移到上方并夹入目标显示器工作区；支持
-  负坐标和多显示器 DPI 重算，不修改宿主进程 DPI awareness。
-- `flower::settings` 提供基于 serde 的 JSON 设置模型、显式路径存储和 Windows
-  当前用户存储路径。`flower-settings` 是纯 Rust/Win32 设置程序，可设置候选页
-  大小及候选窗主题。
-- TSF 在每次激活时为该次激活加载一次设置。新的 TSF 上下文使用配置的候选页大
-  小，候选窗使用配置的主题；保存设置后重新切换到 Flower 才会生效。
-- `EngineRouter` 是 TSF 层使用的平台无关边界。
-- `DllGetClassObject` 公开 Flower 类工厂，并且只接受 Flower 文本服务
-  CLSID。活动文本服务为每个 TSF 上下文保留一个引擎会话，并通过同步编辑
-  会话处理键盘更新；鼠标选择与翻页使用异步编辑会话。
-- `flower-register` 提供机器级 x64 COM/TSF 注册与当前用户启用分离流程。管理
-  员使用 `register`/`unregister` 写 HKLM，普通用户使用 `enable`/`disable`
-  只管理自己的 zh-CN Flower 配置。机器注册不会自动为所有用户启用输入法。
-- `scripts/package.py` 提供 Windows 10/11 x64 ZIP 打包流程：严格筛选 Cargo
-  release artifact，校验 AMD64 PE32+ 与 DLL 导出，收集依赖和 Rust 标准库
-  许可正文，并生成确定性 ZIP、包内清单和外部 SHA-256。
-- 完整上下文焦点处理、真实签名安装器以及真实 Windows 主机冒烟测试仍属于
-  后续工作。当前 Linux 工作区不能替代 Windows 制品和桌面交互验证。
+## 功能
 
-## 仓库结构
+- **本地候选排序（0.5.14 测试版）**：综合词条权重、个人频次、近期使用和前文搭配；
+  仅在安全范围读取光标前最多32个字符用于本机评分，不上传或保存原始段落。
+  支持学习关闭与清空；范围无法验证时按无前文排序，不影响普通输入。
+- **在线 AI 帮写、润色与扩写（0.5.14 测试版）**：支持自行配置 Chat Completions / Responses 模型 API，
+  用户自带密钥，帮写使用独立窗口；润色在设置中预设参数，
+  先在设置 → AI功能中勾选“启用在线AI功能”（默认不勾选），保存后立即生效，无需切换Flower。
+  润色子开关仍保留；选中文字后按 Ctrl+Shift+2，在原文旁预览候选并明确点击使用才替换。
+  默认通顺风格会改善结构、补足衔接并适度充实原有意思，正式/简洁风格保留，不编造事实。
+  选中 1–500 字后按 `Ctrl+Shift+3` 打开 AI 扩写，选择约 100–2000 字的目标总长度，
+  点击“开始扩写”，预览后明确点击“替换原选区”。目标须大于原文，不自动生成或替换。
+  扩写独立于润色子开关；三项快捷键均可录制，旧自定义占用新默认时保留旧组合。
+  帮写提供离线可读的接入帮助，不内置或下载本地生成模型。
+  普通输入与既有离线纠错保持本地运行。[配置与隐私边界](docs/online-writing.md)。
+  在模型设置中显式获取目录、选择模型并“保存并使用”；高级设置可手填模型ID。
+  Coding Plan套餐不等于第三方应用标准API权限，Flower不保证可用其套餐额度。
 
-```text
-Cargo.toml
-Cargo.lock
-rust-toolchain.toml
-README.md
-LICENSE-MIT
-LICENSE-APACHE
-scripts/
-  package.py
-  test_package.py
-src/
-  bin/
-    flower-register.rs
-    flower-settings.rs
-  lib.rs
-  engine/
-    mod.rs
-    error.rs
-    key.rs
-    keymap.rs
-    lexicon.rs
-    router.rs
-    session.rs
-    types.rs
-  platform/
-    candidate.rs
-    mod.rs
-    composition.rs
-    popup.rs
-    registration.rs
-    settings_ui.rs
-    windows.rs
-  registration.rs
-  settings.rs
-tests/
-  candidate_popup.rs
-  engine_router.rs
-  pinyin_session.rs
-  registration.rs
-data/pinyin/mvp_lexicon.tsv
-docs/distribution.md
-docs/plans/
-.github/workflows/windows-package.yml
-```
+- **全拼输入**：输入 `nihao`，选择“你好”；支持用 `'` 明确区分音节。
+- **未上屏离线联想**：至少输入3个完整全拼音节，可从本地已有长词句中补全，
+  候选直接显示正文，明确选择才提交。例如输入`junbujianhuanghe`可选
+  “君不见黄河之水天上来”，无需把整句拼音输完。短前缀可能有歧义，
+  仅查询有界范围内的已收录词句，不是联网生成或任意句子的智能续写。
+- **首字母简拼**：输入 `nh` 查找“你好”、`zg` 查找“中国”，与全拼共用候选和选词操作。
+  仅输入一个字母也有单字候选，例如 `l` 显示“了、来、里、两”等。
+- **混合拼音**：可以逐音节组合全拼和首字母，例如 `shenmeys` 查找“什么意思”。
+  支持有界跨词组合补充，例如 `zheshism` 查找“这是什么”，不为例句硬编码词条。
+- **常用短语**：补充日常交流表达，例如 `wan` 可查找“我爱你”，同时保留全拼候选。
+- **Shift 中英文切换**：单独按 Shift 将未提交内容按原拼音上屏并切到英文，再按恢复中文。
+  中文下 Shift+字母直接输出大写；Caps Lock 开启时临时使用系统大小写输入，关闭后恢复原状态。
+  Ctrl+C/V 等宿主组合键及英文符号保持原生输入，不被候选框当作拼音或翻页处理。
+- **连续选词与组句**：可以一次选择完整词句，也能分段选词、退格撤回或取消输入。
+- **网络与口语表达**：内置803条项目人工短语，覆盖“情绪价值、搭子、显眼包、
+  绷不住、绝绝子”等网络表达及日常沟通；0.4.20新增648条，其中518条此前未收录。
+- **拼音内部编辑**：候选首项时按左键移动拼音光标，右键先移回末尾，再继续选择候选；
+  支持在光标处插入、退格和 Delete。
+- **分类离线词库**：默认加载 THUOCL 11 类词表、词级读音补充和儿化词表，
+  相对当前基础及人工短语层补充 80,667 个词对，包含“法拉利、麦当劳、微信”等词；
+  保留每类来源、许可及覆盖报告，未获得可靠读音的多音词不猜读。
+- **个人词典**：通过命令行导入、导出UTF-8 TSV词条，设置窗口可按需启停专业词库。
+  [格式、示例与操作步骤](docs/distribution.md#用户词典与设置)。
+- **可选登录自启动**：安装完成页可勾选“开机自启动”，登录时静默启用后退出，
+  不打开设置、不改变系统默认输入法；可在开始菜单关闭。
+- **本地选词记忆**：成功选中的字词前移一位，默认保存于本机，重启后保留；
+  提供关闭和清空入口，不联网同步。
+- **逐段组词记忆**：词库没有“新加卷”时，输入 `xinjiajuan` 并依次选择“新、加、卷”，
+  完整提交后自动记为本地词，下次全拼或简拼即可选择；取消或未完成的输入不记忆。
+  关闭记忆停止新增，清空学习会删除自动词，但保留手工导入的个人词条和专业词库。
+- **内置离线 AI 纠错（实验）**：完整包提供本地模型，输入停顿后补充尾带 `√`
+  标识的纠正候选，由你选择；新默认开启、可关闭，不自动改文档，不记录 AI 选词学习。
+  支持满足模型门槛的单次全拼误输修复，包括字母替换、漏打、多打和相邻交换。
+  默认兼容微信等未声明输入范围的应用，可在设置关闭；明确密码/PIN/私密仍拒绝，
+  但应用未声明的自定义敏感框可能无法识别，不读取聊天历史或周边正文。
+  [分类复测说明](docs/pinyin-and-ranking-testing.md)涵盖拼音、汉字、常用词及选词记忆。
+- **中文标点**：中文模式输出 `，。？！` 等中文标点、成对引号，英文模式仍直通。
+- **原生卡片式设置**：分区管理候选外观、离线AI、本地学习和专业词库；
+  支持页大小和主题调整，以及键盘、鼠标选词。
+  候选每页固定数量，默认7项；没有额外联想时，长句首屏为1整句＋3词组＋3单字，
+  有唯一纠正句时置第2项、词组减为2个；某类不足用真实前缀补齐。
+  旧默认9项迁为7，新保存的自定义值保留。
+  候选栏按内容自然布局，长句自动换行完整展示，宽度不再改变分页数量，
+  窗口内不重复显示拼音。
+  0.4.19 同屏输入更新保持候选窗可见，不再随每次音节变化反复隐藏、显示。
+   不显示翻页符号和页码，高亮为抗锯齿圆角背景，文字末尾保留少量留白，键盘翻页仍可用。
 
-分阶段实现与验收标准记录在
-[`docs/plans/2026-10-20-flower-rust-implementation-roadmap.md`](docs/plans/2026-10-20-flower-rust-implementation-roadmap.md)。
+## 开始使用
 
-## 公开 API
+**Linux / Ubuntu（IBus）**：见[本地构建与安装说明](docs/linux-ibus.md)。
+Linux 前端接入离线拼音引擎；以下安装流程、设置界面和在线帮写说明适用于 Windows。
 
-主要 API 位于四个模块中：
+**Windows 10 / 11 x64**：使用构建产物中的 EXE 安装器，或按
+[分发与安装说明](docs/distribution.md)使用 ZIP 包。
 
-- `flower::engine`：按键、按键事件、键位映射、词库加载、组词、候选和
-  会话错误。
-- `flower::settings`：`Settings`、`SettingsStore`、`Theme` 和设置错误。
-  `SettingsStore::for_current_user()` 在 Windows 和 Linux 上返回当前用户配置存储；
-  其他平台明确返回不支持。
-- `flower::platform`：候选弹窗快照与动作校验、组词宿主适配、平台支持、
-  TSF 元数据、Windows COM 导出，以及 Windows-only 的非激活候选窗外壳。
-- `flower::registration`：固定 Flower COM/TSF 身份、严格 `OsString` 命令行
-  解析、x64 PE32+ DLL 校验，以及注册计划、回滚和用户启用操作的平台无关边界。
+1. 安装 Flower；若已安装旧版，先按分发说明安全卸载，不覆盖正在使用的 DLL。
+2. 在普通用户桌面，从开始菜单运行 **“启动 Flower”**。
+3. 按 `Win + Space` 切换到 Flower，在文本框中输入拼音并选择候选。
 
-常见的引擎和设置项也会从 crate 根重新导出：
+Flower 不会自动替换默认输入法。保存设置或修改用户词库后，请重新切换到 Flower 生效。
 
-```rust
-use flower::{keymap, EngineRouter, Key, KeyEvent, Modifiers};
+### 常用操作
 
-let event = keymap::map_windows_virtual_key(b'A' as u32, Modifiers::SHIFT)
-    .expect("supported key");
-assert_eq!(event.key, Key::Char('a'));
+| 操作 | 按键 |
+| --- | --- |
+| AI 帮写 / AI 润色 / AI 扩写（0.5.10） | 先开启并保存AI功能页在线AI总开关，无需重切；默认 `Ctrl+Shift+1` / `Ctrl+Shift+2` / `Ctrl+Shift+3`，旧完整默认组合迁移、自定义保留，仅在有效 Flower 输入上下文中生效 |
+| 选择当前高亮候选 | `Space` |
+| 选择对应编号候选 | 数字键或鼠标点击 |
+| 下一页 / 上一页 | `+`（或 `=`）/ `-`，也支持数字小键盘加减 |
+| 候选首项时编辑拼音光标；回到末尾后继续选择候选 | `Left` / `Right` |
+| 删除光标前拼音；起点时撤回上一段选词 | `Backspace` |
+| 删除光标处拼音 | `Delete` |
+| 取消当前未提交的输入 | `Escape` |
+| 原拼音上屏并切换中英文 | 单独按下再松开 `Shift`，不影响 Shift 组合键 |
 
-let mut router = EngineRouter::new().expect("embedded MVP lexicon");
-assert!(!router.is_composing());
+首字母简拼按每个音节的第一个字母输入，也可以与完整音节组合输入。
+离线组句不等同于语言模型，遇到歧义时可以自行选词。
 
-let letter = KeyEvent::plain(Key::Char('n'));
-assert!(router.test_key(letter).expect("key preview"));
-assert!(!router.is_composing());
+安装器默认使用 Program Files\Flower，也可选其他受支持的本地固定磁盘新目录或空目录，
+例如 D:\Software\Flower；程序载荷与卸载器均放在所选位置。
+0.5.22按用户决定取消安装目录及父目录的owner/ACL准入限制，不更改已有目录权限；
+所选路径若可被其他用户修改，安装文件可能被替换。网络/映射/设备路径等未新增支持。
+完成页默认勾选“启动 Flower”，仅启用当前用户输入配置，不打开设置；可用 Win+Space 切换。
+0.5.17 起卸载先核验并注销本安装，再删除受管理文件；被占用的残留可由安装器安排
+重启后清理，不再要求先重启才能开始卸载。不强制关闭应用，保留用户词典与设置。
+新机制不会自动更新旧安装的卸载程序；具体边界见分发说明。
 
-let update = router.process_key(letter).expect("key processing");
-assert_eq!(update.preedit, "n");
-```
+## 隐私与当前状态
 
-在 Windows 上，可通过 `flower::platform` 和 crate 根访问
-`FLOWER_TEXT_SERVICE_CLSID`、`DllGetClassObject` 和 `DllCanUnloadNow`。
-`flower::platform::CandidatePopupWindow` 另行提供独立的候选窗呈现组件；
-TSF 服务在激活线程创建和使用它，依赖宿主已有的消息循环，不启动独立 UI 线程。
-窗口只接收候选快照和纯数据鼠标动作，不直接调用引擎或编辑文档。
+普通输入过程离线运行，无需账号、无遥测、无云候选。选词顺序默认仅保存在本机，可关闭或清空；
+密码、私密或无法确认安全的输入范围不会记录学习。
+在线帮写/润色/扩写须单独配置并明确生成，向所选服务商发送当前任务文本及必要指令；
+Flower 默认不保存正文和结果历史，但这不等于服务商不留存或不训练。
+不要提交敏感或机密文本；取消不能撤回已发送内容，也不能保证服务商不计入额度。
 
-## 构建与测试
+Flower 仍处于早期开发和兼容性验证阶段。测试安装包尚未签名，不同应用、DPI、安装及
+升级场景仍需持续验证；自动测试通过不等于所有 Windows 宿主均已通过实测。
 
-从仓库根目录运行以下命令：
+遇到问题时，请提供 Windows 版本、应用名称、Flower 版本、复现步骤及实际现象。
+请勿提交私人文档、密码或其他敏感输入内容。
 
-```text
-cargo fmt --all -- --check
+## 开发与贡献
+
+Flower 使用 Rust 实现，Windows 平台通过 TSF 接入系统。欢迎提交问题、改进词库、
+补充兼容性反馈或贡献代码。
+
+公开字词数据独立维护于[flower-dict](https://github.com/axflower/flower-dict)，
+Flower通过GitHub依赖消费`flower-dict 0.2.0`，Cargo.lock固定提交`d01e9ac5`；来源与验证见[接入说明](docs/dictionary-crate.md)。Flower不保留第二份可编辑词库。
+其他输入法也可使用其静态TSV、分类元数据及零拷贝Rust迭代接口；
+它不依赖Flower引擎或Windows。词库数据、来源/许可、生成脚本的修改请在该仓库进行。
+本机用户词典、自动词记忆和个人排序仍归本输入法管理，不进入公开数据包。
+
+```powershell
 cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
-cargo check --workspace
-python -m unittest -v scripts/test_package.py
+cargo fmt --all -- --check
 ```
 
-安装 MSVC 目标后，可从根目录检查 Windows TSF 边界：
+Windows 原生构建需要 Rust、MSVC C++ 构建工具和 Windows SDK；生成 EXE 安装器另需
+Inno Setup。具体环境、组包和管理命令见 [分发说明](docs/distribution.md)，
+行为约定见 [设计文档](design/)。
 
-```text
-cargo check --workspace --target x86_64-pc-windows-msvc
-```
+## 许可与致谢
 
-在 Windows 上运行设置程序：
+程序代码采用 **MIT OR Apache-2.0** 双许可证，见 [MIT](LICENSE-MIT) 和
+[Apache-2.0](LICENSE-APACHE)。
 
-```text
-cargo run --bin flower-settings
-flower-settings --help
-```
-
-非 Windows 目标仍可运行 `flower-settings --help`；不带 `--help` 启动时会输出
-中文“不支持”说明并以非零状态退出。
-
-`flower::platform::is_supported_platform()` 在 Windows 或启用了
-`linux-ibus` feature 的 Linux 构建中返回 `true`；它不检查当前桌面会话。
-Windows COM 实现仍仅在 Windows 上编译。
-
-## 注册、启用与注销
-
-Flower 的 TSF 安装不是单纯写 HKCU。完整机器安装由三部分组成：64 位
-`HKLM\Software\Classes\CLSID` 中的 COM 类、官方 TSF Profile Manager 中的
-zh-CN 语言配置，以及 `ITfCategoryMgr` 中的键盘分类。用户是否在语言列表中
-使用 Flower 是另一项当前用户设置。注册工具使用同一个固定 CLSID、语言配置
-GUID 和描述，不会替换其他输入法，也不会把 Flower 设为全体用户默认输入法。
-当前固定身份是 CLSID `{3D5B7CB1-96CB-4F44-A792-64304F6E7426}`、language
-profile `{6C7782F4-5F59-42CF-8C29-F9A8D46F1B72}`、zh-CN LANGID `0x0804`
-和描述 `Flower Pinyin input method`。
-
-先在 Windows 10/11 x64 上构建：
-
-```text
-cargo build --release --lib --target x86_64-pc-windows-msvc
-cargo build --release --bin flower-register --target x86_64-pc-windows-msvc
-cargo build --release --bin flower-settings --target x86_64-pc-windows-msvc
-```
-
-把 `flower.dll` 与 `flower-register.exe` 放在需要安装的位置。管理员打开
-“以管理员身份运行”的终端并执行：
-
-```text
-flower-register register --dll C:\Path\To\flower.dll
-```
-
-省略 `--dll` 时，工具使用自身所在目录的 `flower.dll`，不依赖当前工作目录。
-它会把指定的 `--dll` 解析为最终绝对路径，并拒绝非 AMD64 PE32+ DLL、缺少
-DLL 文件标志的映像、带 NUL 的 UTF-16 路径、越界头/节数据，以及不符合 Flower
-固定身份的既有 COM/TSF 数据。它不会调用 `LoadLibrary` 加载待注册的
-`flower.dll`。注册路径保留 `canonicalize` 返回的原始 UTF-16 形式，不为了
-显示而简化长路径或特殊路径语义。机器注册与注销使用系统级固定命名 mutex
-串行化，避免多个管理员实例互相回滚对方刚写入的项。
-
-注册完成后，每个需要使用的账户分别以普通用户身份执行：
-
-```text
-flower-register enable
-```
-
-然后按 Win+Space 手动选择 Flower。`enable` 成功表示当前用户的精确 Flower
-profile 已交给 Windows 输入布局系统，不表示当前焦点应用已经切换到 Flower。
-如果语言列表尚未刷新，可注销并重新登录。
-
-停止使用某账户的 Flower：
-
-```text
-flower-register disable
-```
-
-管理员注销机器注册前，应让各用户先执行 `disable`：
-
-```text
-flower-register unregister
-```
-
-`unregister` 先移除 Flower 的 TSF 键盘分类和语言配置，最后才移除 COM 类；
-TSF 清理失败时保留 COM 以支持修复后重试。COM 预检还要求
-`InprocServer32` 没有未知子项；删除时先整键删除它，再整键删除根键，不逐值
-擦除。根键删除失败时会尝试恢复已确认的 `InprocServer32`，失败则同时报告。
-它不会删除 `flower.dll`、设置文件或其他用户的输入配置。重复注销、以及 DLL
-文件已不存在时注销都可以安全执行。
-
-常见限制：
-
-- `register`/`unregister` 必须提升终端，工具不会自动弹 UAC 提权。`enable`/
-  `disable` 不需要管理员权限。
-- 机器注册不会为所有用户启用。其他用户需要自行运行 `enable`；注销也不会
-  代替这些用户执行 `disable`。
-- 已被宿主进程加载的 DLL 可能无法替换或删除。先运行 `disable`，退出正在使用
-  Flower 的应用程序；若仍被占用，注销并重新登录或重启后再替换 DLL。
-- 同一 CLSID 下出现不同 DLL 路径或额外注册数据时，工具会保守拒绝覆盖。
-  确认旧数据确属 Flower 后，先备份对应注册表项，再只删除已经核实的条目并
-  重新执行 `register`。不要用宽泛的树删除清理未知内容。
-- `InstallLayoutOrTip` 返回 `FALSE` 时 Windows 未提供可靠原因，错误文本不会
-  伪造 `GetLastError` 含义。请确认先完成机器注册、以目标用户运行 `enable`，
-  并尝试重新登录后重试。
-
-真实 Windows 上的管理员注册、普通用户启用、Win+Space 选择、注销重试、
-已加载 DLL 和多用户隔离仍需桌面验收。Stage 4c 的 ZIP 流程已实现，但真实
-Windows 包生成、解压运行和安装验收尚未在本 Linux 工作区完成。
-
-## ZIP 分发
-
-在 Windows 10/11 x64 上安装 Visual Studio C++ Build Tools、Windows SDK、
-Rust stable 的 `x86_64-pc-windows-msvc` 目标、`rustfmt`、`clippy` 和
-同工具链 `rust-docs` 后，从仓库任意当前目录运行：
-
-```text
-python C:\Path\To\flower\scripts\package.py
-```
-
-可加 `--output-dir` 指定输出位置。脚本不依赖当前工作目录，在非 Windows
-平台 `--help` 可用，但实际组包会明确拒绝。输出为
-`flower-<version>-windows-x64.zip` 和对应的 `.zip.sha256`；已有目标文件或
-悬空符号链接不会被覆盖。ZIP 包含 DLL、两个 EXE、中文安装说明、词库、
-`Cargo.lock`、项目与第三方许可证正文、`THIRD-PARTY-NOTICES.md`、
-`manifest.json` 和覆盖全部 payload 的 `SHA256SUMS`，不包含 PDB、`.rlib`、
-源码树或用户配置。
-
-完整的构建依赖、SHA-256 校验、稳定目录安装、管理员 `register`、普通用户
-`enable`、设置、停用/注销和升级步骤见
-[`docs/distribution.md`](docs/distribution.md)。该 ZIP 未签名、不是 MSI；
-包内词库改动不会热加载；CI 工作流尚未实际触发，Stage 2/3/4a/4b 的 Windows
-桌面验收也仍未完成。
-
-## 输入行为
-
-- A-Z 会启动或扩展无音调全拼组词，并统一规范为小写。
-- 数字 1-9 用于选择当前页上的候选。
-- 空格或 Enter 会提交高亮候选；若不存在候选，则提交原始拼音输入。
-- 退格键编辑组词内容，Escape 取消组词，PageUp/PageDown 切换候选页。
-- 左/右方向键和上/下方向键移动高亮候选。
-- Ctrl、Alt 和 Windows/meta 组合键会直通宿主程序。
-- 默认每页显示 9 个候选，候选按词库权重排序。
-
-## 词库
-
-可复现的 MVP 词库是
-[`data/pinyin/mvp_lexicon.tsv`](data/pinyin/mvp_lexicon.tsv)。该词库在编译期
-嵌入，并使用三个以制表符分隔的 UTF-8 字段：
-
-```text
-lowercase-pinyin<TAB>candidate-text<TAB>weight
-```
-
-空行和以 `#` 开头的行会被忽略。权重为正的 `u32` 值，权重越大越靠前。
-格式错误的数据行、非小写拼音键、无效 UTF-8、零权重和空词库会被
-`EngineError` 拒绝。
-
-## 设置
-
-Windows 当前用户配置位于：
-
-```text
-%LOCALAPPDATA%\Flower\settings.json
-```
-
-JSON 包含 `candidate_page_size`（1-99）和 `theme`（`system`、`light` 或
-`dark`）。路径通过 `SHGetKnownFolderPath(FOLDERID_LocalAppData)` 获取，不使用
-进程工作目录或 DLL/EXE 所在目录。
-
-`flower-settings` 使用原生 Win32 窗口、文本输入和主题下拉框，支持 Tab、Enter
-和 Escape。保存会先校验，随后在配置目录创建唯一临时文件，完整写入并同步后再
-用 Windows 原生替换/move 操作更新配置；失败时保留原文件并清理本次临时文件。
-关闭窗口或选择“取消”不会保存。若已有配置损坏，设置程序会提示错误并让用户
-明确选择使用默认值继续或退出，不会静默覆盖损坏文件。
-
-保存成功后，需重新切换到 Flower 输入法使页大小和主题生效。TSF 激活时读取设
-置失败会使用默认值并保持输入可用，不弹出宿主错误界面，也不改写损坏文件。
-
-`system` 主题使用系统窗口、文字和高亮颜色，并响应系统颜色变化；它遵循 Windows
-系统颜色及高对比度设置，不承诺自动追随 Windows 应用深色模式。`light` 和
-`dark` 使用固定候选窗配色。
-
-Windows 桌面手动验收仍需在真实 Windows 10/11 x64 环境执行：检查设置窗口的
-Tab/Enter/Escape、取消不保存、保存后重开、损坏配置恢复提示，以及重新激活
-Flower 后候选页大小和主题变化。交叉编译和 Linux 测试不能替代这些步骤。
-
-Flower 不发起任何网络请求，不收集遥测数据，也不包含外部输入数据或模型。
+字词数据使用各自的许可证，不由程序许可证替代。感谢 Unicode Unihan、pinyin-data、
+CC-CEDICT 和 jieba 等项目；来源、归属与完整许可在独立词库仓库和分发包提供。

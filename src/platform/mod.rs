@@ -2,6 +2,8 @@
 
 mod candidate;
 mod composition;
+#[cfg(target_os = "windows")]
+mod diagnostics;
 mod popup;
 pub mod windows;
 
@@ -9,7 +11,23 @@ pub mod windows;
 pub mod settings_ui;
 
 #[cfg(target_os = "windows")]
+pub mod writing_ui;
+
+#[cfg(target_os = "windows")]
+mod send_confirmation;
+
+#[cfg(target_os = "windows")]
+pub mod model_api_ui;
+#[cfg(target_os = "windows")]
+pub mod online_settings_ui;
+#[cfg(target_os = "windows")]
+pub mod polish_ui;
+
+#[cfg(target_os = "windows")]
 pub mod registration;
+
+#[cfg(target_os = "windows")]
+pub mod install_path;
 
 pub use candidate::{
     clamp_candidate_popup, position_candidate_popup, AcceptedCandidateAction, CandidatePopupAction,

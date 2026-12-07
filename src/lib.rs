@@ -5,10 +5,15 @@
 //! [`engine`], [`settings`], [`registration`], and [`platform`]. The most common engine and
 //! settings items are also re-exported at the crate root for convenience.
 
+pub mod ai;
+pub mod chinese;
+pub use chinese::ChineseScript;
 pub mod engine;
 pub mod platform;
 pub mod registration;
 pub mod settings;
+pub mod user_dictionary;
+pub mod writing;
 
 pub use engine::{
     keymap, Candidate, CompositionUpdate, EngineError, EngineRouter, EngineSession, Key, KeyEvent,

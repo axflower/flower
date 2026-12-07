@@ -12,6 +12,7 @@ extern "C" {
     fn flower_ibus_publish(
         engine: *mut c_void,
         preedit: *const c_char,
+        preedit_cursor: u32,
         candidates: *const *const c_char,
         count: u32,
         page_size: u32,
@@ -35,7 +36,10 @@ extern "C" fn flower_ibus_session_new() -> *mut EngineRouter {
         .and_then(|store| store.load())
         .unwrap_or_default();
     match EngineRouter::with_page_size(settings.candidate_page_size.min(9)) {
-        Ok(router) => Box::into_raw(Box::new(router)),
+        Ok(mut router) => {
+            router.set_chinese_script(settings.chinese_script);
+            Box::into_raw(Box::new(router))
+        }
         Err(error) => {
             eprintln!("Flower: could not initialize Pinyin engine: {error}");
             ptr::null_mut()
@@ -95,6 +99,7 @@ fn publish(engine: *mut c_void, router: &EngineRouter, update: &CompositionUpdat
         flower_ibus_publish(
             engine,
             view.preedit.as_ptr(),
+            view.preedit_cursor,
             pointers.as_ptr(),
             pointers.len() as u32,
             view.page_size,
@@ -108,6 +113,7 @@ fn publish(engine: *mut c_void, router: &EngineRouter, update: &CompositionUpdat
 
 struct LookupView {
     preedit: CString,
+    preedit_cursor: u32,
     candidates: Vec<CString>,
     page_size: u32,
     cursor: u32,
@@ -123,6 +129,7 @@ impl LookupView {
         let cursor = session.page() * page_size + session.highlighted().unwrap_or_default();
         Some(Self {
             preedit: CString::new(update.preedit.as_str()).ok()?,
+            preedit_cursor: ibus_cursor(&update.preedit, update.preedit_caret_utf16),
             candidates: session
                 .candidates()
                 .iter()
@@ -134,6 +141,20 @@ impl LookupView {
             commit: update.committed_text().map(CString::new).transpose().ok()?,
         })
     }
+}
+
+fn ibus_cursor(preedit: &str, utf16_offset: Option<usize>) -> u32 {
+    let mut remaining = utf16_offset.unwrap_or(usize::MAX);
+    preedit
+        .chars()
+        .take_while(|ch| match remaining.checked_sub(ch.len_utf16()) {
+            Some(next) => {
+                remaining = next;
+                true
+            }
+            None => false,
+        })
+        .count() as u32
 }
 
 // IBus keysyms follow X11. Map the layout-resolved keyval, not the hardware
@@ -157,9 +178,11 @@ fn map_key(keyval: u32, state: u32) -> Option<KeyEvent> {
 
     let key = match keyval {
         0x31..=0x39 | 0x41..=0x5a | 0x61..=0x7a => Key::Char(keyval as u8 as char),
+        0x27 => Key::Char('\''),
         0xffb1..=0xffb9 => Key::candidate_digit((keyval - 0xffb0) as u8)?,
         0x20 | 0xff80 => Key::Space,
         0xff08 => Key::Backspace,
+        0xffff | 0xff9f => Key::Delete,
         0xff0d | 0xff8d => Key::Enter,
         0xff1b => Key::Escape,
         0xff51 | 0xff96 => Key::Left,
@@ -176,6 +199,13 @@ fn map_key(keyval: u32, state: u32) -> Option<KeyEvent> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preedit_caret_is_converted_from_utf16_to_ibus_characters() {
+        assert_eq!(ibus_cursor("你𠮷hao", Some(4)), 3);
+        assert_eq!(ibus_cursor("你𠮷hao", Some(2)), 1);
+        assert_eq!(ibus_cursor("你𠮷hao", None), 5);
+    }
 
     #[test]
     fn maps_ibus_keyvals_and_leaves_shortcuts_and_releases_unhandled() {

@@ -7,6 +7,7 @@ typedef struct {
     guint candidate_count;
     guint page_size;
     guint cursor;
+    gchar *page_two[2];
 } State;
 
 static void on_preedit(IBusInputContext *context, IBusText *text, guint cursor,
@@ -33,6 +34,12 @@ static void on_table(IBusInputContext *context, IBusLookupTable *table,
     state->candidate_count = visible ? ibus_lookup_table_get_number_of_candidates(table) : 0;
     state->page_size = ibus_lookup_table_get_page_size(table);
     state->cursor = ibus_lookup_table_get_cursor_pos(table);
+    for (guint i = 0; i < G_N_ELEMENTS(state->page_two); ++i) {
+        g_clear_pointer(&state->page_two[i], g_free);
+        if (state->candidate_count > i + 2)
+            state->page_two[i] = g_strdup(ibus_text_get_text(
+                ibus_lookup_table_get_candidate(table, i + 2)));
+    }
 }
 
 static void on_hide_table(IBusInputContext *context, State *state)
@@ -101,17 +108,17 @@ int main(void)
 
     key(context, IBUS_KEY_n, IBUS_CONTROL_MASK, FALSE);
     key(context, IBUS_KEY_n, IBUS_RELEASE_MASK, FALSE);
-    key(context, IBUS_KEY_S, IBUS_SHIFT_MASK, TRUE);
+    key(context, IBUS_KEY_s, 0, TRUE);
     key(context, IBUS_KEY_h, 0, TRUE);
     key(context, IBUS_KEY_i, 0, TRUE);
     g_assert_cmpstr(state.preedit, ==, "shi");
-    g_assert_cmpuint(state.candidate_count, >, 2);
+    g_assert_cmpuint(state.candidate_count, >=, 4);
     g_assert_cmpuint(state.page_size, ==, 2);
     g_assert_cmpuint(state.cursor, ==, 0);
     key(context, IBUS_KEY_Page_Down, 0, TRUE);
     g_assert_cmpuint(state.cursor, ==, 2);
     key(context, IBUS_KEY_2, 0, TRUE);
-    g_assert_cmpstr(state.commit, ==, "市");
+    g_assert_cmpstr(state.commit, ==, state.page_two[1]);
     g_assert_cmpstr(state.preedit, ==, "");
     g_assert_cmpuint(state.candidate_count, ==, 0);
 
@@ -122,7 +129,7 @@ int main(void)
     wait_for_value(&state.cursor, 2);
     ibus_panel_service_candidate_clicked(panel, 0, 1, 0);
     wait_for_value(&state.commit_count, 2);
-    g_assert_cmpstr(state.commit, ==, "时");
+    g_assert_cmpstr(state.commit, ==, state.page_two[0]);
 
     key(context, IBUS_KEY_n, 0, TRUE);
     key(context, IBUS_KEY_Escape, 0, TRUE);
@@ -155,6 +162,8 @@ int main(void)
     ibus_input_context_focus_out(context);
     g_free(state.preedit);
     g_free(state.commit);
+    for (guint i = 0; i < G_N_ELEMENTS(state.page_two); ++i)
+        g_free(state.page_two[i]);
     g_object_unref(context);
     g_object_unref(panel);
     g_object_unref(bus);

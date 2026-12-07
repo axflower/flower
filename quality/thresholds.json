@@ -1,0 +1,82 @@
+{
+  "default": {
+    "top1_rate_min": 0.85,
+    "first_page_rate_min": 0.9,
+    "mean_rank_max": 2.0,
+    "mean_keystrokes_per_char_max": 4.0
+  },
+  "suites": {
+    "daily_chat": {
+      "top1_rate_min": 0.85,
+      "first_page_rate_min": 0.95,
+      "mean_rank_max": 1.8,
+      "mean_keystrokes_per_char_max": 3.5
+    },
+    "office_writing": {
+      "top1_rate_min": 0.75,
+      "first_page_rate_min": 0.9,
+      "mean_rank_max": 2.5,
+      "mean_keystrokes_per_char_max": 3.5
+    },
+    "mixed_cn_en": {
+      "top1_rate_min": 0.9,
+      "first_page_rate_min": 0.95,
+      "mean_rank_max": 1.5,
+      "mean_keystrokes_per_char_max": 5.0
+    },
+    "numbers_symbols": {
+      "top1_rate_min": 0.9,
+      "first_page_rate_min": 0.95,
+      "mean_rank_max": 1.5,
+      "mean_keystrokes_per_char_max": 3.5
+    },
+    "punctuation": {
+      "top1_rate_min": 0.9,
+      "first_page_rate_min": 0.95,
+      "mean_rank_max": 1.5,
+      "mean_keystrokes_per_char_max": 3.5
+    },
+    "script_conversion": {
+      "top1_rate_min": 0.9,
+      "first_page_rate_min": 0.95,
+      "mean_rank_max": 1.5,
+      "mean_keystrokes_per_char_max": 4.0
+    },
+    "editing_keys": {
+      "top1_rate_min": 0.9,
+      "first_page_rate_min": 0.95,
+      "mean_rank_max": 1.5,
+      "mean_keystrokes_per_char_max": 8.0
+    },
+    "shift_english": {
+      "top1_rate_min": 0.4,
+      "first_page_rate_min": 0.9,
+      "mean_rank_max": 2.0,
+      "mean_keystrokes_per_char_max": 5.0
+    },
+    "habits_learning": {
+      "top1_rate_min": 0.8,
+      "first_page_rate_min": 0.95,
+      "mean_rank_max": 1.5,
+      "mean_keystrokes_per_char_max": 7.0
+    },
+    "typos_correction": {
+      "top1_rate_min": 0.15,
+      "first_page_rate_min": 0.9,
+      "mean_rank_max": 2.6,
+      "mean_keystrokes_per_char_max": 3.0
+    },
+    "ai_assist": {
+      "top1_rate_min": 0.5,
+      "first_page_rate_min": 0.95,
+      "mean_rank_max": 2.0,
+      "mean_keystrokes_per_char_max": 4.5
+    },
+    "candidates_paging": {
+      "top1_rate_min": 0.0,
+      "first_page_rate_min": 0.0,
+      "mean_rank_max": 100.0,
+      "mean_keystrokes_per_char_max": 10.0
+    }
+  }
+}

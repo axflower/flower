@@ -1,5 +1,4 @@
 #include <ibus.h>
-#include <string.h>
 
 #define FLOWER_BUS_NAME "org.freedesktop.IBus.Flower"
 #define FLOWER_ENGINE_NAME "flower"
@@ -136,16 +135,17 @@ static void flower_engine_init(FlowerEngine *self)
 }
 
 void flower_ibus_publish(IBusEngine *engine, const char *preedit,
+                         guint preedit_cursor,
                          const char *const *candidates, guint count,
                          guint page_size, guint cursor, const char *commit)
 {
     IBusText *text = ibus_text_new_from_string(preedit);
-    guint length = (guint)strlen(preedit); // preedit is ASCII Pinyin
+    guint length = (guint)g_utf8_strlen(preedit, -1);
     if (length != 0)
         ibus_text_append_attribute(text, IBUS_ATTR_TYPE_UNDERLINE,
                                    IBUS_ATTR_UNDERLINE_SINGLE, 0, length);
     // libibus consumes the floating references passed to these calls.
-    ibus_engine_update_preedit_text_with_mode(engine, text, length, length != 0,
+    ibus_engine_update_preedit_text_with_mode(engine, text, preedit_cursor, length != 0,
                                              IBUS_ENGINE_PREEDIT_CLEAR);
     if (count != 0) {
         IBusLookupTable *table = ibus_lookup_table_new(page_size, cursor, TRUE, FALSE);

@@ -9,7 +9,11 @@ use std::path::{Component, Path, PathBuf};
 /// identity and must not change.
 pub const FLOWER_TEXT_SERVICE_CLSID_U128: u128 = 0x3d5b7cb1_96cb_4f44_a792_64304f6e7426;
 pub const FLOWER_TEXT_SERVICE_CLSID: &str = "{3D5B7CB1-96CB-4F44-A792-64304F6E7426}";
-pub const FLOWER_TEXT_SERVICE_DESCRIPTION: &str = "Flower Pinyin input method";
+pub const FLOWER_TEXT_SERVICE_DESCRIPTION: &str = "Flower";
+/// Group-icon resource embedded in the Windows DLL and executable files.
+pub const FLOWER_ICON_RESOURCE_ID: u16 = 101;
+/// Index of the first group icon in the registered DLL.
+pub const FLOWER_PROFILE_ICON_INDEX: u32 = 0;
 
 /// Fixed zh-CN language profile introduced with the machine registration tool.
 pub const FLOWER_LANGUAGE_PROFILE_GUID_U128: u128 = 0x6c7782f4_5f59_42cf_8c29_f9a8d46f1b72;
@@ -26,6 +30,10 @@ pub const ILOT_UNINSTALL: u32 = 0x0000_0001;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CliCommand {
+    CheckUserInstallPath { path: OsString },
+    InstallUserFiles { path: OsString },
+    CheckInstallPath { path: OsString },
+    PrepareInstallPath { path: OsString },
     Register { dll: Option<OsString> },
     Unregister,
     Enable,
@@ -66,6 +74,31 @@ pub fn parse_arguments(arguments: Vec<OsString>) -> Result<CliCommand, CliError>
 
     if command == OsStr::new("register") {
         return parse_register_arguments(&arguments[1..]);
+    }
+    if command == OsStr::new("check-install-path")
+        || command == OsStr::new("prepare-install-path")
+        || command == OsStr::new("check-user-install-path")
+        || command == OsStr::new("install-user-files")
+    {
+        return if arguments.len() == 3
+            && arguments[1] == OsStr::new("--path")
+            && !arguments[2].is_empty()
+        {
+            let path = arguments[2].clone();
+            Ok(if command == OsStr::new("check-user-install-path") {
+                CliCommand::CheckUserInstallPath { path }
+            } else if command == OsStr::new("install-user-files") {
+                CliCommand::InstallUserFiles { path }
+            } else if command == OsStr::new("prepare-install-path") {
+                CliCommand::PrepareInstallPath { path }
+            } else {
+                CliCommand::CheckInstallPath { path }
+            })
+        } else {
+            Err(CliError {
+                message: "目录命令只接受必填的 --path <目录>。",
+            })
+        };
     }
     if command == OsStr::new("unregister") {
         return no_argument_command(&arguments[1..], CliCommand::Unregister);
@@ -377,13 +410,15 @@ pub struct InstallationSnapshot {
     pub com: ResourceState,
     pub language_profile: ResourceState,
     pub keyboard_category: ResourceState,
+    pub ui_element_category: ResourceState,
+    pub immersive_category: ResourceState,
 }
 
 impl InstallationSnapshot {
     pub fn is_complete(self) -> bool {
-        self.com.is_present()
-            && self.language_profile.is_present()
-            && self.keyboard_category.is_present()
+        RegistrationResource::INSTALL_ORDER
+            .into_iter()
+            .all(|resource| resource.state(self).is_present())
     }
 }
 
@@ -392,14 +427,26 @@ pub enum RegistrationResource {
     Com,
     LanguageProfile,
     KeyboardCategory,
+    UiElementCategory,
+    ImmersiveCategory,
 }
 
 impl RegistrationResource {
+    const INSTALL_ORDER: [Self; 5] = [
+        Self::Com,
+        Self::LanguageProfile,
+        Self::KeyboardCategory,
+        Self::UiElementCategory,
+        Self::ImmersiveCategory,
+    ];
+
     fn state(self, snapshot: InstallationSnapshot) -> ResourceState {
         match self {
             Self::Com => snapshot.com,
             Self::LanguageProfile => snapshot.language_profile,
             Self::KeyboardCategory => snapshot.keyboard_category,
+            Self::UiElementCategory => snapshot.ui_element_category,
+            Self::ImmersiveCategory => snapshot.immersive_category,
         }
     }
 
@@ -408,6 +455,8 @@ impl RegistrationResource {
             Self::Com => "COM 类注册",
             Self::LanguageProfile => "TSF 语言配置",
             Self::KeyboardCategory => "TSF 键盘分类",
+            Self::UiElementCategory => "TSF UIElement 能力分类",
+            Self::ImmersiveCategory => "TSF 现代界面兼容分类",
         }
     }
 }
@@ -437,11 +486,7 @@ impl std::error::Error for RegistrationConflict {}
 pub fn plan_registration(
     snapshot: InstallationSnapshot,
 ) -> Result<RegistrationPlan, RegistrationConflict> {
-    let all = [
-        RegistrationResource::Com,
-        RegistrationResource::LanguageProfile,
-        RegistrationResource::KeyboardCategory,
-    ];
+    let all = RegistrationResource::INSTALL_ORDER;
     if let Some(resource) = all
         .into_iter()
         .find(|resource| resource.state(snapshot) == ResourceState::Conflict)
@@ -613,11 +658,7 @@ fn rollback_failed_installation<B: RegistrationBackend>(
     }
 
     let mut cleanup_blocked = false;
-    for resource in [
-        RegistrationResource::KeyboardCategory,
-        RegistrationResource::LanguageProfile,
-        RegistrationResource::Com,
-    ] {
+    for resource in RegistrationResource::INSTALL_ORDER.into_iter().rev() {
         if !cleanup.contains(&resource) {
             continue;
         }
@@ -659,11 +700,7 @@ pub fn execute_unregistration<B: RegistrationBackend>(
     let snapshot = backend
         .inspect_registration(None)
         .map_err(OperationError::new)?;
-    let all = [
-        RegistrationResource::Com,
-        RegistrationResource::LanguageProfile,
-        RegistrationResource::KeyboardCategory,
-    ];
+    let all = RegistrationResource::INSTALL_ORDER;
     if let Some(resource) = all
         .into_iter()
         .find(|resource| resource.state(snapshot) == ResourceState::Conflict)
@@ -674,11 +711,7 @@ pub fn execute_unregistration<B: RegistrationBackend>(
     }
 
     let mut changed = false;
-    for resource in [
-        RegistrationResource::KeyboardCategory,
-        RegistrationResource::LanguageProfile,
-        RegistrationResource::Com,
-    ] {
+    for resource in all.into_iter().rev() {
         if resource.state(snapshot).is_present() {
             backend.remove_resource(resource).map_err(|error| {
                 OperationError::new(format!("{}移除失败：{error}", resource.label()))

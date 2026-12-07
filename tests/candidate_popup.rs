@@ -213,7 +213,7 @@ fn matching_selection_and_paging_actions_are_accepted_without_mutating() {
 }
 
 #[test]
-fn layout_hit_test_covers_candidates_footer_and_rejects_non_actions() {
+fn layout_hit_test_preserves_cells_without_ghost_footer() {
     let model = page_model(1, 3);
     let snapshot = model.snapshot().expect("visible popup snapshot");
     let layout = CandidatePopupLayout::new(snapshot, 96, PopupSize::new(800, 600));
@@ -250,71 +250,29 @@ fn layout_hit_test_covers_candidates_footer_and_rejects_non_actions() {
         })
     );
 
-    let previous = layout.previous_page.expect("middle page has previous");
-    assert_eq!(
-        layout.hit_test(
-            snapshot,
-            PopupPoint {
-                x: previous.left,
-                y: previous.top,
-            },
-        ),
-        Some(CandidatePopupAction::PreviousPage {
-            revision: snapshot.revision,
-            page: snapshot.page,
-        })
-    );
-    let next = layout.next_page.expect("middle page has next");
-    assert_eq!(
-        layout.hit_test(
-            snapshot,
-            PopupPoint {
-                x: next.left,
-                y: next.top,
-            },
-        ),
-        Some(CandidatePopupAction::NextPage {
-            revision: snapshot.revision,
-            page: snapshot.page,
-        })
-    );
-
-    let label = layout.page_label.expect("middle page has label");
-    assert_eq!(
-        layout.hit_test(
-            snapshot,
-            PopupPoint {
-                x: label.left,
-                y: label.top,
-            },
-        ),
-        None
-    );
+    assert_eq!(layout.footer, None);
+    assert_eq!(layout.previous_page, None);
+    assert_eq!(layout.next_page, None);
+    assert_eq!(layout.page_label, None);
+    assert_eq!(layout.size.height, 46);
+    for x in 0..layout.size.width {
+        for y in first_row.bottom..layout.size.height + 22 {
+            assert_eq!(layout.hit_test(snapshot, PopupPoint { x, y }), None);
+        }
+    }
 }
-
 #[test]
-fn boundary_pages_hide_unavailable_footer_actions() {
+fn boundary_pages_have_no_footer_but_keep_paging_validation() {
     let first = page_model(0, 2);
     let first_snapshot = first.snapshot().expect("first page");
     let first_layout = CandidatePopupLayout::new(first_snapshot, 96, PopupSize::new(800, 600));
     assert_eq!(first_layout.previous_page, None);
-    assert!(first_layout.next_page.is_some());
-    let first_footer = first_layout.footer.expect("first page has footer");
-    assert_eq!(
-        first_layout.hit_test(
-            first_snapshot,
-            PopupPoint {
-                x: first_footer.left,
-                y: first_footer.top,
-            },
-        ),
-        None
-    );
+    assert_eq!(first_layout.next_page, None);
 
     let last = page_model(1, 2);
     let last_snapshot = last.snapshot().expect("last page");
     let last_layout = CandidatePopupLayout::new(last_snapshot, 96, PopupSize::new(800, 600));
-    assert!(last_layout.previous_page.is_some());
+    assert_eq!(last_layout.previous_page, None);
     assert_eq!(last_layout.next_page, None);
 
     assert_eq!(
@@ -334,6 +292,29 @@ fn boundary_pages_hide_unavailable_footer_actions() {
             page_count: 2,
         })
     );
+}
+
+#[test]
+fn compact_height_and_no_footer_hold_on_every_page_and_dpi() {
+    for (dpi, height) in [(96, 46), (144, 69), (192, 92), (480, 230)] {
+        for page in 0..3 {
+            let model = page_model(page, 3);
+            let snapshot = model.snapshot().unwrap();
+            let layout = CandidatePopupLayout::new(snapshot, dpi, PopupSize::new(160, height));
+            assert_eq!(layout.size.height, height);
+            assert_all_cells_hittable(snapshot, &layout);
+            assert_eq!(layout.footer, None);
+            assert_eq!(layout.previous_page, None);
+            assert_eq!(layout.next_page, None);
+            assert_eq!(layout.page_label, None);
+            let body_bottom = layout.candidates[0].bottom;
+            for x in 0..layout.size.width {
+                for y in body_bottom..height + 22 {
+                    assert_eq!(layout.hit_test(snapshot, PopupPoint { x, y }), None);
+                }
+            }
+        }
+    }
 }
 
 #[test]
@@ -359,51 +340,10 @@ fn dpi_scales_layout_and_narrow_bounds_clip_visible_area() {
     assert!(high_dpi.size.width > normal.size.width);
     assert!(high_dpi.size.height > normal.size.height);
 
-    let narrow = CandidatePopupLayout::new(snapshot, 192, PopupSize::new(80, 90));
-    assert_eq!(narrow.size, PopupSize::new(80, 90));
-    assert!(narrow.candidates.len() <= snapshot.candidates.len());
+    let narrow = CandidatePopupLayout::new(snapshot, 192, PopupSize::new(80, 91));
+    assert_eq!(narrow.size, PopupSize::new(80, 91));
+    assert!(narrow.candidates.is_empty());
     assert_eq!(narrow.footer, None);
-}
-
-#[test]
-fn narrow_footer_buttons_do_not_overlap_and_both_remain_hittable() {
-    let model = page_model(1, 3);
-    let snapshot = model.snapshot().expect("visible popup snapshot");
-    let layout = CandidatePopupLayout::new(snapshot, 96, PopupSize::new(70, 600));
-    let previous = layout.previous_page.expect("previous button fits");
-    let next = layout.next_page.expect("next button fits");
-
-    assert!(previous.right <= next.left);
-    assert_eq!(
-        layout.hit_test(
-            snapshot,
-            PopupPoint {
-                x: previous.left,
-                y: previous.top,
-            },
-        ),
-        Some(CandidatePopupAction::PreviousPage {
-            revision: snapshot.revision,
-            page: snapshot.page,
-        })
-    );
-    assert_eq!(
-        layout.hit_test(
-            snapshot,
-            PopupPoint {
-                x: next.right - 1,
-                y: next.top,
-            },
-        ),
-        Some(CandidatePopupAction::NextPage {
-            revision: snapshot.revision,
-            page: snapshot.page,
-        })
-    );
-
-    let tiny = CandidatePopupLayout::new(snapshot, 96, PopupSize::new(30, 600));
-    assert_eq!(tiny.previous_page, None);
-    assert_eq!(tiny.next_page, None);
 }
 
 #[test]
@@ -434,6 +374,199 @@ fn candidate_rows_without_footer_remain_fully_visible_and_hittable() {
             revision: snapshot.revision,
             page: snapshot.page,
             index: 1,
+        })
+    );
+}
+
+fn assert_all_cells_hittable(
+    snapshot: &flower::platform::CandidatePopupSnapshot,
+    layout: &CandidatePopupLayout,
+) {
+    assert_eq!(layout.preedit, PopupRect::new(0, 0, 0, 0));
+    assert_eq!(layout.candidates.len(), snapshot.candidates.len());
+    for (index, cell) in layout.candidates.iter().enumerate() {
+        assert!(cell.is_visible());
+        assert!(cell.left >= 0 && cell.top >= 0);
+        assert!(cell.right <= layout.size.width && cell.bottom <= layout.size.height);
+        for point in [
+            PopupPoint {
+                x: cell.left,
+                y: cell.top,
+            },
+            PopupPoint {
+                x: cell.right - 1,
+                y: cell.bottom - 1,
+            },
+        ] {
+            assert_eq!(
+                layout.hit_test(snapshot, point),
+                Some(CandidatePopupAction::Select {
+                    revision: snapshot.revision,
+                    page: snapshot.page,
+                    index,
+                })
+            );
+        }
+        for other in &layout.candidates[..index] {
+            assert!(
+                cell.right <= other.left
+                    || other.right <= cell.left
+                    || cell.bottom <= other.top
+                    || other.bottom <= cell.top
+            );
+        }
+        if let Some(footer) = layout.footer {
+            assert!(cell.bottom <= footer.top);
+        }
+    }
+}
+
+#[test]
+fn horizontal_single_row_preserves_even_legacy_oversized_pages() {
+    for count in 1..=99 {
+        let candidates = vec![("词", "ci"); count];
+        let mut model = CandidatePopupModel::new();
+        model.apply_update(&popup_update("ci", &candidates, Some(count - 1), 1, 3));
+        let snapshot = model.snapshot().expect("page snapshot");
+        let layout = CandidatePopupLayout::new(snapshot, 96, PopupSize::new(800, 600));
+        assert_all_cells_hittable(snapshot, &layout);
+        for cells in layout.candidates.windows(2) {
+            assert_eq!(cells[0].top, cells[1].top);
+            assert_eq!(cells[0].bottom, cells[1].bottom);
+            assert_eq!(cells[0].right, cells[1].left);
+        }
+        if count == 99 {
+            assert!(layout.size.width <= 560);
+            let doubled = CandidatePopupLayout::new(snapshot, 192, PopupSize::new(1600, 1200));
+            assert_all_cells_hittable(snapshot, &doubled);
+            assert_eq!(doubled.size.width, layout.size.width * 2);
+            assert_eq!(doubled.size.height, layout.size.height * 2);
+            assert!(doubled
+                .candidates
+                .iter()
+                .all(|cell| cell.top == doubled.candidates[0].top));
+        }
+    }
+}
+
+#[test]
+fn shared_estimates_and_one_pixel_cells_preserve_the_whole_page() {
+    let candidates = vec![("词", "ci"); 9];
+    let mut model = CandidatePopupModel::new();
+    model.apply_update(&popup_update("ci", &candidates, Some(8), 0, 1));
+    let snapshot = model.snapshot().unwrap();
+    // Nine 61-pixel cells require 549 pixels, exceeding the 544 content cap.
+    // Verify exact estimates on a genuinely fitting page.
+    let mut fitting = snapshot.clone();
+    fitting.candidates.truncate(8);
+    fitting.highlighted = Some(7);
+    let normal = CandidatePopupLayout::new(&fitting, 96, PopupSize::new(800, 600));
+    for (index, cell) in normal.candidates.iter().enumerate() {
+        assert_eq!(
+            cell.width() as u32,
+            flower::engine::paging::candidate_cell_width(&snapshot.candidates[index].text, index)
+        );
+    }
+    let capped = CandidatePopupLayout::new(snapshot, 96, PopupSize::new(800, 600));
+    assert_all_cells_hittable(snapshot, &capped);
+    assert_eq!(
+        capped
+            .candidates
+            .iter()
+            .map(|cell| cell.width())
+            .sum::<i32>(),
+        544
+    );
+    let tiny = CandidatePopupLayout::new(snapshot, 96, PopupSize::new(25, 600));
+    assert_all_cells_hittable(snapshot, &tiny);
+    assert!(tiny.candidates.iter().all(|cell| cell.width() == 1));
+    let impossible = CandidatePopupLayout::new(snapshot, 96, PopupSize::new(24, 600));
+    assert!(impossible.candidates.is_empty());
+    assert_eq!(impossible.footer, None);
+    assert_eq!(impossible.previous_page, None);
+    assert_eq!(impossible.next_page, None);
+}
+
+#[test]
+fn preedit_and_canonical_comments_do_not_affect_geometry_or_snapshot_data() {
+    let model = display_model();
+    let original = model.snapshot().unwrap();
+    let mut changed = original.clone();
+    changed.preedit = "raw'pinyin".repeat(100);
+    for candidate in &mut changed.candidates {
+        candidate.comment = "canonical'pronunciation".repeat(100);
+    }
+    let before = changed.clone();
+    for dpi in [96, 144, 192] {
+        let bounds = PopupSize::new(800, 600);
+        let layout = CandidatePopupLayout::new(&changed, dpi, bounds);
+        assert_eq!(layout, CandidatePopupLayout::new(original, dpi, bounds));
+        assert_all_cells_hittable(&changed, &layout);
+    }
+    assert_eq!(changed, before);
+}
+
+#[test]
+fn long_cells_shrink_in_one_row_without_losing_candidates_or_identity() {
+    let mut model = CandidatePopupModel::new();
+    model.apply_update(&popup_update(
+        "long",
+        &[("长词", ""), ("short", ""), ("很长的候选词组", "")],
+        Some(2),
+        1,
+        3,
+    ));
+    let mut snapshot = model.snapshot().unwrap().clone();
+    snapshot.candidates[0].text = "长".repeat(1000);
+    let layout = CandidatePopupLayout::new(&snapshot, 96, PopupSize::new(340, 600));
+    assert_all_cells_hittable(&snapshot, &layout);
+    assert!(layout.candidates[0].width() <= 240);
+    assert_eq!(layout.candidates[1].top, layout.candidates[0].top);
+    assert_eq!(snapshot.candidates[0].text, "长".repeat(1000));
+
+    for dpi in [96, 144, 192] {
+        let narrow = CandidatePopupLayout::new(&snapshot, dpi, PopupSize::new(160, 600));
+        assert_all_cells_hittable(&snapshot, &narrow);
+        assert!(narrow.candidates.iter().all(|cell| cell.width() < 160));
+    }
+}
+
+#[test]
+fn insufficient_width_or_total_height_hides_the_whole_page_and_footer() {
+    let model = page_model(1, 3);
+    let snapshot = model.snapshot().unwrap();
+    let normal = CandidatePopupLayout::new(snapshot, 96, PopupSize::new(800, 600));
+    for bounds in [
+        PopupSize::new(1, 1),
+        PopupSize::new(17, 600),
+        PopupSize::new(800, normal.size.height - 1),
+    ] {
+        let layout = CandidatePopupLayout::new(snapshot, 96, bounds);
+        assert!(layout.size.width <= bounds.width && layout.size.height <= bounds.height);
+        assert_eq!(layout.preedit, PopupRect::new(0, 0, 0, 0));
+        assert!(layout.candidates.is_empty());
+        assert_eq!(layout.footer, None);
+        assert_eq!(layout.previous_page, None);
+        assert_eq!(layout.next_page, None);
+        assert_eq!(layout.page_label, None);
+        for x in 0..layout.size.width {
+            for y in 0..layout.size.height {
+                assert_eq!(layout.hit_test(snapshot, PopupPoint { x, y }), None);
+            }
+        }
+    }
+    let exact = CandidatePopupLayout::new(snapshot, 96, normal.size);
+    assert_all_cells_hittable(snapshot, &exact);
+    assert_eq!(exact, normal);
+    assert_eq!(
+        model.accept_action(&CandidatePopupAction::Select {
+            revision: snapshot.revision,
+            page: snapshot.page,
+            index: 1,
+        }),
+        Ok(AcceptedCandidateAction::Select {
+            page: snapshot.page,
+            index: 1
         })
     );
 }

@@ -15,6 +15,97 @@ use flower::registration::{
     ILOT_UNINSTALL,
 };
 
+#[test]
+fn user_file_commands_require_exact_path_arguments() {
+    for command in ["check-user-install-path", "install-user-files"] {
+        let path = OsString::from(r"D:\software\Flower");
+        let expected = if command == "check-user-install-path" {
+            CliCommand::CheckUserInstallPath { path: path.clone() }
+        } else {
+            CliCommand::InstallUserFiles { path: path.clone() }
+        };
+        assert_eq!(
+            parse_arguments(vec![command.into(), "--path".into(), path]),
+            Ok(expected)
+        );
+        for tail in [
+            vec![],
+            vec!["--path"],
+            vec!["--path", ""],
+            vec!["--dll", "x"],
+            vec!["--path", "x", "extra"],
+            vec!["--path", "x", "--path", "y"],
+            vec!["--help"],
+        ] {
+            let mut args = vec![OsString::from(command)];
+            args.extend(tail.into_iter().map(OsString::from));
+            assert!(parse_arguments(args).is_err());
+        }
+    }
+}
+
+#[test]
+fn prepare_install_path_requires_exact_os_path_arguments() {
+    let args = |v: &[&str]| v.iter().map(OsString::from).collect();
+    assert_eq!(
+        parse_arguments(args(&["prepare-install-path", "--path", r"D:\软件\Flower"])),
+        Ok(CliCommand::PrepareInstallPath {
+            path: OsString::from(r"D:\软件\Flower"),
+        })
+    );
+    for tail in [
+        vec![],
+        vec!["--path"],
+        vec!["--path", ""],
+        vec!["--dll", "x"],
+        vec!["--path", "x", "--path", "y"],
+        vec!["--path", "x", "extra"],
+        vec!["--help"],
+    ] {
+        let mut values = vec!["prepare-install-path"];
+        values.extend(tail);
+        assert!(parse_arguments(args(&values)).is_err());
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn prepare_install_path_parser_preserves_non_unicode_os_path() {
+    let path = OsString::from_wide(&[b'D' as u16, 58, 92, 0xd800]);
+    assert_eq!(
+        parse_arguments(vec![
+            "prepare-install-path".into(),
+            "--path".into(),
+            path.clone(),
+        ]),
+        Ok(CliCommand::PrepareInstallPath { path })
+    );
+}
+
+#[test]
+fn install_path_command_requires_exactly_one_nonempty_path() {
+    let args = |v: &[&str]| v.iter().map(OsString::from).collect();
+    assert_eq!(
+        parse_arguments(args(&[
+            "check-install-path",
+            "--path",
+            r"D:\Software\Flower"
+        ])),
+        Ok(CliCommand::CheckInstallPath {
+            path: OsString::from(r"D:\Software\Flower")
+        })
+    );
+    for v in [
+        vec!["check-install-path"],
+        vec!["check-install-path", "--path"],
+        vec!["check-install-path", "--path", ""],
+        vec!["check-install-path", "--dll", "x"],
+        vec!["check-install-path", "--path", "x", "--path", "y"],
+    ] {
+        assert!(parse_arguments(args(&v)).is_err());
+    }
+}
+
 #[derive(Debug, Clone)]
 struct FakeRegistrationBackend {
     snapshot: InstallationSnapshot,
@@ -48,6 +139,8 @@ impl FakeRegistrationBackend {
             RegistrationResource::Com => &mut self.snapshot.com,
             RegistrationResource::LanguageProfile => &mut self.snapshot.language_profile,
             RegistrationResource::KeyboardCategory => &mut self.snapshot.keyboard_category,
+            RegistrationResource::UiElementCategory => &mut self.snapshot.ui_element_category,
+            RegistrationResource::ImmersiveCategory => &mut self.snapshot.immersive_category,
         }
     }
 
@@ -110,6 +203,8 @@ fn missing() -> InstallationSnapshot {
         com: ResourceState::Missing,
         language_profile: ResourceState::Missing,
         keyboard_category: ResourceState::Missing,
+        ui_element_category: ResourceState::Missing,
+        immersive_category: ResourceState::Missing,
     }
 }
 
@@ -118,6 +213,8 @@ fn complete() -> InstallationSnapshot {
         com: ResourceState::PresentOwned,
         language_profile: ResourceState::PresentOwned,
         keyboard_category: ResourceState::PresentOwned,
+        ui_element_category: ResourceState::PresentOwned,
+        immersive_category: ResourceState::PresentOwned,
     }
 }
 
@@ -136,6 +233,8 @@ fn register_is_idempotent_and_installs_identity_components_in_order() {
             RegistrationResource::Com,
             RegistrationResource::LanguageProfile,
             RegistrationResource::KeyboardCategory,
+            RegistrationResource::UiElementCategory,
+            RegistrationResource::ImmersiveCategory,
         ]
     );
     assert!(backend.snapshot.is_complete());
@@ -144,7 +243,7 @@ fn register_is_idempotent_and_installs_identity_components_in_order() {
         execute_registration(&mut backend, dll),
         Ok(OperationOutcome::Unchanged)
     );
-    assert_eq!(backend.writes.len(), 3);
+    assert_eq!(backend.writes.len(), 5);
     assert!(backend.removals.is_empty());
 }
 
@@ -170,9 +269,8 @@ fn conflicting_registration_is_rejected_before_any_write() {
 #[test]
 fn failed_register_rolls_back_only_items_created_by_this_run() {
     let existing_category = InstallationSnapshot {
-        com: ResourceState::Missing,
-        language_profile: ResourceState::Missing,
         keyboard_category: ResourceState::PresentOwned,
+        ..missing()
     };
     let mut backend = FakeRegistrationBackend::new(existing_category);
     backend.fail_install = Some(RegistrationResource::LanguageProfile);
@@ -185,6 +283,42 @@ fn failed_register_rolls_back_only_items_created_by_this_run() {
         backend.snapshot.keyboard_category,
         ResourceState::PresentOwned
     );
+}
+
+#[test]
+fn missing_capability_can_be_added_without_disturbing_an_existing_install() {
+    let dll = Path::new(r"C:\Flower\flower.dll");
+    for resource in [
+        RegistrationResource::UiElementCategory,
+        RegistrationResource::ImmersiveCategory,
+    ] {
+        let mut backend = FakeRegistrationBackend::new(complete());
+        *backend.state_mut(resource) = ResourceState::Conflict;
+        assert_eq!(
+            plan_registration(backend.snapshot).unwrap_err().resource,
+            resource
+        );
+        assert!(execute_unregistration(&mut backend).is_err());
+        assert!(backend.removals.is_empty());
+
+        *backend.state_mut(resource) = ResourceState::Missing;
+        let before = backend.snapshot;
+        assert!(!before.is_complete());
+        assert_eq!(plan_registration(before).unwrap().actions, vec![resource]);
+        backend.fail_install = Some(resource);
+        backend.write_failed_install = true;
+        assert!(execute_registration(&mut backend, dll).is_err());
+        assert_eq!(backend.removals, vec![resource]);
+        assert_eq!(backend.snapshot, before);
+
+        backend.clear_faults();
+        assert_eq!(
+            execute_registration(&mut backend, dll),
+            Ok(OperationOutcome::Changed)
+        );
+        assert_eq!(backend.snapshot, complete());
+        assert_eq!(backend.writes, vec![resource, resource]);
+    }
 }
 
 #[test]
@@ -288,6 +422,8 @@ fn unregister_removes_tsf_before_com_and_repeats_safely() {
     assert_eq!(
         backend.removals,
         vec![
+            RegistrationResource::ImmersiveCategory,
+            RegistrationResource::UiElementCategory,
             RegistrationResource::KeyboardCategory,
             RegistrationResource::LanguageProfile,
             RegistrationResource::Com,
@@ -298,7 +434,7 @@ fn unregister_removes_tsf_before_com_and_repeats_safely() {
         execute_unregistration(&mut backend),
         Ok(OperationOutcome::Unchanged)
     );
-    assert_eq!(backend.removals.len(), 3);
+    assert_eq!(backend.removals.len(), 5);
 }
 
 #[test]
@@ -311,6 +447,8 @@ fn unregister_failure_preserves_com_for_retry() {
     assert_eq!(
         backend.removals,
         vec![
+            RegistrationResource::ImmersiveCategory,
+            RegistrationResource::UiElementCategory,
             RegistrationResource::KeyboardCategory,
             RegistrationResource::LanguageProfile,
         ]
@@ -514,10 +652,9 @@ fn install_layout_or_tip_uses_only_fixed_flags_and_target_profile() {
         FLOWER_TEXT_SERVICE_CLSID_U128,
         0x3d5b7cb1_96cb_4f44_a792_64304f6e7426
     );
-    assert_eq!(
-        FLOWER_LANGUAGE_PROFILE_DESCRIPTION,
-        "Flower Pinyin input method"
-    );
+    assert_eq!(FLOWER_LANGUAGE_PROFILE_DESCRIPTION, "Flower");
+    assert_eq!(flower::registration::FLOWER_ICON_RESOURCE_ID, 101);
+    assert_eq!(flower::registration::FLOWER_PROFILE_ICON_INDEX, 0);
 }
 
 #[test]
