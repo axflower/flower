@@ -155,9 +155,7 @@ fn a_common_collocation_keeps_its_homophone_and_respects_personal_selection() {
         }
         session
     };
-    let mut session = compose(&data);
-    let candidates = session.candidates_on_current_page();
-    assert_eq!(candidates[0].text, "靠后");
+    assert_eq!(compose(&data).candidates_on_current_page()[0].text, "靠后");
     // rime-ice 给出"靠后"203、"考后"21 的来源权重后，一次选择不再足以翻盘；
     // 个人选词仍然有效，但需要重复选择才能压过更高的来源权重。
     let mut rounds = 0;
