@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component>
+    <name>org.freedesktop.IBus.Flower</name>
+    <description>Flower offline Pinyin input method</description>
+    <exec>@PREFIX@/libexec/flower-ibus --ibus</exec>
+    <license>MIT OR Apache-2.0</license>
+    <textdomain>flower</textdomain>
+    <engines>
+        <engine>
+            <name>flower</name>
+            <longname>Flower Pinyin</longname>
+            <description>Offline Pinyin input method</description>
+            <language>zh_CN</language>
+            <license>MIT OR Apache-2.0</license>
+            <icon>ibus-engine</icon>
+            <symbol>花</symbol>
+            <layout>default</layout>
+        </engine>
+    </engines>
+</component>

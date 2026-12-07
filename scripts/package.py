@@ -1026,11 +1026,13 @@ def _binary_records(
     return binary_data, records
 
 
-def _notices_text(dependencies: Sequence[dict], rust_std: dict) -> bytes:
+def _notices_text(
+    dependencies: Sequence[dict], rust_std: dict, *, platform_label: str = "Windows x64"
+) -> bytes:
     lines = [
         "# Flower 第三方声明",
         "",
-        "本文件按 Windows x64 解析后的 Cargo 依赖闭包生成。许可证正文原样位于",
+        f"本文件按 {platform_label} 解析后的 Cargo 依赖闭包生成。许可证正文原样位于",
         "`licenses/`，本文件中的 SPDX 表达式不能替代正文。",
         "",
         "## Rust 依赖包",

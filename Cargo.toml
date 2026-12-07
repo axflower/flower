@@ -1,6 +1,6 @@
 [package]
 name = "flower"
-description = "Offline Pinyin input method for Windows"
+description = "Offline Pinyin input method for Windows and Linux"
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.75"
@@ -9,6 +9,18 @@ license = "MIT OR Apache-2.0"
 [lib]
 name = "flower"
 crate-type = ["cdylib", "rlib"]
+
+[features]
+linux-ibus = ["dep:cc", "dep:pkg-config"]
+
+[[bin]]
+name = "flower-ibus"
+path = "src/bin/flower-ibus.rs"
+required-features = ["linux-ibus"]
+
+[target.'cfg(target_os = "linux")'.build-dependencies]
+cc = { version = "1.2", optional = true }
+pkg-config = { version = "0.3", optional = true }
 
 [dependencies]
 serde = { version = "1.0", features = ["derive"] }

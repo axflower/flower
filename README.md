@@ -1,7 +1,10 @@
 # Flower
 
-Flower 是一款离线运行的 Windows 10/11 x64 拼音输入法。其实现是一个名为
-`flower` 的单一 Rust Cargo 包。
+Flower 是一款离线运行的拼音输入法，支持 Windows 10/11 x64（TSF）
+和 Linux（IBus）。两端共用一个 Rust 拼音引擎及内置词库。
+
+Linux 的构建、安装和启用步骤见 [Linux / IBus](docs/linux-ibus.md)。
+以下 TSF、注册和 ZIP 分发说明适用于 Windows。
 
 ## 当前状态
 
@@ -93,8 +96,8 @@ docs/plans/
 - `flower::engine`：按键、按键事件、键位映射、词库加载、组词、候选和
   会话错误。
 - `flower::settings`：`Settings`、`SettingsStore`、`Theme` 和设置错误。
-  `SettingsStore::for_current_user()` 在 Windows 上返回当前用户配置存储；其他
-  平台明确返回不支持。
+  `SettingsStore::for_current_user()` 在 Windows 和 Linux 上返回当前用户配置存储；
+  其他平台明确返回不支持。
 - `flower::platform`：候选弹窗快照与动作校验、组词宿主适配、平台支持、
   TSF 元数据、Windows COM 导出，以及 Windows-only 的非激活候选窗外壳。
 - `flower::registration`：固定 Flower COM/TSF 身份、严格 `OsString` 命令行
@@ -154,8 +157,9 @@ flower-settings --help
 非 Windows 目标仍可运行 `flower-settings --help`；不带 `--help` 启动时会输出
 中文“不支持”说明并以非零状态退出。
 
-在非 Windows 目标上，`flower::platform::is_supported_platform()` 仍可使用
-并返回 `false`；Windows COM 实现不会被编译。
+`flower::platform::is_supported_platform()` 在 Windows 或启用了
+`linux-ibus` feature 的 Linux 构建中返回 `true`；它不检查当前桌面会话。
+Windows COM 实现仍仅在 Windows 上编译。
 
 ## 注册、启用与注销
 

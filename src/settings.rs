@@ -22,7 +22,7 @@ pub const MAX_CANDIDATE_PAGE_SIZE: usize = 99;
 
 static NEXT_TEMP_FILE: AtomicU64 = AtomicU64::new(1);
 
-/// Persisted settings shared by the TSF service and the native settings window.
+/// Persisted settings shared by the native frontends and settings window.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -78,8 +78,9 @@ pub struct SettingsStore {
 }
 
 impl SettingsStore {
-    /// Returns the per-user store on Windows at
-    /// `%LOCALAPPDATA%\Flower\settings.json`.
+    /// Returns the per-user store at `%LOCALAPPDATA%\Flower\settings.json` on
+    /// Windows or `$XDG_CONFIG_HOME/flower/settings.json` on Linux (defaulting
+    /// to `~/.config/flower/settings.json`).
     ///
     /// Other targets return [`SettingsError::UnsupportedPlatform`]. This
     /// function never falls back to the process working directory or the
@@ -243,7 +244,35 @@ fn current_user_settings_path() -> Result<PathBuf, SettingsError> {
     Ok(path)
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "linux")]
+fn current_user_settings_path() -> Result<PathBuf, SettingsError> {
+    linux_settings_path(
+        std::env::var_os("XDG_CONFIG_HOME"),
+        std::env::var_os("HOME"),
+    )
+    .ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            "no absolute XDG_CONFIG_HOME or HOME for Flower settings",
+        )
+        .into()
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn linux_settings_path(xdg_config: Option<OsString>, home: Option<OsString>) -> Option<PathBuf> {
+    xdg_config
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .or_else(|| {
+            home.map(PathBuf::from)
+                .filter(|path| path.is_absolute())
+                .map(|path| path.join(".config"))
+        })
+        .map(|path| path.join("flower/settings.json"))
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "linux")))]
 fn current_user_settings_path() -> Result<PathBuf, SettingsError> {
     Err(SettingsError::UnsupportedPlatform)
 }
@@ -287,7 +316,7 @@ pub enum SettingsError {
     #[error("settings JSON is invalid: {0}")]
     Json(#[from] serde_json::Error),
 
-    #[error("the per-user settings path is only available on Windows")]
+    #[error("the per-user settings path is only available on Windows and Linux")]
     UnsupportedPlatform,
 }
 
@@ -466,9 +495,26 @@ mod tests {
         let _ = fs::remove_dir_all(parent);
     }
 
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "linux")]
     #[test]
-    fn current_user_store_is_explicitly_unsupported_off_windows() {
+    fn linux_current_user_store_uses_only_absolute_paths() {
+        assert_eq!(
+            linux_settings_path(Some("/cfg".into()), Some("/home/user".into())),
+            Some("/cfg/flower/settings.json".into())
+        );
+        for config in [None, Some("".into()), Some("relative/path".into())] {
+            assert_eq!(
+                linux_settings_path(config, Some("/home/user".into())),
+                Some("/home/user/.config/flower/settings.json".into())
+            );
+        }
+        assert_eq!(linux_settings_path(None, Some("relative".into())), None);
+        assert_eq!(linux_settings_path(None, None), None);
+    }
+
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    #[test]
+    fn current_user_store_is_explicitly_unsupported_on_other_targets() {
         assert!(matches!(
             SettingsStore::for_current_user(),
             Err(SettingsError::UnsupportedPlatform)

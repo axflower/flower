@@ -8,6 +8,7 @@
 
 pub const TEXT_SERVICE_DESCRIPTION: &str = crate::registration::FLOWER_TEXT_SERVICE_DESCRIPTION;
 
+/// Reports whether the Windows TSF frontend was built.
 pub fn is_supported_platform() -> bool {
     cfg!(target_os = "windows")
 }

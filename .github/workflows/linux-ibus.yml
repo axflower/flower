@@ -1,0 +1,24 @@
+name: Linux IBus
+
+on: [push, pull_request]
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install IBus
+        run: sudo apt-get update && sudo apt-get install -y ibus libibus-1.0-dev dbus
+      - name: Test core and IBus adapter
+        run: |
+          cargo fmt --all -- --check
+          cargo test --locked
+          cargo test --locked --features linux-ibus
+      - name: Test the installed component in an isolated session
+        run: make test-ibus
+      - name: Build Ubuntu package and test GTK input
+        run: |
+          sudo apt-get install -y dpkg-dev ibus-gtk3 libglib2.0-bin xvfb xauth xdotool yad
+          rustup component add rust-docs
+          python3 scripts/package-ubuntu.py
+          sh scripts/test-ubuntu-desktop.sh dist/flower-ibus_*_amd64.deb

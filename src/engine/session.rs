@@ -252,6 +252,12 @@ impl PinyinSession {
         self.current_page()
     }
 
+    /// Candidates across all pages in display order, for hosts that own the
+    /// candidate panel and need to render the complete lookup table.
+    pub fn candidates(&self) -> &[Candidate] {
+        &self.candidates
+    }
+
     fn commit_current(&mut self) -> Result<CompositionUpdate, EngineError> {
         let text = self
             .highlighted

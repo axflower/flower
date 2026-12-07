@@ -17,7 +17,15 @@ pub use candidate::{
     PopupPoint, PopupRect, PopupSize,
 };
 pub use composition::{CompositionController, CompositionHost};
-pub use windows::{is_supported_platform, TEXT_SERVICE_DESCRIPTION};
+pub use windows::TEXT_SERVICE_DESCRIPTION;
+
+/// Reports whether a native frontend was enabled at build time.
+pub fn is_supported_platform() -> bool {
+    cfg!(any(
+        target_os = "windows",
+        all(target_os = "linux", feature = "linux-ibus")
+    ))
+}
 
 #[cfg(target_os = "windows")]
 pub use windows::{DllCanUnloadNow, DllGetClassObject, FLOWER_TEXT_SERVICE_CLSID};
@@ -29,6 +37,9 @@ pub use popup::{CandidatePopupWindow, PopupError};
 mod tests {
     #[test]
     fn reports_the_current_host_platform() {
-        assert_eq!(super::is_supported_platform(), cfg!(target_os = "windows"));
+        assert_eq!(
+            super::is_supported_platform(),
+            cfg!(target_os = "windows") || cfg!(all(target_os = "linux", feature = "linux-ibus"))
+        );
     }
 }
