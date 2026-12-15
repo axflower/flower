@@ -4,7 +4,8 @@ use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use flower::user_dictionary::DictionaryStore;
+use flower::engine::CandidatePreference;
+use flower::user_dictionary::{DictionaryStore, WordAction};
 
 #[path = "../startup.rs"]
 mod startup;
@@ -30,6 +31,7 @@ const USAGE: &str = "Flower 设置程序
   flower-settings dictionary remove <canonical-pinyin> <text> [--domain <name>]
   flower-settings dictionary domain <name> on|off
   flower-settings dictionary learning on|off
+  flower-settings dictionary word <add|pin|lower|hide|reset|delete> <canonical-pinyin> <text>
   flower-settings dictionary clear-learning
   flower-settings unicode U+<hex>
 
@@ -65,6 +67,7 @@ enum Command {
     Domain(String, bool),
     Learning(bool),
     ClearLearning,
+    Word(WordAction, String, String),
 }
 
 fn text(value: &OsStr) -> Result<String, String> {
@@ -128,6 +131,18 @@ fn parse(args: &[OsString]) -> Result<Command, String> {
         [cmd, value] if cmd == "unicode" => Ok(Command::Unicode(unicode_scalar(&text(value)?)?)),
         [cmd, rest @ ..] if cmd == "dictionary" => match rest {
             [op] if op == "status" => Ok(Command::Status),
+            [op, action, pinyin, word] if op == "word" => {
+                let action = match text(action)?.as_str() {
+                    "add" => WordAction::Add,
+                    "pin" => WordAction::Prefer(CandidatePreference::Pin),
+                    "lower" => WordAction::Prefer(CandidatePreference::Lower),
+                    "hide" => WordAction::Prefer(CandidatePreference::Hide),
+                    "reset" => WordAction::Reset,
+                    "delete" => WordAction::Delete,
+                    _ => return Err("个人词操作无效。".to_owned()),
+                };
+                Ok(Command::Word(action, text(pinyin)?, text(word)?))
+            }
             [op] if op == "clear-learning" => Ok(Command::ClearLearning),
             [op, value] if op == "learning" => Ok(Command::Learning(switch(value)?)),
             [op, name, value] if op == "domain" => {
@@ -320,6 +335,7 @@ fn execute(command: Command) -> Result<(), String> {
         Command::Remove(pinyin, word, name) => store.remove_entry(&pinyin, &word, name.as_deref()),
         Command::Domain(name, enabled) => store.set_domain_enabled(&name, enabled),
         Command::Learning(enabled) => store.set_learning_enabled(enabled),
+        Command::Word(action, pinyin, word) => store.manage_word(&pinyin, &word, action),
         Command::ClearLearning => store.clear_learning(),
         _ => unreachable!(),
     };

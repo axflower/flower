@@ -212,7 +212,9 @@ fn native_tsf_clipboard_is_never_claimed_even_with_late_keyboard_state() {
     for (ctrl, modifiers) in [(0x11, Modifiers::CONTROL), (0xa2, Modifiers::NONE), (0xa3, Modifiers::NONE)] {
         let _keyboard = RoutedKeys::keyboard(modifiers, false);
         assert!(!unsafe { sink.OnKeyDown(&host.context, WPARAM(ctrl), LPARAM(1)) }.unwrap().as_bool());
-        for vk in [0x43, 0x56] {
+        // Direct TSF hosts can suppress an accelerator as soon as TestKeyDown
+        // claims it. Include navigation, digits, function keys and OEM keys.
+        for vk in (0x41..=0x5a).chain(0x30..=0x39).chain([0x08, 0x09, 0x0d, 0x20, 0x24, 0x25, 0x27, 0x2e, 0x70, 0xbb, 0xbd]) {
             let key = WPARAM(vk);
             for lp in [LPARAM(1), LPARAM(1 << 30)] {
                 assert!(!unsafe { sink.OnTestKeyDown(&host.context, key, lp) }.unwrap().as_bool(), "prediction claimed {vk:X} with Ctrl {ctrl:X}");
@@ -228,6 +230,13 @@ fn native_tsf_clipboard_is_never_claimed_even_with_late_keyboard_state() {
         assert!(!shared.borrow().as_ref().unwrap().english);
     }
     let keys = RoutedKeys::new(&host, &service, &shared);
+    shared.borrow_mut().as_mut().unwrap().settings.script_shortcut = false;
+    {
+        let _keyboard = RoutedKeys::keyboard(Modifiers::CONTROL.with_shift(), false);
+        assert!(!unsafe { sink.OnTestKeyDown(&host.context, WPARAM(0x46), LPARAM(1)) }.unwrap().as_bool());
+        assert!(!unsafe { sink.OnKeyDown(&host.context, WPARAM(0x46), LPARAM(1)) }.unwrap().as_bool());
+        assert_eq!(shared.borrow().as_ref().unwrap().settings.chinese_script, crate::ChineseScript::Simplified);
+    }
     assert!(keys.down(&host.context, 0x43, Modifiers::NONE, false));
     assert_eq!(read_document(&host, None), "c");
 }

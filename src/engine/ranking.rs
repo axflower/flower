@@ -23,15 +23,38 @@ pub struct WordLink {
     pub sequence: u64,
 }
 
+/// Explicit actions are scoped to a canonical reading and simplified text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CandidatePreference {
+    Pin,
+    Lower,
+    Hide,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct RankingSnapshot {
     pub sequence: u64,
+    pub(crate) preferences: HashMap<String, HashMap<String, CandidatePreference>>,
     pub words: HashMap<(String, String), (u32, u64)>,
     pub links: HashMap<(String, String, String), (u32, u64)>,
-    pub(crate) recent_choices: HashMap<String, (String, u64)>,
+    pub(crate) recent_choices: HashMap<String, (String, u64, u32)>,
 }
 
 impl RankingSnapshot {
+    pub(crate) fn preference(&self, candidate: &super::Candidate) -> Option<CandidatePreference> {
+        let reading = candidate
+            .comment
+            .strip_prefix(super::Candidate::SPELLING_PREFIX)
+            .or_else(|| {
+                candidate
+                    .comment
+                    .strip_prefix(super::Candidate::COMPLETION_PREFIX)
+            })
+            .unwrap_or(&candidate.comment);
+        self.preferences.get(&candidate.text)?.get(reading).copied()
+    }
+
     pub fn word_bonus(&self, pinyin: &str, text: &str) -> i64 {
         if self.words.is_empty() {
             return 0;
@@ -39,12 +62,29 @@ impl RankingSnapshot {
         self.words
             .get(&(pinyin.to_owned(), text.to_owned()))
             .map_or(0, |&(count, last)| {
-                let preference = self
-                    .recent_choices
-                    .get(pinyin)
-                    .filter(|(selected, _)| selected == text)
-                    .map_or(0, |(_, sequence)| recency(self.sequence, *sequence, 256));
-                count_bonus(count, 32) + recency(self.sequence, last, 320) + preference
+                let (preference, competing, latest_count) = self.recent_choices.get(pinyin).map_or(
+                    (0, 0, count),
+                    |(selected, sequence, latest)| {
+                        let strength = recency(self.sequence, *sequence, 256);
+                        if selected == text {
+                            (strength, 0, count)
+                        } else {
+                            (0, strength, *latest)
+                        }
+                    },
+                );
+                // Repeated multi-character selections can outweigh a generic
+                // frequency prior even after the recency window has expired.
+                let habit = if text.chars().nth(1).is_some() {
+                    // Only damp the excess over a recently chosen homophone.
+                    // Equal histories must still let the matching context win.
+                    let prior = |n: u32| i64::from(n.max(1).ilog2().min(5)) * 224;
+                    let excess = (prior(count) - prior(latest_count)).max(0);
+                    prior(count) - excess * competing / 256
+                } else {
+                    0
+                };
+                habit + count_bonus(count, 32) + recency(self.sequence, last, 320) + preference
             })
     }
 
@@ -53,12 +93,16 @@ impl RankingSnapshot {
         // RecentWord order is commit/event order. Later entries win a tie
         // within one commit, independent of HashMap iteration order.
         for word in recent.iter().filter(|word| word.sequence != 0) {
+            let count = self
+                .words
+                .get(&(word.pinyin.clone(), word.text.clone()))
+                .map_or(1, |v| v.0);
             let choice = self
                 .recent_choices
                 .entry(word.pinyin.clone())
-                .or_insert_with(|| (word.text.clone(), word.sequence));
+                .or_insert_with(|| (word.text.clone(), word.sequence, count));
             if word.sequence >= choice.1 {
-                *choice = (word.text.clone(), word.sequence);
+                *choice = (word.text.clone(), word.sequence, count);
             }
         }
     }
@@ -68,23 +112,40 @@ impl RankingSnapshot {
         if self.links.is_empty() {
             return local + public_link_bonus(prefix, text);
         }
-        let prefix = short_suffix(prefix);
+        let prefix = han_suffix(prefix);
         // Confirmed words may follow an arbitrary verified host prefix. Match
         // a saved word suffix there without persisting longer host passages.
-        let personal = prefix
-            .char_indices()
-            .filter_map(|(offset, _)| {
-                self.links
-                    .get(&(
-                        prefix[offset..].to_owned(),
-                        pinyin.to_owned(),
-                        text.to_owned(),
-                    ))
-                    .map(|&(count, last)| count_bonus(count, 48) + recency(self.sequence, last, 96))
-            })
-            .max()
-            .unwrap_or(0);
-        personal + local + public_link_bonus(&prefix, text)
+        // Small histories are common on first use. A bounded scan avoids
+        // allocating three strings per suffix for every speculative edge.
+        let personal = if self.links.len() <= 32 {
+            self.links
+                .iter()
+                .filter(|((left, reading, word), _)| {
+                    !left.is_empty() && word == text && reading == pinyin && prefix.ends_with(left)
+                })
+                .map(|(_, &(count, last))| {
+                    count_bonus(count, 48) + recency(self.sequence, last, 96)
+                })
+                .max()
+                .unwrap_or(0)
+        } else {
+            prefix
+                .char_indices()
+                .filter_map(|(offset, _)| {
+                    self.links
+                        .get(&(
+                            prefix[offset..].to_owned(),
+                            pinyin.to_owned(),
+                            text.to_owned(),
+                        ))
+                        .map(|&(count, last)| {
+                            count_bonus(count, 48) + recency(self.sequence, last, 96)
+                        })
+                })
+                .max()
+                .unwrap_or(0)
+        };
+        personal + local + public_link_bonus(prefix, text)
     }
 }
 
@@ -230,14 +291,18 @@ fn recency(now: u64, last: u64, maximum: i64) -> i64 {
 }
 
 pub fn short_suffix(text: &str) -> String {
-    text.chars()
+    han_suffix(text).to_owned()
+}
+
+fn han_suffix(text: &str) -> &str {
+    let start = text
+        .char_indices()
         .rev()
-        .take_while(|c| is_han(*c))
         .take(4)
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
-        .collect()
+        .take_while(|(_, c)| is_han(*c))
+        .last()
+        .map_or(text.len(), |(i, _)| i);
+    &text[start..]
 }
 
 pub fn is_han(c: char) -> bool {
@@ -291,8 +356,56 @@ fn phrase_link_bonus(prefix: &str, text: &str) -> i64 {
         {
             448
         }
+        // Prefer plausible adjacent words before the beam is pruned. Larger
+        // values offset a word boundary when a rarer homophone spans it.
+        "到家" | "到家了" | "到家没" | "到家了吗" | "到公司" | "到学校" | "到了" | "回家了"
+            if matches!(last, '我' | '你' | '他' | '她' | '们' | '刚') =>
+        {
+            1600
+        }
+        "今天" | "昨天" | "明天" if matches!(last, '我' | '你' | '他' | '她') => 960,
+        "到" | "到了" | "到家" if prefix.ends_with("今天") || prefix.ends_with("明天") => {
+            768
+        }
+        "没" | "了没" | "了吗" if prefix.ends_with("到家") || prefix.ends_with("吃饭") => {
+            1856
+        }
+        "见" | "见吧" | "见面" | "见面吧"
+            if matches!(last, '口' | '站' | '厅' | '院' | '楼' | '场' | '店') =>
+        {
+            1536
+        }
+        "吧" if last == '见' => 1920,
+        "本州" if prefix.ends_with("日本") => 1024,
+        "例会"
+            if [
+                "项目", "部门", "团队", "每周", "周一", "召开", "参加", "工作",
+            ]
+            .iter()
+            .any(|s| prefix.ends_with(s)) =>
+        {
+            1280
+        }
+        "评审会" | "讨论会" | "例会" | "晨会" | "周会" if last == '开' => 1536,
+        "改到" | "提前到" | "推迟到" if matches!(last, '议' | '会' | '试' | '间' | '程' | '动') => {
+            1088
+        }
+        "上午" | "下午" | "明天" | "周一" | "下周" if prefix.ends_with("改到") => 576,
+        "收到邮件" | "收到通知" | "收到消息" | "收到回复" | "收到后"
+            if matches!(last, '在' | '已' | '请' | '未') =>
+        {
+            1152
+        }
+        "邮件" | "通知" | "消息" | "回复" | "附件" if prefix.ends_with("收到") => 960,
+        "受到" if prefix.ends_with("可能会") || prefix.ends_with("将会") => 704,
+        "语言模型" | "数据模型" if last == '大' => 1408,
         "背景" if matches!(last, '换' | '改') || prefix.ends_with("设置") => 256,
-        "伤害" if prefix.ends_with("受到") || prefix.ends_with("造成") => 448,
+        "伤害" | "影响" | "损失" if prefix.ends_with("受到") || prefix.ends_with("造成") => {
+            1280
+        }
+        "再聊" | "再说" | "再见" if prefix.ends_with("明天") || prefix.ends_with("下次") => {
+            640
+        }
         "呀" | "啦" | "呢" | "嘛" | "啊" | "吧"
             if [
                 "下班",

@@ -3746,6 +3746,10 @@ mod windows_exports {
                 if !this.target.is_current() {
                     return Ok(());
                 }
+                if let Some(marker) = crate::engine::PinyinSession::separator_marker(&text) {
+                    *this.result.borrow_mut() = marker.to_owned();
+                    return Ok(());
+                }
                 *this.result.borrow_mut() = text
                     .chars()
                     .rev()
@@ -4738,6 +4742,16 @@ mod windows_exports {
                     && target.context_generation.map_or(true, |generation| {
                         generation == active.context_generation.get()
                     });
+                if update.commit.is_some() {
+                    if let Some(entry) = entry.as_mut() {
+                        entry.router.finish_repair(
+                            still_focused
+                                && learning_allowed
+                                && active.adaptive_ranking_enabled
+                                && active.ranking_data.learning_enabled,
+                        );
+                    }
+                }
                 if target.switch_to_english && still_focused {
                     active.english = true;
                 }
@@ -4748,8 +4762,12 @@ mod windows_exports {
                     )
                 {
                     let mut ranking_data = active.ranking_data.clone();
-                    ranking_data.rankings = active.rankings.as_ref().clone();
-                    ranking_data.auto_phrases = active.auto_phrases.as_ref().clone();
+                    if ranking_data.rankings != *active.rankings {
+                        ranking_data.rankings.clone_from(&active.rankings);
+                    }
+                    if ranking_data.auto_phrases != *active.auto_phrases {
+                        ranking_data.auto_phrases.clone_from(&active.auto_phrases);
+                    }
                     let index = ranking_data
                         .remember_commit(&events, &phrase_events, &word_events, &word_prefix)
                         .and_then(|()| {
@@ -5029,6 +5047,7 @@ mod windows_exports {
                             Err(_) => local_data_error = true,
                         }
                         adaptive_ranking_enabled = data.adaptive_ranking_enabled;
+                        ranking_data.preferences.clone_from(&data.preferences);
                         if adaptive_ranking_enabled {
                             ranking_data = data.clone();
                             rankings = Arc::new(data.rankings.clone());
@@ -5452,7 +5471,14 @@ mod windows_exports {
         sync_idle_rankings(shared, token, &mut entry.router);
         // Only the real key path requests a read edit session; OnTest remains
         // prediction-only. Always replace, including failure with empty context.
-        let prefix = if entry.router.is_composing() || event.is_some_and(starts_pinyin) {
+        let separator = event.is_some_and(|e| {
+            matches!(
+                e.key,
+                crate::engine::Key::Char('.' | ':' | '/' | '\\' | '_' | '?' | '&' | '#')
+            )
+        });
+        let prefix = if entry.router.is_composing() || event.is_some_and(starts_pinyin) || separator
+        {
             capture_ranking_prefix(
                 context,
                 client_id,
@@ -5712,7 +5738,7 @@ mod windows_exports {
                 record(Stage::TestKeyFocus, S_FALSE);
                 return Ok(FALSE);
             };
-            if host_clipboard_key(&self.get_impl().activation, context, wparam.0) {
+            if host_control_key(&self.get_impl().activation, context, wparam.0) {
                 return Ok(FALSE);
             }
             if needs_physical_key_callback(
@@ -5779,7 +5805,7 @@ mod windows_exports {
                 return Err(E_UNEXPECTED.into());
             }
             if context
-                .is_some_and(|ctx| host_clipboard_key(&self.get_impl().activation, ctx, wparam.0))
+                .is_some_and(|ctx| host_control_key(&self.get_impl().activation, ctx, wparam.0))
             {
                 return Ok(FALSE);
             }
@@ -5820,7 +5846,7 @@ mod windows_exports {
                 }
                 return Ok(FALSE);
             };
-            if host_clipboard_key(&self.get_impl().activation, context, wparam.0) {
+            if host_control_key(&self.get_impl().activation, context, wparam.0) {
                 return Ok(FALSE);
             }
             let shift = shift_identity(wparam.0, lparam);

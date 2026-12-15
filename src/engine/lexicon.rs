@@ -338,11 +338,25 @@ impl Lexicon {
             .collect()
     }
 
+    #[cfg(test)]
     pub(crate) fn mixed_prefix_choices(
         &self,
         raw: &str,
         expanded: &mut usize,
         total_limit: usize,
+    ) -> Vec<super::decoder::Choice> {
+        self.mixed_prefix_search(raw, expanded, total_limit, &mut false)
+    }
+
+    // A search can change on append only if it reached the old end, or
+    // stopped part-way through a possible full syllable. Report both even
+    // when that path did not produce a candidate.
+    pub(crate) fn mixed_prefix_search(
+        &self,
+        raw: &str,
+        expanded: &mut usize,
+        total_limit: usize,
+        extendible: &mut bool,
     ) -> Vec<super::decoder::Choice> {
         if raw.is_empty()
             || !raw.bytes().all(|b| b.is_ascii_lowercase() || b == b'\'')
@@ -377,6 +391,7 @@ impl Lexicon {
                     matches.push((entry, abbreviated, offset));
                 }
             }
+            *extendible |= offset == raw.len();
             if offset == raw.len() || admitted == MIXED_BUDGET || *expanded == total_limit {
                 continue;
             }
@@ -397,6 +412,7 @@ impl Lexicon {
                         continue;
                     }
                     if !raw[offset..].starts_with(token) {
+                        *extendible |= token.starts_with(&raw[offset..]);
                         continue;
                     }
                     let mut end = offset + token.len();
@@ -435,6 +451,14 @@ impl Lexicon {
             .collect()
     }
 
+    // For an unseparated append only the new endpoint can introduce an
+    // exact/initial edge. Conservatively rebuild for possible erhua too.
+    pub(crate) fn may_end_edge(&self, raw: &str) -> bool {
+        (raw.ends_with('r') && raw.len() <= 33 && self.builtin)
+            || self.entries.contains_key(raw)
+            || self.initials.contains_key(raw)
+    }
+
     pub(crate) fn graph_choices(&self, raw: &str, per_end: usize) -> Vec<super::decoder::Choice> {
         let mut choices = self.prefix_choices_limited(raw, per_end);
         for end in 1..=raw.len() {
@@ -469,9 +493,9 @@ impl Lexicon {
 
     /// Returns ranked candidates for an exact Pinyin key.
     pub fn lookup(&self, pinyin: &str) -> Vec<Candidate> {
-        self.exact_choices(pinyin)
-            .into_iter()
-            .map(|choice| choice.candidate)
+        // Direct lookup needs neither beam scores nor per-word learning events.
+        self.exact_matches(pinyin)
+            .map(|entry| Candidate::new(entry.text, entry.reading))
             .collect()
     }
 
@@ -574,6 +598,59 @@ impl Lexicon {
         reached[chars.len()]
     }
 
+    /// A missing retroflex h can itself form an exact word. Offer a familiar
+    /// alternative without replacing it. Long whole phrases also get a small
+    /// transposition pass before the less specific two-word search.
+    pub(crate) fn common_spelling_variant(&self, raw: &str) -> Option<super::decoder::Choice> {
+        if !(4..=24).contains(&raw.len()) || !raw.bytes().all(|b| b.is_ascii_lowercase()) {
+            return None;
+        }
+        let exact = self.entries.contains_key(raw);
+        let mut key = raw.to_owned();
+        let probe = |key: &str, minimum: usize| {
+            self.entries
+                .get(key)?
+                .into_iter()
+                .take(8)
+                .find(|entry| {
+                    entry.text.chars().count() >= minimum
+                        && entry.text.chars().count() == entry.reading.split('\'').count()
+                        && (entry.everyday
+                            || (minimum >= 5
+                                && entry.text.starts_with(['我', '你', '他', '她'])
+                                && entry.text.ends_with(['了', '吗', '吧', '呢']))
+                            || super::spoken_ranking::bonus(entry.text) >= 384
+                            || super::ranking::dialogue_bonus(entry.reading, entry.text) > 0)
+                        && super::single_spelling_edit(raw, entry.reading)
+                })
+                .map(|entry| {
+                    let mut c = entry.choice(raw.len());
+                    c.candidate
+                        .comment
+                        .insert_str(0, Candidate::SPELLING_PREFIX);
+                    c.events.clear();
+                    c
+                })
+        };
+        if !exact && raw.len() >= 10 {
+            for i in 1..raw.len() {
+                if raw.as_bytes()[i] != raw.as_bytes()[i - 1] {
+                    let pair = [raw.as_bytes()[i], raw.as_bytes()[i - 1]];
+                    key.replace_range(i - 1..=i, std::str::from_utf8(&pair).ok()?);
+                    if let Some(c) = probe(&key, 5) {
+                        return Some(c);
+                    }
+                    key.replace_range(i - 1..=i, &raw[i - 1..=i]);
+                }
+            }
+        }
+        if exact && matches!(raw.as_bytes()[0], b'z' | b'c' | b's') && raw.as_bytes()[1] != b'h' {
+            key.insert(1, 'h');
+            return probe(&key, 2);
+        }
+        None
+    }
+
     /// Bounded exact-key probes for standalone short-word spelling suggestions.
     pub(crate) fn short_spelling_choices(&self, raw: &str) -> Vec<super::decoder::Choice> {
         if !(4..=24).contains(&raw.len())
@@ -606,40 +683,55 @@ impl Lexicon {
         {
             return Vec::new();
         }
-        let mut keys = std::collections::BTreeSet::new();
-        for i in 0..raw.len() {
-            let mut key = raw.as_bytes().to_vec();
-            key.remove(i);
-            keys.insert(key);
+        // Zero sorts before every legal byte. Fixed-width keys therefore
+        // preserve the previous lexicographic query order and budget cutoff.
+        let n = raw.len();
+        let mut original = [0u8; 25];
+        original[..n].copy_from_slice(raw.as_bytes());
+        let mut keys = Vec::with_capacity(53 * n + 26);
+        for i in 0..n {
+            let mut key = original;
+            key.copy_within(i + 1..=n, i);
+            keys.push(key);
             for byte in b'a'..=b'z' {
                 if byte != raw.as_bytes()[i] {
-                    let mut key = raw.as_bytes().to_vec();
+                    let mut key = original;
                     key[i] = byte;
-                    keys.insert(key);
+                    keys.push(key);
                 }
             }
         }
-        for i in 0..=raw.len() {
+        for i in 0..=n {
+            let mut key = original;
+            key.copy_within(i..n, i + 1);
             for byte in b'a'..=b'z' {
-                let mut key = raw.as_bytes().to_vec();
-                key.insert(i, byte);
-                keys.insert(key);
+                key[i] = byte;
+                keys.push(key);
             }
         }
-        for i in 0..raw.len() - 1 {
-            let mut key = raw.as_bytes().to_vec();
+        for i in 0..n - 1 {
+            let mut key = original;
             key.swap(i, i + 1);
-            if key != raw.as_bytes() {
-                keys.insert(key);
+            if key != original {
+                keys.push(key);
             }
         }
+        keys.sort_unstable();
+        keys.dedup();
         let mut words = Vec::new();
         for key in &keys {
             if *queries >= limit {
                 break;
             }
             *queries += 1;
-            let key = std::str::from_utf8(key).expect("lowercase ASCII spelling");
+            let len = if key[n] != 0 {
+                n + 1
+            } else if key[n - 1] != 0 {
+                n
+            } else {
+                n - 1
+            };
+            let key = std::str::from_utf8(&key[..len]).expect("lowercase ASCII spelling");
             if let Some(entries) = self.entries.get(key) {
                 words.extend(entries.into_iter().filter(|entry| {
                     (2..=4).contains(&entry.text.chars().count())
@@ -868,17 +960,28 @@ impl Lexicon {
     }
 
     fn exact_choices_limited(&self, raw: &str, limit: usize) -> Vec<super::decoder::Choice> {
-        let compact = raw.replace('\'', "");
-        let mut seen = std::collections::HashSet::new();
-        self.entries
-            .get(&compact)
-            .into_iter()
-            .flatten()
-            .filter(|entry| super::segment::boundaries_match(raw, entry.reading))
-            .filter(|entry| seen.insert(entry.text))
+        self.exact_matches(raw)
             .take(limit)
             .map(|entry| entry.choice(raw.len()))
             .collect()
+    }
+
+    fn exact_matches<'a>(&'a self, raw: &'a str) -> impl Iterator<Item = LexiconEntry<'a>> {
+        let cleaned;
+        let separated = raw.contains('\'');
+        let compact = if separated {
+            cleaned = raw.replace('\'', "");
+            cleaned.as_str()
+        } else {
+            raw
+        };
+        let mut seen = std::collections::HashSet::new();
+        self.entries
+            .get(compact)
+            .into_iter()
+            .flatten()
+            .filter(move |entry| !separated || super::segment::boundaries_match(raw, entry.reading))
+            .filter(move |entry| seen.insert(entry.text))
     }
 
     pub(crate) fn prefix_choices(&self, raw: &str) -> Vec<super::decoder::Choice> {

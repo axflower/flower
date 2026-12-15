@@ -213,6 +213,7 @@ impl Host {
             self.last_error = None;
             return Ok(());
         }
+        self.session.set_host_prefix(&self.doc);
         let snapshot = self.session.clone();
         match self.session.process_key(event) {
             Ok(update) => {
@@ -508,6 +509,8 @@ impl Host {
             // A refused host edit must leave no personal evidence behind.
             return Ok(());
         }
+        self.session
+            .finish_repair(self.profile.learning && self.profile.adaptive_ranking);
         let prefix = short_suffix(&self.doc);
         self.doc.push_str(&text);
         self.persist(&prefix)

@@ -5,6 +5,12 @@ Pinyin key by key, watches the candidate window, commits into a simulated host
 document, lets the personal dictionary learn, restarts the session, and
 measures how much effort the user needed.
 
+The `office_sentences` suite covers ten longer full-spelling cases that
+were excluded from historical office metrics as known issues. They retain
+their original scenario IDs and keystrokes. Keeping them together preserves
+the older `office_writing` comparison and requires all 16 sentence targets
+to rank first. The reference run used 3.3034 keys per character.
+
 ## It is never part of the product build
 
 - `quality/` is its own Cargo workspace (`[workspace]` in `quality/Cargo.toml`),

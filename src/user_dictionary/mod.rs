@@ -12,8 +12,8 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::engine::{
-    promote_order, short_suffix, LearningEvent, PromotionEvent, RankingOrder, RankingSnapshot,
-    RecentWord, WordLink,
+    promote_order, short_suffix, CandidatePreference, LearningEvent, PromotionEvent, RankingOrder,
+    RankingSnapshot, RecentWord, WordLink,
 };
 
 pub const SCHEMA_VERSION: u32 = 4;
@@ -91,6 +91,8 @@ pub struct AutoPhrase {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct UserDictionary {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub preferences: Vec<PreferredWord>,
     pub schema_version: u32,
     pub generation: u64,
     pub learning_enabled: bool,
@@ -111,9 +113,26 @@ pub struct UserDictionary {
     pub word_links: Vec<WordLink>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PreferredWord {
+    pub pinyin: String,
+    pub text: String,
+    pub preference: CandidatePreference,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WordAction {
+    Add,
+    Prefer(CandidatePreference),
+    Reset,
+    Delete,
+}
+
 impl Default for UserDictionary {
     fn default() -> Self {
         Self {
+            preferences: Vec::new(),
             schema_version: SCHEMA_VERSION,
             generation: 0,
             learning_enabled: false,
@@ -134,27 +153,35 @@ impl UserDictionary {
     pub fn ranking_snapshot(&self) -> RankingSnapshot {
         let mut snapshot = RankingSnapshot {
             sequence: self.selection_sequence,
+            words: std::collections::HashMap::with_capacity(self.learned.len()),
+            links: std::collections::HashMap::with_capacity(self.word_links.len()),
             ..RankingSnapshot::default()
         };
-        let recent: std::collections::HashMap<_, _> = self
-            .recent_words
-            .iter()
-            .map(|r| ((r.pinyin.as_str(), r.text.as_str()), r.sequence))
-            .collect();
         for word in &self.learned {
-            let last = recent
-                .get(&(word.pinyin.as_str(), word.text.as_str()))
-                .copied()
-                .unwrap_or(0);
             snapshot
                 .words
-                .insert((word.pinyin.clone(), word.text.clone()), (word.count, last));
+                .insert((word.pinyin.clone(), word.text.clone()), (word.count, 0));
+        }
+        for recent in &self.recent_words {
+            if let Some((_, last)) = snapshot
+                .words
+                .get_mut(&(recent.pinyin.clone(), recent.text.clone()))
+            {
+                *last = recent.sequence;
+            }
         }
         for link in &self.word_links {
             snapshot.links.insert(
                 (link.prefix.clone(), link.pinyin.clone(), link.text.clone()),
                 (link.count, link.sequence),
             );
+        }
+        for item in &self.preferences {
+            snapshot
+                .preferences
+                .entry(item.text.clone())
+                .or_default()
+                .insert(item.pinyin.clone(), item.preference);
         }
         snapshot.index_recent_choices(&self.recent_words);
         snapshot
@@ -168,12 +195,7 @@ impl UserDictionary {
         prefix: &str,
     ) -> Result<(), DictionaryError> {
         validate_selection_commit(promotions, phrases, words, prefix)?;
-        for event in promotions {
-            promote_order(&mut self.rankings, event);
-            self.validate()?;
-        }
-        remember_auto_phrases(&mut self.auto_phrases, phrases)?;
-        self.remember_selection(words, prefix)?;
+        self.apply_commit(promotions, phrases, words, prefix)?;
         self.validate()?;
         if serde_json::to_vec_pretty(self)
             .map_err(|_| DictionaryError::InvalidData)?
@@ -182,6 +204,26 @@ impl UserDictionary {
         {
             return Err(DictionaryError::LimitExceeded);
         }
+        Ok(())
+    }
+
+    // Callers validate the entire batch before mutation, then validate and
+    // size-check the private result once before publication. Keep intermediate
+    // promotion limits even if a later promotion would evict an older order.
+    fn apply_commit(
+        &mut self,
+        promotions: &[PromotionEvent],
+        phrases: &[LearningEvent],
+        words: &[LearningEvent],
+        prefix: &str,
+    ) -> Result<(), DictionaryError> {
+        for event in promotions {
+            promote_order(&mut self.rankings, event);
+            validate_rankings(&self.rankings)?;
+            self.check_record_limit()?;
+        }
+        remember_auto_phrases(&mut self.auto_phrases, phrases)?;
+        self.apply_selection(words, prefix);
         Ok(())
     }
 
@@ -195,6 +237,14 @@ impl UserDictionary {
         validate_selection(events, prefix)?;
         if events.is_empty() {
             return Ok(());
+        }
+        self.apply_selection(events, prefix);
+        self.validate()
+    }
+
+    fn apply_selection(&mut self, events: &[LearningEvent], prefix: &str) {
+        if events.is_empty() {
+            return;
         }
         // Rebase all ages deterministically before overflow; no clock involved.
         if self.selection_sequence == u64::MAX {
@@ -259,7 +309,6 @@ impl UserDictionary {
             }
             previous = short_suffix(&event.text);
         }
-        self.validate()
     }
     /// A canonical TSV snapshot; learned counts are not static frequencies.
     pub fn lexicon_tsv(&self) -> Result<String, DictionaryError> {
@@ -313,6 +362,19 @@ impl UserDictionary {
         if self.schema_version != SCHEMA_VERSION {
             return Err(DictionaryError::UnsupportedVersion);
         }
+        if self.preferences.len() > 4096 {
+            return Err(DictionaryError::LimitExceeded);
+        }
+        let mut pairs = HashSet::new();
+        let mut pins = HashSet::new();
+        for p in &self.preferences {
+            validate_pair(&p.pinyin, &p.text)?;
+            if !pairs.insert((&p.pinyin, &p.text))
+                || (p.preference == CandidatePreference::Pin && !pins.insert(&p.pinyin))
+            {
+                return Err(DictionaryError::InvalidData);
+            }
+        }
         validate_rankings(&self.rankings)?;
         validate_auto_phrases(&self.auto_phrases)?;
         if self.recent_words.len() > MAX_RECENT_WORDS || self.word_links.len() > MAX_WORD_LINKS {
@@ -339,11 +401,36 @@ impl UserDictionary {
                 return Err(DictionaryError::InvalidData);
             }
         }
+        self.check_record_limit()?;
+        validate_entries(&self.entries)?;
+        let mut names = HashSet::new();
+        for domain in &self.domains {
+            validate_domain(&domain.name)?;
+            if !names.insert(&domain.name) {
+                return Err(DictionaryError::InvalidData);
+            }
+            validate_entries(&domain.entries)?;
+        }
+        let mut learned = HashSet::with_capacity(self.learned.len());
+        for entry in &self.learned {
+            validate_pair(&entry.pinyin, &entry.text)?;
+            if entry.count == 0
+                || entry.count > MAX_LEARNING_COUNT
+                || !learned.insert((&entry.pinyin, &entry.text))
+            {
+                return Err(DictionaryError::InvalidData);
+            }
+        }
+        Ok(())
+    }
+
+    fn check_record_limit(&self) -> Result<(), DictionaryError> {
         if self.domains.len() > MAX_RECORDS
             || self
                 .entries
                 .len()
                 .saturating_add(self.learned.len())
+                .saturating_add(self.preferences.len())
                 .saturating_add(self.auto_phrases.len())
                 .saturating_add(self.recent_words.len())
                 .saturating_add(self.word_links.len())
@@ -357,25 +444,6 @@ impl UserDictionary {
                 > MAX_RECORDS
         {
             return Err(DictionaryError::LimitExceeded);
-        }
-        validate_entries(&self.entries)?;
-        let mut names = HashSet::new();
-        for domain in &self.domains {
-            validate_domain(&domain.name)?;
-            if !names.insert(&domain.name) {
-                return Err(DictionaryError::InvalidData);
-            }
-            validate_entries(&domain.entries)?;
-        }
-        let mut learned = HashSet::new();
-        for entry in &self.learned {
-            validate_pair(&entry.pinyin, &entry.text)?;
-            if entry.count == 0
-                || entry.count > MAX_LEARNING_COUNT
-                || !learned.insert((&entry.pinyin, &entry.text))
-            {
-                return Err(DictionaryError::InvalidData);
-            }
         }
         Ok(())
     }
@@ -857,6 +925,54 @@ impl DictionaryStore {
         Ok(())
     }
 
+    /// A management edit invalidates outstanding learning batches. No edit
+    /// rewrites a bundled or imported domain dictionary.
+    pub fn manage_word(
+        &self,
+        pinyin: &str,
+        text: &str,
+        action: WordAction,
+    ) -> Result<(), DictionaryError> {
+        let pinyin = normalize_pair(pinyin, text)?;
+        self.update(true, |d| {
+            let pair = |p: &str, t: &str| p == pinyin && t == text;
+            d.preferences.retain(|item| {
+                !pair(&item.pinyin, &item.text)
+                    && !(action == WordAction::Prefer(CandidatePreference::Pin)
+                        && item.preference == CandidatePreference::Pin
+                        && item.pinyin == pinyin)
+            });
+            match action {
+                WordAction::Add => {
+                    if !d.entries.iter().any(|e| pair(&e.pinyin, &e.text)) {
+                        d.entries.push(DictionaryEntry {
+                            pinyin,
+                            text: text.to_owned(),
+                            weight: AUTO_PHRASE_WEIGHT,
+                        });
+                    }
+                }
+                WordAction::Prefer(preference) => d.preferences.push(PreferredWord {
+                    pinyin,
+                    text: text.to_owned(),
+                    preference,
+                }),
+                WordAction::Reset => {}
+                WordAction::Delete => {
+                    d.entries.retain(|e| !pair(&e.pinyin, &e.text));
+                    d.auto_phrases.retain(|e| !pair(&e.pinyin, &e.text));
+                    d.learned.retain(|e| !pair(&e.pinyin, &e.text));
+                    d.recent_words.retain(|e| !pair(&e.pinyin, &e.text));
+                    d.word_links
+                        .retain(|e| !pair(&e.pinyin, &e.text) && e.prefix != text);
+                    d.rankings
+                        .retain(|r| !r.candidates.iter().any(|c| pair(&c.pinyin, &c.text)));
+                }
+            }
+            Ok(true)
+        })
+    }
+
     pub fn remove_entry(
         &self,
         pinyin: &str,
@@ -962,7 +1078,7 @@ impl DictionaryStore {
             {
                 return Ok(false);
             }
-            dictionary.remember_commit(promotions, phrases, words, prefix)?;
+            dictionary.apply_commit(promotions, phrases, words, prefix)?;
             Ok(true)
         })
     }

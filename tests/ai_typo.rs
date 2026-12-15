@@ -14,6 +14,48 @@ fn typed(raw: &str) -> EngineRouter {
 }
 
 #[test]
+fn time_prefix_repair_offers_a_complete_question_without_replacing_the_original() {
+    for raw in [
+        "xinzaizainalishangban",
+        "xuanzaizainalishangban",
+        "xiaanzaizainalishangban",
+        "xinzaizainalijianmian",
+    ] {
+        let mut router = typed(raw);
+        let goal = if raw.ends_with("jianmian") {
+            "现在在哪里见面"
+        } else {
+            "现在在哪里上班"
+        };
+        let page = router.session().candidates_on_current_page();
+        assert!(!page[0].is_spelling());
+        assert!(page[1].is_spelling(), "{raw}: {page:?}");
+        assert_eq!(page[1].text, goal, "{raw}");
+        assert_eq!(
+            router.select_candidate(1).unwrap().commit.as_deref(),
+            Some(goal)
+        );
+        assert!(router.pending_learning().is_empty());
+        assert!(router.pending_promotions().is_empty());
+    }
+    let correct = typed("xianzaizainalishangban");
+    let page = correct.session().candidates_on_current_page();
+    assert_eq!(page[0].text, "现在在哪里上班");
+    assert!(!page[0].is_spelling());
+    assert_eq!(page.iter().filter(|c| c.text == page[0].text).count(), 1);
+    for raw in ["xin'zai'zai'nali'shangban", "xinzaizhelishangban"] {
+        assert!(
+            !typed(raw)
+                .session()
+                .candidates_on_current_page()
+                .iter()
+                .any(|c| c.is_spelling() && c.text.starts_with("现在在")),
+            "{raw}"
+        );
+    }
+}
+
+#[test]
 fn spelling_suggestions_keep_original_first_and_commit_without_learning() {
     const READING: &str = "xian'zai'zai'na'li'shang'ban";
     for (raw, target) in [
@@ -42,6 +84,10 @@ fn spelling_suggestions_keep_original_first_and_commit_without_learning() {
         assert_eq!(update.candidates[0], first);
         assert_eq!(update.candidates[1].text, target);
         assert!(update.candidates[1].is_ai());
+        if raw == "xuanzaizainalishangban" {
+            assert_eq!(update.candidates[2].text, "现在在哪里上班");
+            assert!(update.candidates[2].is_spelling());
+        }
         let commit = router.process_key(KeyEvent::plain(Key::Char('2'))).unwrap();
         assert_eq!(commit.commit.as_deref(), Some(target));
         assert!(router.pending_learning().is_empty());
@@ -157,9 +203,15 @@ fn pinyin_typo_baseline() {
                 input.source, input.reading
             );
             if raw == "xuanzaizainalishangban" {
-                assert_eq!(result.corrected.as_deref(), Some("现在在哪里上班"));
+                // As in the structural test, a spelling edit to xuan must
+                // preserve 那. The separate lexical alternative offers 哪.
+                assert_eq!(input.source, "悬在在那里上班");
+                assert_eq!(result.corrected.as_deref(), Some("现在在那里上班"));
+                assert_eq!(result.reading, "xian'zai'zai'na'li'shang'ban");
+                assert!(flower::ai::valid_response(&request, &result));
             }
         } else {
+            assert_ne!(raw, "xuanzaizainalishangban");
             println!("ai_input=None");
         }
     }

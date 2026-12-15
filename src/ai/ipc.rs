@@ -790,6 +790,7 @@ mod platform {
             let name = test_name();
             let client_name = name.clone();
             let (ready, receive) = mpsc::channel();
+            let (accepted, connected) = mpsc::channel();
             let server = std::thread::spawn(move || {
                 let pipe = bind(&name, &sid).unwrap();
                 assert!(bind(&name, &sid).is_err(), "first-instance protection");
@@ -798,11 +799,15 @@ mod platform {
                 accept(pipe.0, &stop, Instant::now() + Duration::from_secs(3)).unwrap();
                 // Real token/SID check, not a mocked security decision.
                 peer(pipe.0, None, &sid).unwrap();
+                accepted.send(()).unwrap();
                 read_frame::<Request>(pipe.0, &stop, Instant::now() + Duration::from_millis(100))
                     .unwrap_err()
             });
             receive.recv_timeout(Duration::from_secs(3)).unwrap();
             let pipe = Handle::new(open(&client_name).unwrap()).unwrap();
+            // The EOF case must close during the frame read. Closing before
+            // accept completes would exercise a connection failure instead.
+            connected.recv_timeout(Duration::from_secs(3)).unwrap();
             let stop = AtomicBool::new(false);
             if !bytes.is_empty() {
                 operation(

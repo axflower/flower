@@ -56,18 +56,25 @@ fn physical_key_stamp(
 
 // Some hosts dispatch their accelerator only if the TSF test itself declines.
 // A direct TSF callback can arrive before the thread's keyboard table catches up.
-fn host_clipboard_key(shared: &SharedActivation, context: &ITfContext, vk: usize) -> bool {
-    if !matches!(vk, 0x43 | 0x56) {
-        return false;
-    }
-    // Keep explicitly assigned multi-modifier writing bindings available.
-    if [VK_SHIFT, VK_MENU, VK_LWIN, VK_RWIN].into_iter().any(virtual_key_is_down)
-        && current_writing_shortcut(shared, vk).is_some()
-    {
+fn host_control_key(shared: &SharedActivation, context: &ITfContext, vk: usize) -> bool {
+    // Modifier transitions must still reach both gesture state machines.
+    if writing_modifier(vk) != 0 {
         return false;
     }
     let control = [VK_CONTROL, VIRTUAL_KEY(0xa2), VIRTUAL_KEY(0xa3)]
         .into_iter().any(virtual_key_is_down);
+    if !control && !shared.try_borrow().ok().is_some_and(|s| s.as_ref().is_some_and(|a| a.writing_gesture.held & 1 != 0)) {
+        return false;
+    }
+    // An explicit multi-modifier binding remains an IME command. Never claim
+    // a plain Ctrl accelerator, including older writing bindings on Ctrl+C/V.
+    if control && [VK_SHIFT, VK_MENU, VK_LWIN, VK_RWIN].into_iter().any(virtual_key_is_down)
+        && (current_writing_shortcut(shared, vk).is_some()
+            || (vk == 0x46 && map_key_event(WPARAM(vk)).is_some_and(KeyEvent::is_script_toggle)
+                && shared.try_borrow().ok().is_some_and(|s| s.as_ref().is_some_and(|a| a.settings.script_shortcut))))
+    {
+        return false;
+    }
     let key = context_key(context).ok();
     let Ok(mut state) = shared.try_borrow_mut() else { return control };
     let Some(active) = state.as_mut() else { return control };

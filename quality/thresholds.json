@@ -12,6 +12,12 @@
       "mean_rank_max": 1.8,
       "mean_keystrokes_per_char_max": 3.5
     },
+    "office_sentences": {
+      "top1_rate_min": 1.0,
+      "first_page_rate_min": 1.0,
+      "mean_rank_max": 1.0,
+      "mean_keystrokes_per_char_max": 3.5
+    },
     "office_writing": {
       "top1_rate_min": 0.75,
       "first_page_rate_min": 0.9,

@@ -14,6 +14,180 @@ fn type_raw(raw: &str, size: usize) -> EngineRouter {
 }
 
 #[test]
+fn transpositions_and_repeated_keys_have_a_safe_default() {
+    for (raw, gold) in [
+        ("jintain", "今天"),
+        ("shagnhai", "上海"),
+        ("minngtian", "明天"),
+        ("nihoa", "你好"),
+        ("meiwnti", "没问题"),
+    ] {
+        let mut r = type_raw(raw, 7);
+        let first = &r.session().candidates()[0];
+        assert!(first.is_spelling(), "{raw}: {first:?}");
+        assert!(r.session().ai_input().is_none());
+        let update = r.process_key(KeyEvent::plain(Key::Space)).unwrap();
+        assert_eq!(update.commit.as_deref(), Some(gold));
+        assert!(r.pending_learning().is_empty() && r.pending_promotions().is_empty());
+    }
+    for raw in [
+        "jintian", "bei'jing", "shurfa", "nihao", "shanghai", "zhongguo",
+    ] {
+        assert!(
+            !type_raw(raw, 7).session().candidates()[0].is_spelling(),
+            "{raw}"
+        );
+    }
+}
+
+#[test]
+fn abbreviated_endings_leave_room_for_a_word_and_a_character() {
+    for raw in ["cflm", "chifanlm"] {
+        let r = type_raw(raw, 7);
+        let page = r.session().candidates_on_current_page();
+        assert_eq!(page[0].text, "吃饭了吗");
+        assert!(page.iter().any(|c| c.text == "吃饭了没"), "{raw}: {page:?}");
+        if raw.starts_with("chifan") {
+            assert!(page.iter().any(|c| c.text.chars().count() == 1));
+            assert!(page.iter().any(|c| c.text == "吃饭"));
+        }
+    }
+}
+
+#[test]
+fn uncertain_repairs_need_an_explicit_choice_and_a_successful_permitted_edit() {
+    for allowed in [false, true] {
+        let mut r = type_raw("xexie", 7);
+        assert!(!r.session().candidates()[0].is_spelling());
+        assert_eq!(
+            r.select_candidate(1).unwrap().commit.as_deref(),
+            Some("谢谢")
+        );
+        r.finish_repair(allowed);
+        for c in "xexie".chars() {
+            r.process_key(KeyEvent::plain(Key::Char(c))).unwrap();
+        }
+        assert_eq!(r.session().candidates()[0].is_spelling(), allowed);
+        assert!(r.pending_learning().is_empty());
+    }
+    assert!(!type_raw("xexie", 7).session().candidates()[0].is_spelling());
+}
+
+#[test]
+fn word_boundaries_and_adjoining_words_disambiguate_homophones() {
+    for (context, raw, gold) in [
+        ("", "dayuyanmoxing", "大语言模型"),
+        ("", "womenmingtianzailiaozhegewenti", "我们明天再聊这个问题"),
+        ("", "wojintiandaole", "我今天到了"),
+        ("", "womenmenkoujianba", "我们门口见吧"),
+        ("", "zaishoudaoshanghaihou", "在受到伤害后"),
+        ("", "shoudaoshanghai", "受到伤害"),
+        ("日本", "benzhou", "本州"),
+        ("", "benzhou", "本周"),
+        ("项目", "lihui", "例会"),
+        ("可能会", "shoudao", "受到"),
+    ] {
+        let mut r = type_raw("", 7);
+        r.set_host_prefix(context);
+        for c in raw.chars() {
+            r.process_key(KeyEvent::plain(Key::Char(c))).unwrap();
+        }
+        assert_eq!(
+            r.process_key(KeyEvent::plain(Key::Space))
+                .unwrap()
+                .commit
+                .as_deref(),
+            Some(gold),
+            "{context}:{raw}"
+        );
+    }
+}
+
+#[test]
+fn mixed_literals_and_numeric_separators_use_only_current_context() {
+    for literal in [
+        "3.14",
+        "09:30",
+        "2026/12/15",
+        "v1.2.3",
+        "192.168.1.1",
+        "abc123",
+        "test.",
+        "hello",
+        "code",
+        "mail@example.com",
+        "https://example.org/docs",
+        "build_id",
+    ] {
+        let mut r = type_raw("", 7);
+        let mut doc = String::new();
+        for c in literal.chars() {
+            r.set_host_prefix(&doc);
+            let key = KeyEvent::plain(Key::Char(c));
+            let predicted = r.test_key(key).unwrap();
+            let u = r.process_key(key).unwrap();
+            assert_eq!(predicted, u.handled);
+            if !u.handled {
+                doc.push(c);
+            }
+            doc.push_str(u.commit.as_deref().unwrap_or_default());
+        }
+        if r.is_composing() {
+            doc.push_str(
+                &r.process_key(KeyEvent::plain(Key::Enter))
+                    .unwrap()
+                    .commit
+                    .unwrap(),
+            );
+        }
+        assert_eq!(doc, literal);
+        assert!(r.pending_learning().is_empty());
+        assert!(r.pending_promotions().is_empty());
+    }
+    let mut r = type_raw("nihao", 7);
+    assert_eq!(
+        r.process_key(KeyEvent::plain(Key::Char('.')))
+            .unwrap()
+            .commit
+            .as_deref(),
+        Some("你好。")
+    );
+    r.set_host_prefix("12");
+    r.set_host_prefix("");
+    assert_eq!(
+        r.process_key(KeyEvent::plain(Key::Char('.')))
+            .unwrap()
+            .commit
+            .as_deref(),
+        Some("。")
+    );
+}
+
+#[test]
+fn explicit_partial_highlight_finishes_the_tail_before_punctuation() {
+    for (key, expected) in [(Key::Enter, "你好"), (Key::Char(','), "你好，")] {
+        let mut r = EngineRouter::from_lexicon_tsv("ni\t你\t10\nhao\t好\t10\nni'hao\t拟好\t999", 7)
+            .unwrap();
+        for c in "nihao".chars() {
+            r.process_key(KeyEvent::plain(Key::Char(c))).unwrap();
+        }
+        let n = r
+            .session()
+            .candidates_on_current_page()
+            .iter()
+            .position(|c| c.text == "你")
+            .unwrap();
+        assert!(n > 0);
+        for _ in 0..n {
+            r.process_key(KeyEvent::plain(Key::Down)).unwrap();
+        }
+        let u = r.process_key(KeyEvent::plain(key)).unwrap();
+        assert_eq!(u.commit.as_deref(), Some(expected));
+        assert!(!r.is_composing());
+    }
+}
+
+#[test]
 fn unsplit_syllables_and_explicit_boundaries() {
     for (raw, first) in [
         ("dian", "点"),

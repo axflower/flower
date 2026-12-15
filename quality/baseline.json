@@ -64,6 +64,14 @@
       "failed": 0,
       "gold_missing": 0
     },
+    "office_sentences": {
+      "top1_rate": 1.0,
+      "first_page_rate": 1.0,
+      "mean_rank": 1.0,
+      "mean_keystrokes_per_char": 3.3034,
+      "failed": 0,
+      "gold_missing": 0
+    },
     "office_writing": {
       "top1_rate": 0.8421,
       "first_page_rate": 0.9474,

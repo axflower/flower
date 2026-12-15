@@ -132,9 +132,23 @@ fn builtin_quality_examples() {
             router.process_key(KeyEvent::plain(Key::Char(c))).unwrap();
         }
         let input = router.ai_input().expect("eligible builtin first candidate");
-        assert_eq!(input.source, source, "{raw}");
+        // Keep the original error as an independent real model fixture even
+        // when the dictionary now gets the greeting right on its own.
         let corrected = model.correct(source).unwrap();
         assert_eq!(corrected.as_deref(), Some(gold), "{raw}");
+        assert_eq!(model.correct(gold).unwrap(), None, "correct control {gold}");
+        if raw.starts_with("zhu") {
+            assert_eq!(input.source, gold, "{raw}");
+            let first = &router.session().candidates_on_current_page()[0];
+            assert_eq!(first.text, gold);
+            assert!(!first.is_ai());
+            assert_eq!(
+                router.select_candidate(0).unwrap().commit.as_deref(),
+                Some(gold)
+            );
+            continue;
+        }
+        assert_eq!(input.source, source, "{raw}");
         let update = router
             .apply_ai_candidate(&input, gold)
             .expect("AI candidate");
@@ -142,7 +156,12 @@ fn builtin_quality_examples() {
             .candidates
             .iter()
             .any(|c| c.is_ai() && c.text == gold));
-        assert_eq!(model.correct(gold).unwrap(), None, "correct control {gold}");
+        assert_eq!(
+            router.select_candidate(1).unwrap().commit.as_deref(),
+            Some(gold)
+        );
+        assert!(router.pending_learning().is_empty());
+        assert!(router.pending_promotions().is_empty());
         println!("builtin\t{raw}\t{source}\t{gold}\tinserted=true\tcontrol=None");
     }
 }

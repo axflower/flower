@@ -413,7 +413,13 @@ pub fn filter_logits(
         }
         let mut chars = vocab[best].chars();
         let c = chars.next().ok_or("AI output invalid")?;
-        if chars.next().is_some() || !('\u{4e00}'..='\u{9fff}').contains(&c) {
+        // A sentence alone cannot establish which third-person referent
+        // the writer intended. Keep independent high-confidence edits.
+        let pronoun = |ch| matches!(ch, '他' | '她' | '它' | '牠' | '祂');
+        if chars.next().is_some()
+            || !('\u{4e00}'..='\u{9fff}').contains(&c)
+            || (pronoun(original) && pronoun(c))
+        {
             corrected.push(original);
             continue;
         }

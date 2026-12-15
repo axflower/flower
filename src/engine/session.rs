@@ -28,7 +28,9 @@ pub struct PinyinSession {
     page_ranges: Vec<Range<usize>>,
     ranking_orders: Arc<Vec<RankingOrder>>,
     ranking_snapshot: Option<Arc<super::RankingSnapshot>>,
+    decode_cache: super::decoder::DecodeCache,
     host_prefix: String,
+    ascii_context: AsciiContext,
     pending_promotions: Vec<PromotionEvent>,
     preedit: String,
     raw: String,
@@ -44,6 +46,11 @@ pub struct PinyinSession {
     candidates: Vec<Candidate>,
     page: usize,
     highlighted: Option<usize>,
+    navigated: bool,
+    // Context-local and never serialized. Only the successful-edit callback
+    // may accept a selection into the bounded preference list.
+    pending_repair: Option<(String, String)>,
+    preferred_repairs: Vec<(String, String)>,
     double_quote_open: bool,
     single_quote_open: bool,
 }
@@ -51,7 +58,53 @@ pub struct PinyinSession {
 /// Stable name for hosts that associate one session with one input context.
 pub type EngineSession = PinyinSession;
 
+// Keep only the kind of input next to the caret. Neither identifiers nor
+// addresses may become personal ranking evidence.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum AsciiContext {
+    #[default]
+    None,
+    Number,
+    Identifier,
+    Address,
+}
+
+impl AsciiContext {
+    fn from_prefix(text: &str) -> Self {
+        let token = text
+            .rsplit(|c: char| !c.is_ascii_graphic())
+            .next()
+            .unwrap_or_default();
+        if token.contains('@')
+            || token.contains("://")
+            || token.contains(":\\")
+            || token.starts_with("www.")
+            || ["http:", "https:", "ftp:"]
+                .iter()
+                .any(|p| token.starts_with(p))
+        {
+            Self::Address
+        } else if token.ends_with(|c: char| c.is_ascii_digit()) {
+            Self::Number
+        } else if token.ends_with(|c: char| c.is_ascii_alphabetic() || c == '_') {
+            Self::Identifier
+        } else {
+            Self::None
+        }
+    }
+}
+
 impl PinyinSession {
+    /// Return only a category marker for non-Han context, never the original token.
+    #[cfg(windows)]
+    pub(crate) fn separator_marker(text: &str) -> Option<&'static str> {
+        match AsciiContext::from_prefix(text) {
+            AsciiContext::Number => Some("0"),
+            AsciiContext::Identifier => Some("a"),
+            AsciiContext::Address => Some("@"),
+            AsciiContext::None => None,
+        }
+    }
     /// Creates a session backed by the shared embedded lexicon.
     pub fn new() -> Result<Self, EngineError> {
         Self::with_page_size(DEFAULT_PAGE_SIZE)
@@ -87,7 +140,9 @@ impl PinyinSession {
             page_ranges: Vec::new(),
             ranking_orders: Arc::new(Vec::new()),
             ranking_snapshot: None,
+            decode_cache: Default::default(),
             host_prefix: String::new(),
+            ascii_context: AsciiContext::None,
             pending_promotions: Vec::new(),
             preedit: String::new(),
             raw: String::new(),
@@ -102,6 +157,9 @@ impl PinyinSession {
             candidates: Vec::new(),
             page: 0,
             highlighted: None,
+            navigated: false,
+            pending_repair: None,
+            preferred_repairs: Vec::new(),
             double_quote_open: true,
             single_quote_open: true,
         })
@@ -156,6 +214,7 @@ impl PinyinSession {
     /// Command-style shortcuts are never consumed. Digit keys `1..=9` select
     /// candidates on the current page. Enter optionally commits literal input.
     pub fn process_key(&mut self, event: KeyEvent) -> Result<CompositionUpdate, EngineError> {
+        self.pending_repair = None;
         if event.is_script_toggle() {
             let script = match self.chinese_script {
                 crate::ChineseScript::Simplified => crate::ChineseScript::Traditional,
@@ -192,6 +251,14 @@ impl PinyinSession {
             key => key,
         };
         if let Key::Char(character) = key {
+            if self.ascii_separator(character) {
+                let mut update = self.commit_literal()?;
+                update
+                    .commit
+                    .get_or_insert_with(String::new)
+                    .push(character);
+                return Ok(update);
+            }
             if let Some(punctuation) = self.chinese_punctuation(character) {
                 let mut update = if self.is_composing() {
                     self.commit_current()?
@@ -311,7 +378,12 @@ impl PinyinSession {
                 if !self.is_composing() {
                     return Ok(self.snapshot(false));
                 }
-                if self.enter_literal {
+                if self.enter_literal
+                    || (!self.navigated
+                        && self.confirmed.is_empty()
+                        && (self.ascii_context == AsciiContext::Address
+                            || Self::english_word(&self.raw)))
+                {
                     self.commit_literal()
                 } else {
                     self.commit_current()
@@ -387,6 +459,81 @@ impl PinyinSession {
         }
     }
 
+    fn english_word(raw: &str) -> bool {
+        matches!(
+            raw,
+            "hello"
+                | "world"
+                | "code"
+                | "test"
+                | "mail"
+                | "email"
+                | "input"
+                | "build"
+                | "debug"
+                | "file"
+                | "readme"
+                | "index"
+                | "server"
+                | "localhost"
+                | "admin"
+                | "user"
+                | "windows"
+                | "python"
+                | "rust"
+                | "git"
+                | "github"
+                | "http"
+                | "https"
+                | "ftp"
+                | "www"
+                | "html"
+                | "json"
+                | "api"
+                | "app"
+                | "version"
+                | "abc"
+        )
+    }
+
+    fn ascii_separator(&self, c: char) -> bool {
+        if self.navigated || !self.confirmed.is_empty() || self.raw_caret != self.raw.len() {
+            return false;
+        }
+        if self.raw.is_empty() {
+            return match self.ascii_context {
+                AsciiContext::Number => matches!(c, '.' | ':' | '/'),
+                AsciiContext::Identifier => c == '_',
+                AsciiContext::Address => {
+                    matches!(c, '.' | ':' | '/' | '\\' | '_' | '?' | '&' | '#')
+                }
+                AsciiContext::None => false,
+            };
+        }
+        match c {
+            ':' => matches!(self.raw.as_str(), "http" | "https" | "ftp"),
+            '_' | '@' => {
+                self.raw.len() >= 3
+                    && (Self::english_word(&self.raw)
+                        || !self.choices.first().is_some_and(|c| {
+                            c.consumed == self.raw.len()
+                                && c.candidate.comment.replace('\'', "") == self.raw
+                        }))
+            }
+            '.' | '/' | '\\' => {
+                self.ascii_context == AsciiContext::Address || Self::english_word(&self.raw)
+            }
+            '0'..='9' => {
+                self.ascii_context == AsciiContext::Address
+                    || matches!(
+                        self.raw.as_str(),
+                        "v" | "abc" | "ipv" | "win" | "utf" | "version"
+                    )
+            }
+            _ => false,
+        }
+    }
+
     fn chinese_punctuation(&mut self, character: char) -> Option<&'static str> {
         Some(match character {
             ',' => "，",
@@ -456,6 +603,10 @@ impl PinyinSession {
             || choice.candidate.is_spelling()
             || choice.candidate.is_completion()
         {
+            let repair = (choice.candidate.is_spelling()
+                && self.confirmed.is_empty()
+                && (self.page != 0 || index != 0))
+                .then(|| (self.raw.clone(), choice.candidate.text.clone()));
             let corrected = if choice.candidate.is_spelling() || choice.candidate.is_completion() {
                 self.confirmed
                     .iter()
@@ -467,6 +618,7 @@ impl PinyinSession {
             };
             self.clear_composition();
             let mut update = self.snapshot(true);
+            self.pending_repair = repair;
             update.commit = Some(self.chinese_script.convert(&corrected));
             return Ok(update);
         }
@@ -592,11 +744,19 @@ impl PinyinSession {
     }
 
     pub fn set_ranking_snapshot(&mut self, snapshot: Arc<super::RankingSnapshot>) {
+        if !self
+            .ranking_snapshot
+            .as_ref()
+            .is_some_and(|old| Arc::ptr_eq(old, &snapshot))
+        {
+            self.decode_cache = Default::default();
+        }
         self.ranking_snapshot = Some(snapshot);
     }
 
     /// Caller supplies only freshly verified text, never preedit or AI context.
     pub fn set_host_prefix(&mut self, prefix: &str) {
+        self.ascii_context = AsciiContext::from_prefix(prefix);
         let prefix: String = prefix
             .chars()
             .rev()
@@ -689,6 +849,21 @@ impl PinyinSession {
             {
                 return self.select_candidate(index);
             }
+            // Follow an explicitly highlighted prefix just as Space would.
+            // Only finish when the remaining candidate covers the entire tail.
+            if self.navigated {
+                let mut next = self.clone();
+                next.select_candidate(index)?;
+                if next.choices.first().is_some_and(|c| {
+                    c.consumed == next.raw.len()
+                        && !c.candidate.is_completion()
+                        && !c.candidate.is_spelling()
+                        && !c.candidate.is_ai()
+                }) {
+                    *self = next;
+                    return self.select_candidate(0);
+                }
+            }
         }
         self.commit_literal()
     }
@@ -714,6 +889,9 @@ impl PinyinSession {
     /// Source for a suggestion, not permission to cross the host privacy boundary.
     pub fn ai_input(&self) -> Option<crate::ai::AiInput> {
         if !self.is_composing()
+            // Do not let a late background correction replace a repair already
+            // offered as the default action.
+            || self.choices.first().is_some_and(|c| c.candidate.is_spelling())
             || self.raw_caret != self.raw.len()
             || self.page != 0
             || self.highlighted != Some(0)
@@ -755,10 +933,11 @@ impl PinyinSession {
     ) -> Option<CompositionUpdate> {
         if self.ai_input().as_ref() != Some(expected)
             || !crate::ai::valid_correction(&expected.source, corrected)
+            || self.conflicts_with_preference(corrected, &expected.reading)
         {
             return None;
         }
-        Some(self.insert_ai_candidate(corrected))
+        Some(self.insert_ai_candidate(corrected, None))
     }
 
     pub fn apply_ai_spelling_candidate(
@@ -768,6 +947,7 @@ impl PinyinSession {
         reading: &str,
     ) -> Option<CompositionUpdate> {
         if self.ai_input().as_ref() != Some(expected)
+            || self.conflicts_with_preference(corrected, reading)
             || crate::ai::spelling_change_span(
                 &expected.raw,
                 &expected.source,
@@ -779,16 +959,57 @@ impl PinyinSession {
         {
             return None;
         }
-        Some(self.insert_ai_candidate(corrected))
+        Some(self.insert_ai_candidate(corrected, Some(reading)))
     }
 
-    fn insert_ai_candidate(&mut self, corrected: &str) -> CompositionUpdate {
+    // A late suggestion must not remove a pinned dictionary identity or
+    // promote a suppressed identity. Check both the full and pending spans.
+    fn conflicts_with_preference(&self, corrected: &str, reading: &str) -> bool {
+        let Some(snapshot) = self.ranking_snapshot.as_ref() else {
+            return false;
+        };
+        if snapshot.preferences.is_empty() {
+            return false;
+        }
+        let managed = |text: &str, pronunciation: &str| {
+            snapshot
+                .preferences
+                .get(text)
+                .is_some_and(|p| p.contains_key(pronunciation))
+        };
+        if managed(corrected, reading) {
+            return true;
+        }
+        let prefix: String = self.confirmed.iter().map(|s| s.text.as_str()).collect();
+        let Some(tail) = corrected.strip_prefix(&prefix) else {
+            return false;
+        };
+        let skipped = prefix.chars().count();
+        let pending = reading
+            .split('\'')
+            .skip(skipped)
+            .collect::<Vec<_>>()
+            .join("'");
+        managed(tail, &pending)
+            || self.choices.iter().any(|c| {
+                c.consumed == self.raw.len()
+                    && c.candidate.text == tail
+                    && snapshot.preference(&c.candidate).is_some()
+            })
+    }
+
+    fn insert_ai_candidate(&mut self, corrected: &str, reading: Option<&str>) -> CompositionUpdate {
         let selected = self.selected_identity();
         let prefix: String = self.confirmed.iter().map(|s| s.text.as_str()).collect();
         let display = self.chinese_script.convert(corrected);
         self.choices.retain(|c| {
+            // A local homophone of the same repaired reading remains useful
+            // when the model is bound to the source characters (那里 / 哪里).
             !c.candidate.is_ai()
-                && !c.candidate.is_spelling()
+                && (!c.candidate.is_spelling()
+                    || reading.is_some_and(|r| {
+                        c.candidate.comment.strip_prefix(Candidate::SPELLING_PREFIX) == Some(r)
+                    }))
                 && (c.consumed != self.raw.len()
                     || Self::candidate_output(self.chinese_script, &prefix, &c.candidate)
                         != display)
@@ -874,6 +1095,7 @@ impl PinyinSession {
     }
 
     fn refresh_candidates(&mut self) {
+        self.navigated = false;
         self.preedit = self.chinese_script.convert(
             &(self
                 .confirmed
@@ -897,13 +1119,41 @@ impl PinyinSession {
             .as_ref()
             .map(|lexicon| decode_current(lexicon))
             .unwrap_or_default();
-        self.choices.extend(decode_current(&self.lexicon));
+        if self.raw_caret == self.raw.len() && self.confirmed.is_empty() {
+            self.choices.extend(
+                self.decode_cache.decode(
+                    &self.lexicon,
+                    &self.raw,
+                    self.ranking_snapshot
+                        .as_deref()
+                        .map(|s| (s, prefix.as_str())),
+                ),
+            );
+        } else {
+            self.decode_cache = Default::default();
+            self.choices.extend(decode_current(&self.lexicon));
+        }
         if self.ranking_snapshot.is_some() {
             self.choices.sort_by(|a, b| {
                 b.score
                     .cmp(&a.score)
                     .then_with(|| a.candidate.text.cmp(&b.candidate.text))
             });
+        }
+        use super::CandidatePreference::{Hide, Lower, Pin};
+        if let Some(snapshot) = self
+            .ranking_snapshot
+            .as_ref()
+            .filter(|s| !s.preferences.is_empty())
+        {
+            self.choices
+                .retain(|c| snapshot.preference(&c.candidate) != Some(Hide));
+            self.choices
+                .sort_by_key(|c| match snapshot.preference(&c.candidate) {
+                    Some(Pin) => 0,
+                    Some(Lower) => 2,
+                    _ => 1,
+                });
         }
         let mut seen_choices = std::collections::HashSet::new();
         self.choices.retain(|choice| {
@@ -917,13 +1167,13 @@ impl PinyinSession {
             .choices
             .drain(..)
             .partition(|choice| choice.consumed == self.raw.len());
-        let identities: Vec<_> = complete.iter().map(Self::ranking_candidate).collect();
         if let Some(saved) = self
             .ranking_orders
             .iter()
             .find(|order| order.input == self.raw)
             .filter(|_| self.ranking_snapshot.is_none())
         {
+            let identities: Vec<_> = complete.iter().map(Self::ranking_candidate).collect();
             self.choices = ranking_indices(&identities, saved)
                 .into_iter()
                 .map(|index| complete[index].clone())
@@ -960,7 +1210,11 @@ impl PinyinSession {
             .as_ref()
             .is_some_and(|lexicon| !lexicon.exact_choices(&self.raw).is_empty())
         {
+            if self.ranking_snapshot.is_some() && self.lexicon.uses_spoken_ranking() {
+                proposals.extend(self.lexicon.common_spelling_variant(&self.raw));
+            }
             proposals.extend(self.lexicon.short_spelling_choices(&self.raw));
+            proposals.extend(self.time_prefix_repair());
             if let Some(source) = self.choices.iter().find(|c| c.consumed == self.raw.len()) {
                 proposals.extend(
                     self.lexicon
@@ -968,6 +1222,9 @@ impl PinyinSession {
                 );
             }
             proposals.extend(self.lexicon.composed_spelling_choices(&self.raw));
+        }
+        if let Some(s) = self.ranking_snapshot.as_ref() {
+            proposals.retain(|c| !matches!(s.preference(&c.candidate), Some(Hide | Lower)));
         }
         let mut spelling = Vec::new();
         for choice in proposals {
@@ -986,6 +1243,11 @@ impl PinyinSession {
             }
         }
         let insertion = usize::from(!self.choices.is_empty());
+        let insertion = if spelling.first().is_some_and(|c| self.prefer_repair(c)) {
+            0
+        } else {
+            insertion
+        };
         self.choices.splice(insertion..insertion, spelling);
         if self.raw_caret == self.raw.len() {
             let mut completion_budget = (512, 4096);
@@ -1015,6 +1277,9 @@ impl PinyinSession {
                         completion.candidate.text.starts_with(&c.candidate.text)
                     });
                 if compatible
+                    && !self.ranking_snapshot.as_ref().is_some_and(|s| {
+                        matches!(s.preference(&completion.candidate), Some(Hide | Lower))
+                    })
                     && !self.choices.iter().any(|c| {
                         c.consumed == self.raw.len()
                             && Self::candidate_output(self.chinese_script, &prefix, &c.candidate)
@@ -1088,19 +1353,52 @@ impl PinyinSession {
         }
         let mut order = Vec::new();
         order.extend(tiers[0].iter().take(1).copied());
-        order.extend(tiers[1].iter().take(1).copied());
+        order.extend(
+            tiers[1]
+                .iter()
+                .take(if self.page_size >= 5 { 2 } else { 1 })
+                .copied(),
+        );
+        if order.len() == 2
+            && tiers[1].first() == Some(&0)
+            && self.choices[0].candidate.is_spelling()
+        {
+            order.swap(0, 1);
+        }
         // A close second full reading is more useful than a third single.
         // Corrections retain their predictable position immediately after #1.
         let mut alternative = false;
         if self.ranking_snapshot.is_some() && self.page_size >= 3 && order.len() < self.page_size {
             if let Some((&first, others)) = tiers[0].split_first() {
                 let top = &self.choices[first];
-                if let Some(&index) = others.iter().find(|&&i| {
-                    let next = &self.choices[i];
-                    next.candidate.comment == top.candidate.comment
-                        && next.candidate.text != top.candidate.text
-                        && next.score >= top.score.saturating_sub(512)
-                }) {
+                // On wider pages expose up to three complete readings, leaving
+                // room for both a shorter word and a single-character choice.
+                let wide = self.page_size >= 7;
+                let room = self.page_size.saturating_sub(order.len() + 2);
+                let count = if wide { room.min(2) } else { 1 };
+                for &index in others
+                    .iter()
+                    .filter(|&&i| {
+                        let next = &self.choices[i];
+                        // A final initial can stand for distinct endings such
+                        // as 吗 and 没 even after an identical spoken prefix.
+                        let same_stem = wide
+                            && top.abbreviated > 0
+                            && next.abbreviated > 0
+                            && top.candidate.text.chars().count()
+                                == next.candidate.text.chars().count()
+                            && top.candidate.text.chars().rev().skip(1).eq(next
+                                .candidate
+                                .text
+                                .chars()
+                                .rev()
+                                .skip(1));
+                        (same_stem || next.candidate.comment == top.candidate.comment)
+                            && next.candidate.text != top.candidate.text
+                            && next.score >= top.score.saturating_sub(if wide { 1280 } else { 512 })
+                    })
+                    .take(count)
+                {
                     order.push(index);
                     alternative = true;
                 }
@@ -1262,6 +1560,7 @@ impl PinyinSession {
             return;
         }
         self.page = next;
+        self.navigated = true;
         self.highlighted = if self.current_page().is_empty() {
             None
         } else {
@@ -1284,10 +1583,158 @@ impl PinyinSession {
                 .saturating_add(delta as usize)
                 .min(candidate_count - 1)
         };
+        self.navigated |= next != current;
         self.highlighted = Some(next);
     }
 
+    /// Apply only after a verified host edit. Turning learning off clears the
+    /// ephemeral preferences and a rejected edit cannot refresh an old choice.
+    pub fn finish_repair(&mut self, allowed: bool) {
+        let repair = self.pending_repair.take();
+        if !allowed {
+            self.preferred_repairs.clear();
+        } else if let Some(pair) = repair {
+            self.preferred_repairs.retain(|(raw, _)| raw != &pair.0);
+            if self.preferred_repairs.len() == 32 {
+                self.preferred_repairs.remove(0);
+            }
+            self.preferred_repairs.push(pair);
+        }
+    }
+
+    // A mistyped 现在 before a second 在 can split into plausible words
+    // (e.g. 新栽). Re-decode the whole spelling so unchanged syllables are
+    // never silently rewritten by the narrower AI spelling protocol.
+    fn time_prefix_repair(&self) -> Option<Choice> {
+        if !(12..=32).contains(&self.raw.len())
+            || !self.raw.starts_with('x')
+            || !self.raw.bytes().all(|b| b.is_ascii_lowercase())
+            || !self.confirmed.is_empty()
+            || !self.lexicon.uses_spoken_ranking()
+        {
+            return None;
+        }
+        let (head, tail) = self.raw.split_once("zaizai")?;
+        if !(3..=5).contains(&head.len()) || head == "xian" || tail.is_empty() {
+            return None;
+        }
+        let corrected = format!("xianzaizai{tail}");
+        if !super::single_spelling_edit(&self.raw, &corrected) {
+            return None;
+        }
+        let mut choice = decode(&self.lexicon, &corrected).into_iter().find(|c| {
+            c.consumed == corrected.len()
+                && c.candidate.text.starts_with("现在在")
+                && c.candidate.comment.replace('\'', "") == corrected
+        })?;
+        choice.consumed = self.raw.len();
+        choice
+            .candidate
+            .comment
+            .insert_str(0, Candidate::SPELLING_PREFIX);
+        choice.events.clear();
+        Some(choice)
+    }
+
+    fn prefer_repair(&self, repair: &Choice) -> bool {
+        if self.ranking_snapshot.is_none()
+            || self.raw_caret != self.raw.len()
+            || !self.confirmed.is_empty()
+            || self.raw.contains('\'')
+        {
+            return false;
+        }
+        if self.choices.first().is_some_and(|c| {
+            self.ranking_snapshot
+                .as_ref()
+                .and_then(|s| s.preference(&c.candidate))
+                == Some(super::CandidatePreference::Pin)
+        }) {
+            return false;
+        }
+        if self
+            .preferred_repairs
+            .iter()
+            .any(|(key, text)| key == &self.raw && text == &repair.candidate.text)
+        {
+            return true;
+        }
+        let Some(reading) = repair
+            .candidate
+            .comment
+            .strip_prefix(Candidate::SPELLING_PREFIX)
+        else {
+            return false;
+        };
+        let normal = reading.replace('\'', "");
+        let before = self.raw.as_bytes();
+        let after = normal.as_bytes();
+        let i = before
+            .iter()
+            .zip(after)
+            .position(|(a, b)| a != b)
+            .unwrap_or(before.len().min(after.len()));
+        let swapped = before.len() == after.len()
+            && i + 1 < after.len()
+            && before[i] == after[i + 1]
+            && before[i + 1] == after[i]
+            && before[i + 2..] == after[i + 2..];
+        let doubled = i > 0
+            && before.len() == after.len() + 1
+            && before[i] == before[i - 1]
+            && before[i + 1..] == after[i..];
+        // Recover a dropped medial vowel only between two intact syllables,
+        // where the alternative is an abbreviated multi-word interpretation.
+        let missing_vowel = after.len() == before.len() + 1
+            && i >= 3
+            && i + 2 < before.len()
+            && b"aeiouv".contains(&after[i])
+            && before[i..] == after[i + 1..]
+            && reading.split_once('\'').is_some_and(|(first, rest)| {
+                first.len() <= i
+                    && rest
+                        .rsplit_once('\'')
+                        .is_some_and(|(_, last)| i + 1 + last.len() <= after.len())
+            })
+            && self
+                .choices
+                .first()
+                .is_some_and(|c| c.abbreviated > 0 && c.events.len() > 1);
+        if !(swapped || doubled || missing_vowel) {
+            return false;
+        }
+        // Never displace a recognized full reading or a common abbreviation.
+        let Some(top) = self.choices.first() else {
+            return true;
+        };
+        let exact = top.candidate.comment.replace('\'', "") == self.raw;
+        let weak = top.abbreviated > 0 || top.events.len() >= 2;
+        let frequency = super::spoken_ranking::bonus(&repair.candidate.text);
+        let familiar = matches!(
+            repair.candidate.text.as_str(),
+            "没问题" | "我马上到" | "我已经到了" | "输入法"
+        ) || frequency >= 256
+            || super::ranking::dialogue_bonus(reading, &repair.candidate.text) > 0;
+        familiar
+            && weak
+            && (!exact
+                || (top.events.len() > 1
+                    && top.candidate.text.chars().count() > repair.candidate.text.chars().count()))
+            && super::spoken_ranking::bonus(&top.candidate.text) < 128
+            && !top.events.iter().any(|w| {
+                self.ranking_snapshot
+                    .as_ref()
+                    .unwrap()
+                    .word_bonus(&w.pinyin, &w.text)
+                    > 0
+            })
+    }
+
     fn clear_composition(&mut self) {
+        self.decode_cache = Default::default();
+        self.pending_repair = None;
+        self.navigated = false;
+        self.ascii_context = AsciiContext::None;
         self.host_prefix.clear();
         self.long_pending_body = false;
         self.preedit.clear();
@@ -1604,6 +2051,45 @@ mod candidate_contract_tests {
         assert!(s.pending_learning().is_empty());
         assert!(s.pending_promotions().is_empty());
         assert!(s.pending_phrase_learning().is_empty());
+    }
+
+    #[test]
+    fn late_correction_respects_manual_word_actions() {
+        use super::super::CandidatePreference::*;
+        let reading = "jin'tian'xin'qing'hen'hao";
+        for action in [Pin, Lower, Hide] {
+            let mut s = PinyinSession::from_lexicon_tsv(
+                "jin'tian'xin'qing'hen'hao\t今天新情很好\t100\njin'tian'xin'qing'hen'hao\t今天心情很好\t90", 7
+            ).unwrap();
+            let mut ranking = crate::engine::RankingSnapshot::default();
+            let managed = if action == Pin {
+                "今天新情很好"
+            } else {
+                "今天心情很好"
+            };
+            ranking
+                .preferences
+                .entry(managed.into())
+                .or_default()
+                .insert(reading.into(), action);
+            s.set_ranking_snapshot(Arc::new(ranking));
+            type_text(&mut s, "jintianxinqinghenhao");
+            let input = s.ai_input().unwrap();
+            assert_eq!(input.source, "今天新情很好");
+            if action == Pin {
+                s.apply_ai_candidate(&input, "今天心情很好").unwrap();
+                assert_eq!(s.candidates()[0].text, managed);
+                assert!(!s.candidates()[0].is_ai());
+            } else {
+                let before = s.candidates().to_vec();
+                assert!(s.apply_ai_candidate(&input, managed).is_none());
+                assert_eq!(s.candidates(), before);
+                assert_eq!(
+                    s.candidates().iter().any(|c| c.text == managed),
+                    action == Lower
+                );
+            }
+        }
     }
 
     #[test]

@@ -56,7 +56,9 @@ UninstallDisplayIcon={app}\versions\{#BuildId}\flower-settings.exe
 LicenseFile={#PackageDir}\LICENSE-MIT
 InfoBeforeFile=notice.zh-CN.txt
 Compression=lzma2
-LZMADictionarySize=32768
+; Share the embedded lexicon across the adjacent native and WOW64 images.
+LZMAUseSeparateProcess=yes
+LZMADictionarySize=163840
 SolidCompression=yes
 WizardStyle=modern
 DisableWelcomePage=no

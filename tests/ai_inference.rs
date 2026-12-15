@@ -19,6 +19,29 @@ fn fixture(text: &str) -> (Vec<String>, Vec<i64>, Vec<f32>) {
 }
 
 #[test]
+fn ambiguous_pronoun_stays_while_independent_typo_is_fixed() {
+    for (from, to) in [('他', '她'), ('她', '他'), ('它', '他')] {
+        let text = format!("{from}今天新情很好");
+        let (mut vocab, ids, mut logits) = fixture(&text);
+        let shape = [1, 9, V as i64];
+        vocab[500] = to.to_string();
+        logits[V + ids[0] as usize] = 0.0;
+        logits[V + 500] = 20.0;
+        assert_eq!(
+            inference::filter_logits(&text, &ids, &vocab, &shape, &logits).unwrap(),
+            None
+        );
+        vocab[501] = "心".into();
+        logits[4 * V + ids[3] as usize] = 0.0;
+        logits[4 * V + 501] = 20.0;
+        assert_eq!(
+            inference::filter_logits(&text, &ids, &vocab, &shape, &logits).unwrap(),
+            Some(format!("{from}今天心情很好"))
+        );
+    }
+}
+
+#[test]
 fn unchanged_and_confident_single_substitution() {
     let text = "今天新情很好";
     let (mut vocab, ids, mut logits) = fixture(text);

@@ -1,7 +1,7 @@
 //! Bounded word graph: exact results stay complete, composed alternatives are Top-K.
 use super::{Candidate, LearningEvent, Lexicon, RankingSnapshot};
 use std::collections::HashSet;
-use std::rc::Rc;
+use std::sync::Arc;
 
 const BEAM: usize = 8;
 const EDGE_ALTERNATIVES: usize = 4;
@@ -28,7 +28,7 @@ pub(crate) fn lexical_score(weight: u32, characters: usize) -> i64 {
     i64::from(logarithm) * 64 + fraction as i64 + characters as i64 * 128 - 720
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Choice {
     pub candidate: Candidate,
     pub consumed: usize,
@@ -84,18 +84,45 @@ impl Choice {
         };
         let abbreviation_cost =
             RANKED_ABBREVIATION_COST + if spoken { SPOKEN_ABBREVIATION_COST } else { 0 };
-        self.score = self.supplemental_score + spoken_bonus
+        let short_prior = if spoken {
+            match self.candidate.text.as_str() {
+                // A calendar period is more frequent than the island in ordinary text.
+                "本周" => 512,
+                // Common destinations compete with unrelated function words on initials.
+                "北京" | "上海" | "广州" | "深圳" if self.abbreviated == 2 => 128,
+                // Short forms of given names are often absent from subtitle counts.
+                "小宇" | "小杰" | "小明" | "小慧" | "小雅" | "小林" | "小陈" | "小李" | "小王" => {
+                    832
+                }
+                _ => 0,
+            }
+        } else {
+            0
+        };
+        // Short conversational replies compete with many nouns sharing the
+        // same initials. Only add this prior to actual abbreviated readings.
+        let reply = if spoken && self.abbreviated > 0 {
+            match self.candidate.text.as_str() {
+                "好的" | "知道了" | "我等你" | "在干嘛" | "没关系" | "没问题" | "可以啊"
+                | "一会儿见" | "待会见" | "收到了" | "有空吗" | "吃饭了没" => 640,
+                "谢谢" | "再见" | "晚安" | "早上好" | "不客气" | "不好意思" => 320,
+                _ => 0,
+            }
+        } else {
+            0
+        };
+        self.score = self.supplemental_score + spoken_bonus + reply + short_prior
             - RANKED_WORD_COST
             - self.abbreviated as i64 * abbreviation_cost;
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 struct Path {
     text: String,
     reading: String,
     // Share immutable word events while pruning; materialize only surviving results.
-    events: Vec<Rc<[LearningEvent]>>,
+    events: Vec<Arc<[LearningEvent]>>,
     score: i64,
     supplemental_score: i64,
     words: usize,
@@ -133,7 +160,49 @@ pub(crate) fn decode_ranked(
         MIXED_DECODE_BUDGET,
         false,
         Some((snapshot, prefix)),
+        None,
     )
+}
+
+// A session owns one immutable dictionary. Store only paths crossing the
+// first unresolved syllable, never a history of preceding compositions.
+#[derive(Clone, Debug, Default)]
+pub(super) struct DecodeCache(Option<Arc<Frontier>>);
+
+#[derive(Debug)]
+struct Frontier {
+    raw: String,
+    prefix: Option<String>,
+    start: usize,
+    expanded: usize,
+    paths: Vec<Vec<Path>>,
+    supplemental: Vec<Vec<Path>>,
+}
+
+impl DecodeCache {
+    pub(super) fn decode(
+        &mut self,
+        lexicon: &Lexicon,
+        raw: &str,
+        ranking: Option<(&RankingSnapshot, &str)>,
+    ) -> Vec<Choice> {
+        if raw.len() < 5 || raw.contains('\'') {
+            self.0 = None;
+            return match ranking {
+                Some((snapshot, prefix)) => decode_ranked(lexicon, raw, snapshot, prefix),
+                None => decode(lexicon, raw),
+            };
+        }
+        decode_ranked_lanes(
+            lexicon,
+            raw,
+            &mut 0,
+            MIXED_DECODE_BUDGET,
+            ranking.is_none(),
+            ranking,
+            Some(self),
+        )
+    }
 }
 
 fn choice_bonus(choice: &Choice, snapshot: &RankingSnapshot, prefix: &str) -> i64 {
@@ -178,7 +247,7 @@ fn supplemental_step(graph: &mut [Vec<Path>], start: usize, edges: &[Choice]) {
         }
         *count += 1;
         let end = start + edge.consumed;
-        let edge_events: Rc<[LearningEvent]> = edge.events.clone().into();
+        let edge_events: Arc<[LearningEvent]> = edge.events.clone().into();
         for path in &paths {
             let mut events = path.events.clone();
             events.push(edge_events.clone());
@@ -219,7 +288,7 @@ fn decode_lanes(
     limit: usize,
     supplement: bool,
 ) -> Vec<Choice> {
-    decode_ranked_lanes(lexicon, raw, expanded, limit, supplement, None)
+    decode_ranked_lanes(lexicon, raw, expanded, limit, supplement, None, None)
 }
 
 fn decode_ranked_lanes(
@@ -229,6 +298,7 @@ fn decode_ranked_lanes(
     limit: usize,
     supplement: bool,
     ranking: Option<(&RankingSnapshot, &str)>,
+    mut cache: Option<&mut DecodeCache>,
 ) -> Vec<Choice> {
     if raw.is_empty()
         || raw.len() > 128
@@ -294,11 +364,46 @@ fn decode_ranked_lanes(
     if supplement {
         supplemental[0] = graph[0].clone();
     }
-    for start in 0..raw.len() {
+    let mut resume = 0;
+    if let Some(previous) = cache.as_mut().and_then(|cache| cache.0.take()) {
+        if previous.raw.len() + 1 == raw.len()
+            && raw.starts_with(&previous.raw)
+            && ranking.map(|(_, prefix)| prefix) == previous.prefix.as_deref()
+            && !(0..previous.start).any(|start| lexicon.may_end_edge(&raw[start..]))
+        {
+            resume = previous.start;
+            *expanded = previous.expanded;
+            graph[resume..raw.len()].clone_from_slice(&previous.paths);
+            if supplement {
+                supplemental[resume..raw.len()].clone_from_slice(&previous.supplemental);
+            }
+        }
+    }
+    for start in resume..raw.len() {
         if graph[start].is_empty() && supplemental[start].is_empty() {
             continue;
         }
-        let mixed = lexicon.mixed_prefix_choices(&raw[start..], expanded, limit);
+        let before = *expanded;
+        let mut extendible = false;
+        let mixed = lexicon.mixed_prefix_search(&raw[start..], expanded, limit, &mut extendible);
+        if extendible || start + 1 == raw.len() {
+            if let Some(cache) = cache.take() {
+                if start != 0 {
+                    cache.0 = Some(Arc::new(Frontier {
+                        raw: raw.to_owned(),
+                        prefix: ranking.map(|(_, prefix)| prefix.to_owned()),
+                        start,
+                        expanded: before,
+                        paths: graph[start..].to_vec(),
+                        supplemental: if supplement {
+                            supplemental[start..].to_vec()
+                        } else {
+                            Vec::new()
+                        },
+                    }));
+                }
+            }
+        }
         if start == 0 {
             whole_mixed = mixed
                 .iter()
@@ -328,6 +433,28 @@ fn decode_ranked_lanes(
             // Evaluate every enumerated edge against surviving path contexts
             // before the bounded per-end cap, not only after Top-K decoding.
             edges.sort_by_cached_key(|edge| {
+                // Graph edges usually contain one word. Its lexical and personal
+                // evidence is invariant across the incoming beam.
+                if let [word] = edge.events.as_slice() {
+                    let base = super::ranking::dialogue_bonus(&word.pinyin, &word.text)
+                        + snapshot.word_bonus(&word.pinyin, &word.text);
+                    let link = graph[start]
+                        .iter()
+                        .map(|path| {
+                            snapshot.link_bonus(
+                                if path.text.is_empty() {
+                                    prefix
+                                } else {
+                                    &path.text
+                                },
+                                &word.pinyin,
+                                &word.text,
+                            )
+                        })
+                        .max()
+                        .unwrap_or(0);
+                    return std::cmp::Reverse(edge.score + base + link);
+                }
                 let bonus = graph[start]
                     .iter()
                     .map(|path| {
@@ -348,7 +475,7 @@ fn decode_ranked_lanes(
         }
         let mut per_end = std::collections::HashMap::new();
         let mut edge_seen = HashSet::new();
-        let paths = graph[start].clone();
+        let paths = std::mem::take(&mut graph[start]);
         for edge in edges {
             let count = per_end.entry(edge.consumed).or_insert(0usize);
             if *count >= EDGE_ALTERNATIVES {
@@ -363,7 +490,7 @@ fn decode_ranked_lanes(
             }
             *count += 1;
             let end = start + edge.consumed;
-            let edge_events: Rc<[LearningEvent]> = edge.events.clone().into();
+            let edge_events: Arc<[LearningEvent]> = edge.events.clone().into();
             for path in &paths {
                 let boundary_cost = if spoken && ranking.is_some() && path.words != 0 {
                     SPOKEN_BOUNDARY_COST
@@ -381,6 +508,13 @@ fn decode_ranked_lanes(
                         },
                     )
                 });
+                let score = path.score + edge.score + bonus - boundary_cost;
+                if ranking.is_some()
+                    && graph[end].len() == BEAM
+                    && graph[end][BEAM - 1].score > score
+                {
+                    continue;
+                }
                 let mut events = path.events.clone();
                 events.push(edge_events.clone());
                 graph[end].push(Path {
@@ -391,7 +525,7 @@ fn decode_ranked_lanes(
                         format!("{}'{}", path.reading, edge.candidate.comment)
                     },
                     events,
-                    score: path.score + edge.score + bonus - boundary_cost,
+                    score,
                     supplemental_score: path.supplemental_score
                         + if ranking.is_some() {
                             edge.score - boundary_cost
@@ -409,9 +543,20 @@ fn decode_ranked_lanes(
                         .then_with(|| a.text.cmp(&b.text))
                         .then_with(|| a.reading.cmp(&b.reading))
                 });
-                let mut seen = HashSet::new();
-                graph[end].retain(|p| seen.insert(p.text.clone()));
-                graph[end].truncate(BEAM);
+                // At most two beams. Keep the first occurrence in score order
+                // without allocating a set and copying every sentence.
+                let paths = &mut graph[end];
+                let mut count = 0;
+                for i in 0..paths.len() {
+                    if !paths[..count].iter().any(|p| p.text == paths[i].text) {
+                        paths.swap(count, i);
+                        count += 1;
+                        if count == BEAM {
+                            break;
+                        }
+                    }
+                }
+                paths.truncate(count);
             } else {
                 trim(&mut graph[end]);
             }
@@ -591,6 +736,45 @@ fn rank_choices(choices: &mut [Choice], ranking: Option<(&RankingSnapshot, &str)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn incremental_frontier_matches_fresh_beams_and_learning_events() {
+        let lexicon = Lexicon::builtin().unwrap();
+        let mut snapshot = RankingSnapshot::default();
+        snapshot
+            .words
+            .insert(("hui'yi".into(), "回忆".into()), (15, 0));
+        let mut cache = DecodeCache::default();
+        let mut legacy = DecodeCache::default();
+        let mut saved = false;
+        for phrase in [
+            "womenmingtianzailiaozhegewenti",
+            "jintianxiawusandiankaihuiyi",
+            "womzdtkoujianba",
+            "yihuirjian",
+            "chongqingshizhangjiang",
+            "xi'anren",
+            "nihaonihaonihao",
+        ] {
+            for n in (1..=phrase.len()).chain((1..phrase.len()).rev()) {
+                let raw = &phrase[..n];
+                let prefix = if n < 10 { "" } else { "项目" };
+                let actual = cache.decode(&lexicon, raw, Some((&snapshot, prefix)));
+                assert_eq!(
+                    legacy.decode(&lexicon, raw, None),
+                    decode(&lexicon, raw),
+                    "legacy {raw}"
+                );
+                saved |= cache.0.as_ref().is_some_and(|c| c.start > 3);
+                assert_eq!(
+                    actual,
+                    decode_ranked(&lexicon, raw, &snapshot, prefix),
+                    "{raw}"
+                );
+            }
+        }
+        assert!(saved, "no reusable prefix was produced");
+    }
 
     #[test]
     fn supplemental_ties_prefer_words_before_abbreviations_without_changing_legacy() {

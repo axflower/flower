@@ -130,6 +130,17 @@ fn real_model_spelling_and_correct_controls() {
             reading: String::new(),
         })
         .is_err());
+    // Preserve the original CSC priority check independently of lexical rank.
+    let omitted = corrector
+        .correct_request(&Request {
+            id: 5,
+            text: "新在在哪里上班".into(),
+            raw: "xinzaizainalishangban".into(),
+            reading: "xin'zai'zai'na'li'shang'ban".into(),
+        })
+        .unwrap();
+    assert_eq!(omitted.corrected.as_deref(), Some("现在在哪里上班"));
+    assert!(omitted.reading.is_empty());
     // Fixed regression cases use the actual engine's first complete candidate.
     for (kind, raw) in [
         ("swap", "xainzaizainalishangban"),
@@ -151,29 +162,34 @@ fn real_model_spelling_and_correct_controls() {
         };
         let result = corrector.correct_request(&request).unwrap();
         eprintln!("kind={kind} result={result:?}");
-        assert_eq!(
-            result.corrected.as_deref(),
-            Some("现在在哪里上班"),
-            "{kind}"
-        );
-        assert_eq!(
-            result.reading.is_empty(),
-            kind == "omission",
-            "{kind}: CSC priority"
-        );
-        if let Some(text) = &result.corrected {
-            if result.reading.is_empty() {
-                assert!(flower::ai::valid_correction(&request.text, text));
-            } else {
-                assert!(spelling_change_span(
-                    &request.raw,
-                    &request.text,
-                    &request.reading,
-                    text,
-                    &result.reading
-                )
-                .is_some());
-            }
+        assert!(flower::ai::valid_response(&request, &result));
+        if kind == "omission" {
+            // Changing 新栽 to 现在 would also change the unedited zai.
+            // Check the real local repair instead of accepting an invalid span.
+            assert_eq!(request.text, "新栽在那里上班");
+            assert!(result.corrected.is_none());
+            assert!(session.candidates_on_current_page()[1].is_spelling());
+            assert_eq!(
+                session.select_candidate(1).unwrap().commit.as_deref(),
+                Some("现在在哪里上班")
+            );
+            assert!(session.pending_learning().is_empty());
+            continue;
         }
+        let expected = if kind == "extra" {
+            "现在在那里上班"
+        } else {
+            "现在在哪里上班"
+        };
+        assert_eq!(result.corrected.as_deref(), Some(expected), "{kind}");
+        assert_eq!(result.reading, "xian'zai'zai'na'li'shang'ban");
+        assert!(spelling_change_span(
+            &request.raw,
+            &request.text,
+            &request.reading,
+            expected,
+            &result.reading
+        )
+        .is_some());
     }
 }

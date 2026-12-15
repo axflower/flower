@@ -127,6 +127,10 @@ impl EngineRouter {
         self.session.set_auto_phrase_lexicon(lexicon);
     }
 
+    pub fn finish_repair(&mut self, allowed: bool) {
+        self.session.finish_repair(allowed);
+    }
+
     pub fn pending_promotions(&self) -> &[super::PromotionEvent] {
         self.session.pending_promotions()
     }

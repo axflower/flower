@@ -147,6 +147,7 @@ fn category_controls(c: SettingsControls) -> [Vec<HWND>; 4] {
             c.skin_preview,
             c.enter_literal,
             c.arrows_edit,
+            c.script_shortcut,
             c.theme_combo,
             c.script_combo,
         ],
@@ -180,6 +181,10 @@ fn category_controls(c: SettingsControls) -> [Vec<HWND>; 4] {
             c.domain_combo,
             c.domain_enabled,
             c.dictionary_status,
+            c.word_label,
+            c.word_edit,
+            c.word_action,
+            c.word_apply,
         ],
     ]
 }
@@ -379,6 +384,10 @@ const SCRIPT_COMBO_ID: i32 = 120;
 const SKIN_LABEL_ID: i32 = 121;
 const SKIN_COMBO_ID: i32 = 122;
 const SKIN_PREVIEW_ID: i32 = 123;
+const WORD_LABEL_ID: i32 = 127;
+const WORD_EDIT_ID: i32 = 128;
+const WORD_ACTION_ID: i32 = 129;
+const WORD_APPLY_ID: i32 = 130;
 const SAVE_BUTTON_ID: i32 = IDOK.0;
 const CANCEL_BUTTON_ID: i32 = IDCANCEL.0;
 
@@ -686,6 +695,7 @@ fn settings_key_route(
         // WM_KEYDOWN's HWND is its focus target; no global focus lookup or
         // handle from another window may determine a settings action.
         match unsafe { GetDlgCtrlID(message.hwnd) } {
+            WORD_EDIT_ID | WORD_ACTION_ID | WORD_APPLY_ID => WORD_APPLY_ID,
             id @ (CANCEL_BUTTON_ID | CLEAR_LEARNING_ID | LEARNING_ID | DOMAIN_ENABLED_ID) => id,
             id @ (390
             | 391
@@ -772,7 +782,7 @@ fn capture_shortcut(hwnd: HWND, state: &RefCell<SettingsUiState>, message: &MSG)
             2 => values.expand = Some(value),
             _ => return true,
         }
-        if values.is_valid() && !(value.modifiers == 1 && matches!(value.key, 0x43 | 0x56)) {
+        if values.is_valid() && value.modifiers != crate::settings::SHORTCUT_CTRL {
             select_shortcuts(c, values);
         } else {
             let text = wide_null("组合不支持、为系统保留或与另一功能冲突；原值未更改。");
@@ -854,6 +864,7 @@ struct SettingsControls {
     skin_preview: HWND,
     enter_literal: HWND,
     arrows_edit: HWND,
+    script_shortcut: HWND,
     theme_combo: HWND,
     save_button: HWND,
     cancel_button: HWND,
@@ -864,6 +875,10 @@ struct SettingsControls {
     domain_combo: HWND,
     domain_enabled: HWND,
     dictionary_status: HWND,
+    word_label: HWND,
+    word_edit: HWND,
+    word_action: HWND,
+    word_apply: HWND,
     ai_correction: HWND,
     ai_scope_compatibility: HWND,
     ai_correction_hint: HWND,
@@ -1006,7 +1021,7 @@ unsafe fn handle_settings_message(
                 let _ = unsafe { DestroyWindow(hwnd) };
             } else if matches!(
                 control_id,
-                LEARNING_ID | CLEAR_LEARNING_ID | DOMAIN_ENABLED_ID
+                LEARNING_ID | CLEAR_LEARNING_ID | DOMAIN_ENABLED_ID | WORD_APPLY_ID
             ) && notification == BN_CLICKED
             {
                 if let Some(state) = unsafe { settings_state_pointer(hwnd).as_ref() } {
@@ -1375,6 +1390,7 @@ fn initialize_controls(hwnd: HWND, state: &RefCell<SettingsUiState>) -> Result<(
     for (id, caption, checked) in [
         (124, "回车提交原文，保持中文模式", settings.enter_literal),
         (125, "左右键只移动拼音光标", settings.arrows_edit),
+        (126, "Ctrl+Shift+F 简繁切换", settings.script_shortcut),
     ] {
         let text = wide_null(caption);
         let control = create_control(
@@ -1392,8 +1408,10 @@ fn initialize_controls(hwnd: HWND, state: &RefCell<SettingsUiState>) -> Result<(
         update_controls(state, |controls| {
             if id == 124 {
                 controls.enter_literal = control;
-            } else {
+            } else if id == 125 {
                 controls.arrows_edit = control;
+            } else {
+                controls.script_shortcut = control;
             }
         })?;
     }
@@ -1527,6 +1545,76 @@ fn initialize_controls(hwnd: HWND, state: &RefCell<SettingsUiState>) -> Result<(
     )?;
     update_controls(state, |controls| controls.cancel_button = cancel_button)?;
 
+    let label = create_control(
+        hwnd,
+        instance,
+        windows::core::w!("STATIC"),
+        windows::core::w!("拼音和词（xiao yu 小宇）"),
+        WS_CHILD.0 | WS_VISIBLE.0,
+        WORD_LABEL_ID,
+    )?;
+    let edit = create_control(
+        hwnd,
+        instance,
+        windows::core::w!("EDIT"),
+        PCWSTR::null(),
+        WS_CHILD.0
+            | WS_VISIBLE.0
+            | WS_TABSTOP.0
+            | windows::Win32::UI::WindowsAndMessaging::WS_BORDER.0
+            | ES_AUTOHSCROLL as u32,
+        WORD_EDIT_ID,
+    )?;
+    let action = create_control(
+        hwnd,
+        instance,
+        windows::core::w!("COMBOBOX"),
+        PCWSTR::null(),
+        WS_CHILD.0 | WS_VISIBLE.0 | WS_TABSTOP.0 | CBS_DROPDOWNLIST as u32 | WS_VSCROLL.0,
+        WORD_ACTION_ID,
+    )?;
+    let apply = create_control(
+        hwnd,
+        instance,
+        windows::core::w!("BUTTON"),
+        windows::core::w!("应用"),
+        WS_CHILD.0 | WS_VISIBLE.0 | WS_TABSTOP.0,
+        WORD_APPLY_ID,
+    )?;
+    update_controls(state, |c| {
+        c.word_label = label;
+        c.word_edit = edit;
+        c.word_action = action;
+        c.word_apply = apply;
+    })?;
+    for (index, name) in [
+        "添加个人词",
+        "置顶",
+        "降权",
+        "隐藏",
+        "恢复排序",
+        "删除个人记录",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let wide = wide_null(name);
+        if unsafe {
+            SendMessageW(
+                action,
+                CB_ADDSTRING,
+                WPARAM(0),
+                LPARAM(wide.as_ptr() as isize),
+            )
+        }
+        .0 != index as isize
+        {
+            return Err("无法初始化个人词操作".to_owned());
+        }
+    }
+    unsafe {
+        SendMessageW(action, CB_SETCURSEL, WPARAM(0), LPARAM(0));
+    }
     for (id, class, caption, extra_style) in [
         (
             LEARNING_ID,
@@ -1589,6 +1677,9 @@ fn initialize_controls(hwnd: HWND, state: &RefCell<SettingsUiState>) -> Result<(
             c.clear_learning,
             c.domain_combo,
             c.domain_enabled,
+            c.word_edit,
+            c.word_action,
+            c.word_apply,
         ]
     } {
         unsafe {
@@ -1674,7 +1765,7 @@ fn initialize_controls(hwnd: HWND, state: &RefCell<SettingsUiState>) -> Result<(
     )?;
     state.borrow_mut().controls.reset_shortcuts = reset;
     let hint = create_control(hwnd, instance, windows::core::w!("STATIC"),
-        windows::core::w!("仅在有效 Flower 输入上下文中使用，不是全局热键。\n点击按钮或按 Enter 录制；Esc、Enter、Tab 取消，不保存。\n系统可能截获 Win 组合或 Ctrl+Space，无法保证可录制或生效。\nCtrl+Shift+F 保留。恢复默认仍需保存，重新切换 Flower 生效。"),
+        windows::core::w!("仅在有效 Flower 输入上下文中使用，不是全局热键。\n点击按钮或按 Enter 录制；Esc、Enter、Tab 取消，不保存。\n系统可能截获 Win 组合或 Ctrl+Space，无法保证可录制或生效。\n单独 Ctrl 组合由应用处理。简繁切换可在常规页关闭。恢复默认仍需保存，重新切换 Flower 生效。"),
         WS_CHILD.0 | WS_VISIBLE.0, 422)?;
     state.borrow_mut().controls.shortcut_hint = hint;
     select_shortcuts(state.borrow().controls, settings.writing_shortcuts);
@@ -1920,8 +2011,9 @@ fn control_layout(c: SettingsControls) -> Vec<(HWND, [i32; 4])> {
         (c.headings[5], [412, 172, 300, 28]),
         (c.skin_label, [412, 212, 280, 24]),
         (c.skin_combo, [412, 240, 280, 176]),
-        (c.enter_literal, [48, 352, 330, 28]),
-        (c.arrows_edit, [412, 352, 292, 28]),
+        (c.enter_literal, [48, 352, 250, 28]),
+        (c.arrows_edit, [302, 352, 188, 28]),
+        (c.script_shortcut, [496, 352, 220, 28]),
         (c.skin_preview, [48, 394, 664, 42]),
         (c.labels[0], [48, 212, 292, 24]),
         (c.page_edit, [48, 240, 80, 32]),
@@ -1938,10 +2030,14 @@ fn control_layout(c: SettingsControls) -> Vec<(HWND, [i32; 4])> {
         (c.restore_send_confirmation, [364, 404, 300, 40]),
         (c.learning, [48, 216, 320, 28]),
         (c.learning_hint, [48, 260, 320, 80]),
-        (c.clear_learning, [48, 380, 224, 36]),
+        (c.clear_learning, [48, 348, 224, 36]),
         (c.domain_combo, [412, 216, 300, 144]),
         (c.domain_enabled, [412, 260, 300, 28]),
-        (c.dictionary_status, [412, 304, 300, 120]),
+        (c.dictionary_status, [412, 298, 300, 98]),
+        (c.word_label, [48, 412, 190, 28]),
+        (c.word_edit, [240, 408, 228, 34]),
+        (c.word_action, [480, 408, 144, 144]),
+        (c.word_apply, [636, 406, 76, 36]),
         (c.notice, [28, 480, 456, 56]),
         (c.cancel_button, [508, 480, 104, 40]),
         (c.save_button, [628, 480, 104, 40]),
@@ -2000,6 +2096,7 @@ fn replace_font(state: &RefCell<SettingsUiState>, dpi: u32) -> Result<(), Window
         controls.skin_label,
         controls.enter_literal,
         controls.arrows_edit,
+        controls.script_shortcut,
         controls.skin_combo,
         controls.theme_combo,
         controls.script_combo,
@@ -2011,6 +2108,10 @@ fn replace_font(state: &RefCell<SettingsUiState>, dpi: u32) -> Result<(), Window
         controls.domain_combo,
         controls.domain_enabled,
         controls.dictionary_status,
+        controls.word_label,
+        controls.word_edit,
+        controls.word_action,
+        controls.word_apply,
         controls.ai_correction,
         controls.ai_scope_compatibility,
         controls.ai_correction_hint,
@@ -2145,6 +2246,7 @@ fn theme_dropdown_open(state: &RefCell<SettingsUiState>) -> bool {
         controls.theme_combo,
         controls.skin_combo,
         controls.domain_combo,
+        controls.word_action,
         controls.script_combo,
     ]
     .iter()
@@ -2276,6 +2378,18 @@ fn render_dictionary(hwnd: HWND, state: &RefCell<SettingsUiState>, result: Dicti
     };
     let selected = selected_domain(state, controls.domain_combo);
     state.borrow_mut().dictionary_ready = result.is_ok();
+    for control in [
+        controls.word_edit,
+        controls.word_action,
+        controls.word_apply,
+    ] {
+        unsafe {
+            let _ = windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow(
+                control,
+                windows::Win32::Foundation::BOOL::from(result.is_ok()),
+            );
+        }
+    }
     match result {
         Ok(data) => {
             let names: Vec<_> = data.domains.iter().map(|item| item.name.clone()).collect();
@@ -2401,6 +2515,79 @@ fn dictionary_action(hwnd: HWND, state: &RefCell<SettingsUiState>, id: i32) {
     let Ok(controls) = state.try_borrow().map(|state| state.controls) else {
         return;
     };
+    if id == WORD_APPLY_ID {
+        use crate::engine::CandidatePreference::*;
+        use crate::user_dictionary::WordAction::*;
+        let result = (|| -> Result<bool, String> {
+            let mut buffer = [0u16; 321];
+            let n = unsafe { GetWindowTextW(controls.word_edit, &mut buffer) };
+            if !(1..320).contains(&n) {
+                return Err("请输入拼音和词语，例如 xiao yu 小宇。".into());
+            }
+            let input =
+                String::from_utf16(&buffer[..n as usize]).map_err(|_| "词条包含无效字符。")?;
+            let (pinyin, text) = input
+                .trim()
+                .rsplit_once(' ')
+                .ok_or("拼音和汉字之间请留一个空格，例如 xiao yu 小宇。")?;
+            let index = unsafe {
+                SendMessageW(
+                    controls.word_action,
+                    windows::Win32::UI::WindowsAndMessaging::CB_GETCURSEL,
+                    WPARAM(0),
+                    LPARAM(0),
+                )
+            }
+            .0;
+            let action = match index {
+                0 => Add,
+                1 => Prefer(Pin),
+                2 => Prefer(Lower),
+                3 => Prefer(Hide),
+                4 => Reset,
+                5 => Delete,
+                _ => return Err("请选择个人词操作。".into()),
+            };
+            if action == Delete
+                && (message_box(
+                    hwnd,
+                    "确定删除此读音下的个人词条和学习记录？内置和专业词库仍会保留。",
+                    "Flower 设置",
+                    MB_YESNO,
+                ) != IDYES
+                    || !window_is_owned(hwnd, state))
+            {
+                return Ok(false);
+            }
+            let store = state
+                .try_borrow()
+                .map_err(|_| "词典状态正忙")?
+                .dictionary_store
+                .clone();
+            store
+                .manage_word(&pinyin.to_ascii_lowercase(), text, action)
+                .map_err(|e| format!("无法更新个人词，请检查每个字的读音和分隔空格。\n{e}"))?;
+            Ok(true)
+        })();
+        if window_is_owned(hwnd, state) {
+            match result {
+                Ok(true) => {
+                    refresh_dictionary(hwnd, state);
+                    let _ = set_control_text(hwnd, WORD_EDIT_ID, "");
+                    let _ = set_control_text(
+                        hwnd,
+                        NOTICE_ID,
+                        "个人词操作已保存，重新切换 Flower 后生效。",
+                    );
+                }
+                Err(message) => {
+                    message_box(hwnd, &message, "Flower 设置", MB_OK | MB_ICONERROR);
+                }
+                Ok(false) => {}
+            }
+        }
+        return;
+    }
     // Capture the explicit checkbox action before refreshing from disk.
     let checked = is_checked(if id == LEARNING_ID {
         controls.learning
@@ -2622,6 +2809,7 @@ fn read_form(state: &RefCell<SettingsUiState>) -> Result<Settings, String> {
         skin,
         enter_literal: is_checked(controls.enter_literal),
         arrows_edit: is_checked(controls.arrows_edit),
+        script_shortcut: is_checked(controls.script_shortcut),
         ai_correction_enabled: is_checked(controls.ai_correction),
         ai_undeclared_scope_compatibility: is_checked(controls.ai_scope_compatibility),
     };
@@ -3446,6 +3634,7 @@ mod tests {
                     c.skin_combo,
                     c.script_combo,
                     c.domain_combo,
+                    c.word_action,
                     c.shortcuts[0],
                     c.shortcuts[1],
                     c.shortcuts[2],
@@ -3697,7 +3886,7 @@ mod tests {
         assert!(send(1, 0x20, 1, true));
         assert_eq!(
             read_shortcuts(c).unwrap().polish,
-            WritingShortcut::new(0x20, 1)
+            WritingShortcuts::default().polish
         );
         for (key, mods) in [(0x41, 9), (0xba, 6)] {
             begin(0);
@@ -4013,6 +4202,7 @@ mod tests {
             c.script_combo,
             c.enter_literal,
             c.arrows_edit,
+            c.script_shortcut,
             c.save_button,
             c.cancel_button,
             c.reset_shortcuts,

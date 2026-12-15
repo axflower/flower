@@ -1,4 +1,4 @@
-//! Version 3 safe, little-endian column index. Header is 208 bytes:
+//! Version 4 safe, little-endian column index. Header is 208 bytes:
 //! magic/version/length, label width, legacy table counts, then 20 fixed
 //! (absolute offset, element count) descriptors. Columns: entry text offset,
 //! text length, reading offset, reading length, weight, everyday byte;
@@ -7,7 +7,9 @@
 //! countFlag high bit denotes contiguous IDs; low 31 bits are count. Explicit
 //! starts are absolute byte offsets, range starts are entry IDs. Edge ordinal
 //! i always targets BFS node i+1. Labels are u16 or u32, selected in header.
-//! Header offset 24 selects 1/2/4-byte string lengths; offsets remain u32.
+//! Header offset 24 selects 1/2/4-byte lengths. Offset 32 is a mask of
+//! compact columns. Each has a fixed random-access representation or falls
+//! back as a whole to u32 when any value would overflow.
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
@@ -15,6 +17,17 @@ pub const FLOOR: u32 = 16384;
 const MAGIC: &[u8; 8] = b"FLWRIDX\0";
 const HEADER: usize = 208;
 const RANGE: u32 = 1 << 31;
+const BLOCK: usize = 128;
+const DELTAS: u32 = (1 << 0) | (1 << 2) | (1 << 6) | (1 << 8) | (1 << 10) | (1 << 14);
+const PACKED: u32 = DELTAS | (1 << 4) | (1 << 9) | (1 << 13) | (1 << 15) | (1 << 16);
+
+fn compact_width(col: usize) -> usize {
+    match col {
+        4 | 15 => 3,
+        16 => 1,
+        _ => 2,
+    }
+}
 
 #[cfg(test)]
 pub mod metrics {
@@ -215,6 +228,7 @@ pub fn classify(entries: &mut HashMap<String, Vec<Entry>>, pairs: &str, phrases:
 pub struct Index<'a> {
     bytes: &'a [u8],
     length_width: usize,
+    packed: u32,
 }
 impl<'a> Index<'a> {
     pub fn open(bytes: &'a [u8]) -> Option<Self> {
@@ -228,10 +242,12 @@ impl<'a> Index<'a> {
         let this = Self {
             bytes,
             length_width,
+            packed: u32::from_le_bytes(bytes.get(32..36)?.try_into().ok()?),
         };
-        if this.u32(8)? != 3
+        if this.u32(8)? != 4
             || this.n(12) != bytes.len()
-            || [32, 40].iter().any(|at| this.n(*at) != 0)
+            || this.n(40) != 0
+            || this.packed & !PACKED != 0
         {
             return None;
         }
@@ -270,7 +286,17 @@ impl<'a> Index<'a> {
             if start < HEADER {
                 return None;
             }
-            this.range(start, count.checked_mul(w)?)?;
+            let size = if this.packed & (1 << col) != 0 {
+                let bases = if DELTAS & (1 << col) != 0 {
+                    count.div_ceil(BLOCK).checked_mul(4)?
+                } else {
+                    0
+                };
+                count.checked_mul(compact_width(col))?.checked_add(bases)?
+            } else {
+                count.checked_mul(w)?
+            };
+            this.range(start, size)?;
         }
         if this.n(52 + 17 * 8) != this.n(52 + 18 * 8) {
             return None;
@@ -286,12 +312,42 @@ impl<'a> Index<'a> {
     fn n(self, at: usize) -> usize {
         self.u32(at).expect("validated integer") as usize
     }
+    #[inline]
     fn col(self, col: usize, id: usize) -> usize {
         assert!(id < self.n(52 + col * 8), "column ID");
-        self.n(self
-            .n(48 + col * 8)
-            .checked_add(id.checked_mul(4).expect("column offset"))
-            .expect("column offset"))
+        let start = self.n(48 + col * 8);
+        // open() checked every column extent. The ID bound above also covers
+        // the last, potentially short block. No allocation or decompression.
+        if self.packed & (1 << col) == 0 {
+            return self.n(start + 4 * id);
+        }
+        if DELTAS & (1 << col) != 0 {
+            let group = start + (id / BLOCK) * (4 + 2 * BLOCK);
+            let at = group + 4 + (id % BLOCK) * 2;
+            let delta = u16::from_le_bytes(self.bytes[at..at + 2].try_into().unwrap());
+            return self
+                .n(group)
+                .checked_add(delta as usize)
+                .expect("offset delta");
+        }
+        let at = start + id * compact_width(col);
+        match col {
+            4 | 15 => {
+                u32::from_le_bytes([self.bytes[at], self.bytes[at + 1], self.bytes[at + 2], 0])
+                    as usize
+            }
+            9 | 13 | 16 => {
+                let value = if col == 16 {
+                    u32::from(self.bytes[at])
+                } else {
+                    u32::from(u16::from_le_bytes(
+                        self.bytes[at..at + 2].try_into().unwrap(),
+                    ))
+                };
+                value.rotate_right(1) as usize
+            }
+            _ => unreachable!(),
+        }
     }
     #[inline]
     fn length(self, col: usize, id: usize) -> usize {
@@ -854,6 +910,41 @@ fn column(bytes: &mut Vec<u8>, col: usize, values: &[u32], width: usize) {
     let start = bytes.len();
     put(bytes, 48 + col * 8, start);
     put(bytes, 52 + col * 8, values.len());
+    if values.len() >= BLOCK && PACKED & (1 << col) != 0 {
+        let delta = DELTAS & (1 << col) != 0;
+        let width = compact_width(col);
+        let compact = |n: u32| {
+            if matches!(col, 9 | 13 | 16) {
+                n.rotate_left(1)
+            } else {
+                n
+            }
+        };
+        let fits = if delta {
+            values.chunks(BLOCK).all(|part| {
+                part.iter().max().unwrap() - part.iter().min().unwrap() <= u16::MAX as u32
+            })
+        } else {
+            values.iter().all(|n| compact(*n) < 1 << (8 * width))
+        };
+        if fits {
+            let mask = u32::from_le_bytes(bytes[32..36].try_into().unwrap());
+            put(bytes, 32, (mask | (1 << col)) as usize);
+            for part in values.chunks(BLOCK) {
+                let base = if delta {
+                    let low = *part.iter().min().unwrap();
+                    bytes.extend_from_slice(&low.to_le_bytes());
+                    low
+                } else {
+                    0
+                };
+                for n in part {
+                    bytes.extend_from_slice(&compact(n - base).to_le_bytes()[..width]);
+                }
+            }
+            return;
+        }
+    }
     for value in values {
         match width {
             1 => bytes.push(u8::try_from(*value).expect("byte")),
@@ -891,11 +982,13 @@ fn lists(bytes: &mut Vec<u8>, col: usize, lists: impl Iterator<Item = Vec<usize>
     for ids in lists {
         let count = num(ids.len());
         assert!(count < RANGE, "ID count exceeds countFlag");
-        if !ids.is_empty()
-            && ids
-                .iter()
-                .enumerate()
-                .all(|(i, id)| ids[0].checked_add(i) == Some(*id))
+        if ids.is_empty() {
+            starts.push(0);
+            counts.push(RANGE);
+        } else if ids
+            .iter()
+            .enumerate()
+            .all(|(i, id)| ids[0].checked_add(i) == Some(*id))
         {
             starts.push(num(ids[0]));
             counts.push(count | RANGE);
@@ -938,7 +1031,7 @@ pub fn encode(entries: &HashMap<String, Vec<Entry>>) -> Vec<u8> {
     assert_eq!(bfs.len(), trie.count);
     let mut bytes = vec![0; HEADER];
     bytes[..8].copy_from_slice(MAGIC);
-    put(&mut bytes, 8, 3);
+    put(&mut bytes, 8, 4);
     let maximum_length = words
         .iter()
         .map(|e| e.text.len().max(e.reading.len()))
@@ -1078,6 +1171,36 @@ mod tests {
     fn finish(bytes: &mut [u8]) {
         let len = bytes.len();
         put(bytes, 12, len);
+    }
+
+    #[test]
+    fn compact_columns_round_trip_boundaries_and_fall_back_losslessly() {
+        for col in [0, 2, 4, 6, 8, 9, 10, 13, 14, 15, 16] {
+            for overflow in [false, true] {
+                let mut bytes = vec![0; HEADER];
+                let mut values: Vec<u32> = (0..BLOCK * 2 + 3)
+                    .map(|i| match col {
+                        9 | 13 | 16 => (i % 78) as u32 | if i % 2 == 0 { RANGE } else { 0 },
+                        4 | 15 => 0xFF_0000 + i as u32,
+                        _ => 0x1234_0000 + i as u32 * 2,
+                    })
+                    .collect();
+                if overflow {
+                    values[BLOCK + 1] = u32::MAX;
+                }
+                column(&mut bytes, col, &values, 4);
+                let packed = u32::from_le_bytes(bytes[32..36].try_into().unwrap());
+                assert_eq!(packed != 0, !overflow);
+                let index = Index {
+                    bytes: &bytes,
+                    length_width: 1,
+                    packed,
+                };
+                for (i, value) in values.iter().enumerate() {
+                    assert_eq!(index.col(col, i), *value as usize);
+                }
+            }
+        }
     }
 
     #[test]

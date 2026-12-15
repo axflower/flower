@@ -10,6 +10,56 @@ use flower::user_dictionary::{
 static NEXT: AtomicU64 = AtomicU64::new(0);
 
 #[test]
+fn explicit_word_actions_survive_restart_without_learning_and_can_be_reversed() {
+    use flower::engine::CandidatePreference::*;
+    use flower::user_dictionary::WordAction::*;
+    use flower::{Key, KeyEvent, Lexicon, PinyinSession};
+    let fixture = Fixture::new();
+    let store = fixture.store();
+    store.set_learning_enabled(false).unwrap();
+    let words = || {
+        let data = store.load().unwrap();
+        let lexicon = Lexicon::from_tsv("xiao'yu\t小雨\t5000\nxiao'yu\t小宇\t1\n")
+            .unwrap()
+            .with_overlay(&data.base_lexicon_tsv().unwrap())
+            .unwrap();
+        let mut session = PinyinSession::from_lexicon(lexicon, 7).unwrap();
+        session.set_ranking_snapshot(std::sync::Arc::new(data.ranking_snapshot()));
+        for c in "xiaoyu".chars() {
+            session.process_key(KeyEvent::plain(Key::Char(c))).unwrap();
+        }
+        session
+            .candidates()
+            .iter()
+            .map(|c| c.text.clone())
+            .collect::<Vec<_>>()
+    };
+    let original = words();
+    assert_eq!(original[0], "小雨");
+    store.manage_word("xiao yu", "小宇", Prefer(Pin)).unwrap();
+    store.clear_learning().unwrap();
+    assert_eq!(words()[0], "小宇");
+    store.manage_word("xiao'yu", "小雨", Prefer(Pin)).unwrap();
+    assert_eq!(store.load().unwrap().preferences.len(), 1);
+    assert_eq!(words()[0], "小雨");
+    store.manage_word("xiao yu", "小雨", Prefer(Lower)).unwrap();
+    assert_eq!(words()[0], "小宇");
+    assert!(words().iter().any(|w| w == "小雨"));
+    store.manage_word("xiao yu", "小雨", Prefer(Hide)).unwrap();
+    assert!(!words().iter().any(|w| w == "小雨"));
+    store.manage_word("xiao yu", "小雨", Reset).unwrap();
+    assert_eq!(words(), original);
+    store.manage_word("xiao yu", "晓瑜", Add).unwrap();
+    assert!(words().iter().any(|w| w == "晓瑜"));
+    let before = store.load().unwrap();
+    assert!(store.manage_word("xiaoyu", "晓瑜", Delete).is_err());
+    assert_eq!(store.load().unwrap(), before);
+    store.manage_word("xiao yu", "晓瑜", Delete).unwrap();
+    assert_eq!(words(), original);
+    assert!(!store.load().unwrap().adaptive_ranking_enabled);
+}
+
+#[test]
 fn auto_phrase_validation_bounds_and_snapshot_max_weights() {
     use flower::user_dictionary::{AutoPhrase, DictionaryEntry, LearnedEntry, UserDictionary};
     let fixture = Fixture::new();
