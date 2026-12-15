@@ -43,8 +43,15 @@ impl EngineRouter {
 
     /// Reports whether a key would be handled without changing the session.
     pub fn test_key(&self, event: KeyEvent) -> Result<bool, EngineError> {
+        if let Some(prediction) = self.session.predict_edit(event) {
+            return prediction;
+        }
         let mut preview = self.session.clone();
         preview.process_key(event).map(|update| update.handled)
+    }
+
+    pub fn set_input_options(&mut self, enter_literal: bool, arrows_edit: bool) {
+        self.session.set_input_options(enter_literal, arrows_edit);
     }
 
     /// Processes one key and advances the active composition.

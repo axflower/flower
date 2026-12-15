@@ -98,12 +98,19 @@ fn late_ai_rebalances_first_page_and_keeps_safe_highlight_semantics() {
 #[test]
 fn ai_marks_existing_correction_without_duplicate_or_learning() {
     let words = format!("{WORDS}\njin'tian'xin'qing'hen'hao\t今天心情很好\t1");
-    let mut r = EngineRouter::from_lexicon_tsv(&words, 9).unwrap();
+    // This fixture has just three candidates. With nine slots the existing
+    // homophone is already visible before the asynchronous correction.
+    let mut r = EngineRouter::from_lexicon_tsv(&words, 2).unwrap();
     for c in "jintianxinqinghenhao".chars() {
         r.process_key(KeyEvent::plain(Key::Char(c))).unwrap();
     }
     let input = r.ai_input().unwrap();
     assert_eq!(input.source, "今天新情很好");
+    assert!(r
+        .session()
+        .candidates()
+        .iter()
+        .any(|c| c.text == "今天心情很好"));
     assert!(!r
         .session()
         .candidates_on_current_page()

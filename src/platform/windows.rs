@@ -312,6 +312,7 @@ mod windows_exports {
         fn new(context: &ITfContext, settings: &Settings, lexicon: &Lexicon) -> Option<Self> {
             let mut router =
                 EngineRouter::from_lexicon(lexicon.clone(), settings.candidate_page_size).ok()?;
+            router.set_input_options(settings.enter_literal, settings.arrows_edit);
             router.set_chinese_script(settings.chinese_script);
             router.set_candidate_width(Some(crate::engine::paging::DEFAULT_CANDIDATE_WIDTH));
             Some(Self {
@@ -1545,12 +1546,23 @@ mod windows_exports {
         Ok(())
     }
 
-    fn settings_launch_error() {
+    fn settings_launch_error(reason: AiStatus) {
         use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
+        let message = match reason {
+            AiStatus::MissingHelper | AiStatus::ModulePathFailed => windows::core::w!(
+                "未找到 Flower 设置程序。刚升级过 Flower？请重新打开当前应用，或从开始菜单打开“Flower 设置”。"
+            ),
+            AiStatus::UnsupportedPath | AiStatus::UnsafeDirectory => windows::core::w!(
+                "无法访问 Flower 安装目录。请从开始菜单打开“Flower 设置”，并检查安装路径及读取权限。"
+            ),
+            _ => windows::core::w!(
+                "当前应用无法启动 Flower 设置。请从开始菜单打开“Flower 设置”。"
+            ),
+        };
         unsafe {
             let _ = MessageBoxW(
                 None,
-                windows::core::w!("无法打开 Flower 设置。请检查安装是否完整。"),
+                message,
                 windows::core::w!("Flower"),
                 MB_OK | MB_ICONERROR,
             );
@@ -1560,17 +1572,16 @@ mod windows_exports {
     fn settings_idle(shared: &SharedActivation, token: ActivationToken, owner: ThreadId) {
         settings_idle_with(shared, token, owner, |result| {
             use std::os::windows::process::CommandExt;
-            if result
-                .and_then(|helper| {
-                    std::process::Command::new(helper)
-                        .creation_flags(0x08000000) // CREATE_NO_WINDOW; exact helper, no arguments.
-                        .spawn()
-                        .map(|_| ())
-                        .map_err(|_| AiStatus::ClientFailed)
-                })
-                .is_err()
-            {
-                settings_launch_error();
+            if let Err(reason) = result.and_then(|helper| {
+                let directory = helper.parent().ok_or(AiStatus::UnsupportedPath)?;
+                std::process::Command::new(&helper)
+                    .current_dir(directory)
+                    .creation_flags(0x08000000) // CREATE_NO_WINDOW; exact helper, no arguments.
+                    .spawn()
+                    .map(|_| ())
+                    .map_err(|_| AiStatus::ClientFailed)
+            }) {
+                settings_launch_error(reason);
             }
         });
     }
@@ -1877,7 +1888,7 @@ mod windows_exports {
 
     /// Resolve our DLL by an address in this module, never the host executable.
     fn protected_ai_helper() -> std::result::Result<std::path::PathBuf, AiStatus> {
-        let helper = protected_settings_helper()?;
+        let helper = settings_helper_at_module_path(&loaded_flower_module()?)?;
         if !helper
             .parent()
             .is_some_and(|parent| parent.join("ai").is_dir())
@@ -1887,7 +1898,20 @@ mod windows_exports {
         Ok(helper)
     }
 
+    // Only an explicit gear click follows a newer machine installation. The
+    // private AI protocol stays bound to the version of the loaded DLL.
     fn protected_settings_helper() -> std::result::Result<std::path::PathBuf, AiStatus> {
+        if let Some(dll) = crate::platform::registration::current_flower_dll() {
+            let helper = settings_helper_at_module_path(&dll)?;
+            if !dll.is_file() {
+                return Err(AiStatus::MissingHelper);
+            }
+            return Ok(helper);
+        }
+        settings_helper_at_module_path(&loaded_flower_module()?)
+    }
+
+    fn loaded_flower_module() -> std::result::Result<std::path::PathBuf, AiStatus> {
         use std::os::windows::ffi::OsStringExt;
         use windows::core::PCWSTR;
         use windows::Win32::Foundation::HMODULE;
@@ -1912,8 +1936,9 @@ mod windows_exports {
             }
             path.truncate(len);
         }
-        let dll = std::path::PathBuf::from(std::ffi::OsString::from_wide(&path));
-        settings_helper_at_module_path(&dll)
+        Ok(std::path::PathBuf::from(std::ffi::OsString::from_wide(
+            &path,
+        )))
     }
 
     #[cfg(test)]
@@ -1943,6 +1968,16 @@ mod windows_exports {
             return Err(AiStatus::MissingHelper);
         }
         Ok(helper)
+    }
+
+    #[cfg(test)]
+    #[test]
+    #[ignore = "requires FLOWER_INSTALLED_SETTINGS for a read-only installed-version check"]
+    fn native_gear_resolves_current_installation_outside_loaded_module() {
+        let expected =
+            std::path::PathBuf::from(std::env::var_os("FLOWER_INSTALLED_SETTINGS").unwrap());
+        assert_ne!(loaded_flower_module().unwrap().parent(), expected.parent());
+        assert_eq!(protected_settings_helper().unwrap(), expected);
     }
 
     #[cfg(test)]
@@ -4979,7 +5014,7 @@ mod windows_exports {
                 Ok(popup) => popup,
                 Err(error) => return Err(popup_activation_hresult(&error).into()),
             };
-            if let Err(error) = popup.set_theme(settings.theme) {
+            if let Err(error) = popup.set_appearance(settings.theme, settings.skin) {
                 record(Stage::PopupTheme, popup_activation_hresult(&error));
                 return Err(popup_activation_hresult(&error).into());
             }
@@ -5051,7 +5086,7 @@ mod windows_exports {
                         .is_err()
                 };
                 if failed {
-                    settings_launch_error();
+                    settings_launch_error(AiStatus::ClientFailed);
                 }
             });
             if let Err(error) = popup.set_settings_action_sink(Some(settings_sink)) {
@@ -5330,6 +5365,9 @@ mod windows_exports {
                 return Ok(FALSE);
             };
             entry.router = router;
+            entry
+                .router
+                .set_input_options(settings.enter_literal, settings.arrows_edit);
             entry.router.set_chinese_script(settings.chinese_script);
             entry
                 .router
@@ -5629,55 +5667,32 @@ mod windows_exports {
             };
             let key = context_key(context)?;
 
-            let (router, page_size, lexicon, rankings, auto_phrase_lexicon, script) = {
-                let Ok(activation) = self.get_impl().activation.try_borrow() else {
-                    return Ok(FALSE);
-                };
-                let Some(active) = activation.as_ref() else {
-                    return Ok(FALSE);
-                };
-                if active.processing {
-                    return Ok(FALSE);
-                }
-                if active.pending_lexicon.is_some() && starts_pinyin(event) {
-                    // Predict only. Never build the dictionary from OnTest.
-                    return Ok(TRUE);
-                }
-                (
-                    active
-                        .contexts
-                        .get(&key)
-                        .filter(|entry| !entry.composition_terminated())
-                        .map(|entry| entry.router.clone()),
-                    active.settings.candidate_page_size,
-                    active.lexicon.clone(),
-                    Arc::clone(&active.rankings),
-                    active.auto_phrase_lexicon.clone(),
-                    active.settings.chinese_script,
-                )
+            let Ok(activation) = self.get_impl().activation.try_borrow() else {
+                return Ok(FALSE);
             };
-            let mut router = match router {
-                Some(router) => router,
-                None => match EngineRouter::from_lexicon(lexicon, page_size) {
-                    Ok(mut router) => {
-                        router.set_candidate_width(Some(
-                            crate::engine::paging::DEFAULT_CANDIDATE_WIDTH,
-                        ));
-                        router
-                    }
-                    Err(_) => return Ok(FALSE),
-                },
+            let Some(active) = activation.as_ref().filter(|a| !a.processing) else {
+                return Ok(FALSE);
             };
-            if !router.is_composing() {
-                router.set_chinese_script(script);
-                router.set_ranking_orders(rankings);
-                router.set_auto_phrase_lexicon(auto_phrase_lexicon);
+            if active.pending_lexicon.is_some() && starts_pinyin(event) {
+                return Ok(TRUE);
             }
-
-            match router.test_key(event) {
-                Ok(true) => Ok(TRUE),
-                Ok(false) | Err(_) => Ok(FALSE),
+            // A terminated COM composition must still be ignored. Release the
+            // borrow before calling any host interface. Prediction is pure Rust.
+            if let Some(entry) = active
+                .contexts
+                .get(&key)
+                .filter(|e| !e.composition_terminated())
+            {
+                return Ok(BOOL::from(entry.router.test_key(event).unwrap_or(false)));
             }
+            // No context yet. Predict from an empty router, never load data.
+            let Ok(router) = EngineRouter::from_lexicon(
+                active.lexicon.clone(),
+                active.settings.candidate_page_size,
+            ) else {
+                return Ok(FALSE);
+            };
+            Ok(BOOL::from(router.test_key(event).unwrap_or(false)))
         }
 
         fn OnTestKeyUp(
@@ -7493,12 +7508,6 @@ mod windows_exports {
                 .settings
                 .online_polish
                 .enabled = true;
-            let _ctrl = LocalKeyboard::set(Modifiers {
-                control: true,
-                shift: true,
-                alt: false,
-                meta: false,
-            });
             for shortcuts in [
                 crate::settings::WritingShortcuts {
                     draft: crate::settings::WritingShortcut::new(0x31, 5),
@@ -7534,6 +7543,9 @@ mod windows_exports {
                             .as_bool());
                         }
                     }
+                    // Enter the chord only after the Ctrl-only negative cases.
+                    // Do not nest an artificial Ctrl state inside a held Shift.
+                    let _chord = LocalKeyboard::set(Modifiers::CONTROL.with_shift());
                     if shortcuts.draft.key != 0x31 {
                         for digit in [0x31, 0x32] {
                             assert!(!unsafe {
@@ -7956,7 +7968,11 @@ mod windows_exports {
                 .or_else(|| std::env::var_os("FLOWER_WRITING_FIXTURE_DIR"))
             {
                 let store = crate::settings::SettingsStore::new(
-                    std::path::PathBuf::from(directory).join("tsf-writing-authorized.json"),
+                    std::path::PathBuf::from(directory).join(format!(
+                        "tsf-writing-authorized-{}-{:?}.json",
+                        std::process::id(),
+                        std::thread::current().id()
+                    )),
                 );
                 store.save(&fixture_settings).unwrap();
                 WRITING_TEST_STORE.with(|s| *s.borrow_mut() = Some(store));

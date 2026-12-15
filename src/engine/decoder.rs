@@ -137,13 +137,13 @@ pub(crate) fn decode_ranked(
 }
 
 fn choice_bonus(choice: &Choice, snapshot: &RankingSnapshot, prefix: &str) -> i64 {
-    let mut previous = prefix.to_owned();
+    let mut previous = prefix;
     let mut bonus = 0;
     for event in &choice.events {
         bonus += super::ranking::dialogue_bonus(&event.pinyin, &event.text)
             + snapshot.word_bonus(&event.pinyin, &event.text)
-            + snapshot.link_bonus(&previous, &event.pinyin, &event.text);
-        previous = event.text.clone();
+            + snapshot.link_bonus(previous, &event.pinyin, &event.text);
+        previous = &event.text;
     }
     bonus
 }
@@ -529,8 +529,49 @@ fn decode_ranked_lanes(
             .into_iter()
             .filter(|c| seen.insert((c.candidate.text.clone(), c.consumed))),
     );
+    if let Some((snapshot, prefix)) = ranking {
+        if spoken && prefix.is_empty() && raw.len() <= 6 && !raw.contains('\'') {
+            favor_unsplit_syllable(raw, &mut output, snapshot);
+        }
+    }
     rank_choices(&mut output, ranking);
     output
+}
+
+// Distinguish dian from di'an. Raise the strongest exact one-character
+// interpretation just above competing splits, without permanently burying
+// an explicitly selected homophone or changing a user-defined dictionary.
+fn favor_unsplit_syllable(raw: &str, choices: &mut [Choice], snapshot: &RankingSnapshot) {
+    let mut single = None;
+    let mut split = None;
+    for c in choices.iter() {
+        if c.consumed != raw.len() || c.abbreviated != 0 {
+            continue;
+        }
+        let text = &c.candidate.text;
+        if c.candidate.comment == raw && text.chars().count() == 1 {
+            single = Some(single.map_or(c.score, |score: i64| score.max(c.score)));
+        } else if c.candidate.comment.contains('\'') {
+            if c.events
+                .iter()
+                .any(|e| snapshot.word_bonus(&e.pinyin, &e.text) > 0)
+            {
+                return;
+            }
+            split = Some(split.map_or(c.score, |score: i64| score.max(c.score)));
+        }
+    }
+    if let (Some(best), Some(other)) = (single, split) {
+        let boost = (other + 64 - best).clamp(0, 896);
+        for c in choices {
+            if c.consumed == raw.len()
+                && c.candidate.comment == raw
+                && c.candidate.text.chars().count() == 1
+            {
+                c.score += boost;
+            }
+        }
+    }
 }
 
 fn rank_choices(choices: &mut [Choice], ranking: Option<(&RankingSnapshot, &str)>) {

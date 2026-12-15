@@ -902,6 +902,25 @@ impl Lexicon {
                 continue;
             }
             choices.extend(self.exact_choices_limited(&raw[..end], per_prefix));
+            // An r after an entire syllable can abbreviate a final 儿.
+            // Only accept attested words with that precise canonical ending.
+            // Keep the consumed byte range in the original spelling.
+            let span = &raw[..end];
+            let body = span.trim_end_matches('\'');
+            if self.builtin && body.len() >= 3 && body.ends_with('r') && !body.ends_with("er") {
+                let stem = &body[..body.len() - 1];
+                if !stem.ends_with('\'') && stem.len() <= 32 {
+                    let expanded = format!("{stem}'er");
+                    let mut alternatives = self.exact_choices_limited(&expanded, per_prefix);
+                    alternatives.retain(|c| {
+                        c.candidate.text.ends_with('儿') && c.candidate.comment.ends_with("'er")
+                    });
+                    for mut c in alternatives {
+                        c.consumed = end;
+                        choices.push(c);
+                    }
+                }
+            }
         }
         choices
     }

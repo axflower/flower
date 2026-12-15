@@ -142,6 +142,7 @@ fn assert_popup_visibility(shared: &SharedActivation, expected: bool) {
     };
     let popup = take_thread_popup(token, owner).expect("hidden infrastructure exists");
     assert_eq!(popup.window.is_visible(), expected);
+    assert_eq!(popup.window.has_rendered_candidates(), expected);
     return_thread_popup(token, owner, popup);
 }
 

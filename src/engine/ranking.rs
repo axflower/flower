@@ -33,6 +33,9 @@ pub struct RankingSnapshot {
 
 impl RankingSnapshot {
     pub fn word_bonus(&self, pinyin: &str, text: &str) -> i64 {
+        if self.words.is_empty() {
+            return 0;
+        }
         self.words
             .get(&(pinyin.to_owned(), text.to_owned()))
             .map_or(0, |&(count, last)| {
@@ -61,6 +64,10 @@ impl RankingSnapshot {
     }
 
     pub fn link_bonus(&self, prefix: &str, pinyin: &str, text: &str) -> i64 {
+        let local = phrase_link_bonus(prefix, text);
+        if self.links.is_empty() {
+            return local + public_link_bonus(prefix, text);
+        }
         let prefix = short_suffix(prefix);
         // Confirmed words may follow an arbitrary verified host prefix. Match
         // a saved word suffix there without persisting longer host passages.
@@ -77,7 +84,7 @@ impl RankingSnapshot {
             })
             .max()
             .unwrap_or(0);
-        personal + public_link_bonus(&prefix, text)
+        personal + local + public_link_bonus(&prefix, text)
     }
 }
 
@@ -238,6 +245,84 @@ pub fn is_han(c: char) -> bool {
         | 0x20000..=0x2a6df | 0x2a700..=0x2b73f | 0x2b740..=0x2b81f
         | 0x2b820..=0x2ceaf | 0x2ceb0..=0x2ebef | 0x2ebf0..=0x2ee5f
         | 0x2f800..=0x2fa1f | 0x30000..=0x3134f | 0x31350..=0x323af)
+}
+
+// Small, bounded collocation priors. Never promote a place or a particle
+// in isolation. The previous token can itself be a compound ("我要去").
+fn phrase_link_bonus(prefix: &str, text: &str) -> i64 {
+    let Some(last) = prefix.chars().next_back() else {
+        return 0;
+    };
+    let is_city = |s: &str| {
+        matches!(
+            s,
+            "北京"
+                | "上海"
+                | "广州"
+                | "深圳"
+                | "西安"
+                | "杭州"
+                | "南京"
+                | "成都"
+                | "武汉"
+                | "天津"
+                | "重庆"
+                | "长沙"
+                | "青岛"
+                | "苏州"
+                | "大连"
+                | "厦门"
+        )
+    };
+    // A place may precede the purpose of travel even without a motion verb.
+    // Match the preceding word exactly, never arbitrary suffixes of a name.
+    match text {
+        "出差" | "旅行" | "旅游" | "度假" | "开会" | "工作" | "上班" | "出发" | "转机" | "出行"
+            if is_city(prefix) =>
+        {
+            320
+        }
+        _ if is_city(text)
+            && (matches!(last, '去' | '在' | '从' | '回' | '赴' | '往' | '离' | '住')
+                || prefix == "到"
+                || ["来到", "到达", "飞到", "回到", "搬到", "抵达"]
+                    .iter()
+                    .any(|s| prefix.ends_with(s))) =>
+        {
+            448
+        }
+        "背景" if matches!(last, '换' | '改') || prefix.ends_with("设置") => 256,
+        "伤害" if prefix.ends_with("受到") || prefix.ends_with("造成") => 448,
+        "呀" | "啦" | "呢" | "嘛" | "啊" | "吧"
+            if [
+                "下班",
+                "上班",
+                "谢谢",
+                "好的",
+                "可以",
+                "回来",
+                "到家",
+                "吃饭",
+                "知道",
+                "没事",
+                "干什么",
+                "睡觉",
+                "走了",
+                "好",
+                "行",
+                "对",
+                "来",
+                "去",
+                "走",
+                "是",
+            ]
+            .iter()
+            .any(|ending| prefix.ends_with(ending)) =>
+        {
+            384
+        }
+        _ => 0,
+    }
 }
 
 fn public_link_bonus(prefix: &str, text: &str) -> i64 {

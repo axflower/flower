@@ -69,7 +69,14 @@ fn first_page_quotas_fill_short_tiers_and_resize_without_changing_selection() {
         let words = QUOTA_TSV.replace(remove, "");
         let mut s = PinyinSession::from_lexicon_tsv(&words, 7).unwrap();
         let update = type_text(&mut s, "jintianwomengongzuo");
-        assert_eq!(update.candidates.len(), 6);
+        // When 津田/金田/近天 are retained the decoder can also compose
+        // complete alternatives. Verify the spare slot and both prefix quotas.
+        if expected == [4, 1] {
+            assert_eq!(update.candidates.len(), 7);
+            assert_eq!(update.candidates[6].text, "津田我们工作");
+        } else {
+            assert_eq!(update.candidates.len(), 6);
+        }
         assert_eq!(
             update
                 .candidates

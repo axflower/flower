@@ -33,6 +33,8 @@ pub struct PinyinSession {
     preedit: String,
     raw: String,
     raw_caret: usize,
+    enter_literal: bool,
+    arrows_edit: bool,
     confirmed: Vec<Confirmed>,
     choices: Vec<Choice>,
     // Captured from the pending ordinary body before AI replaces its identity.
@@ -90,6 +92,8 @@ impl PinyinSession {
             preedit: String::new(),
             raw: String::new(),
             raw_caret: 0,
+            enter_literal: false,
+            arrows_edit: false,
             confirmed: Vec::new(),
             choices: Vec::new(),
             long_pending_body: false,
@@ -103,6 +107,45 @@ impl PinyinSession {
         })
     }
 
+    /// Preserve existing Enter/arrow semantics unless explicitly configured.
+    pub fn set_input_options(&mut self, enter_literal: bool, arrows_edit: bool) {
+        self.enter_literal = enter_literal;
+        self.arrows_edit = arrows_edit;
+    }
+
+    fn at_input_limit(&self) -> bool {
+        self.raw.len() + self.confirmed.iter().map(|s| s.raw.len()).sum::<usize>() >= 128
+    }
+
+    /// Predict edit keys without cloning candidates or searching the lexicon.
+    pub(super) fn predict_edit(&self, event: KeyEvent) -> Option<Result<bool, EngineError>> {
+        if event.is_passthrough() {
+            return Some(Ok(false));
+        }
+        if event.is_script_toggle() {
+            return Some(Ok(true));
+        }
+        match event.key {
+            Key::Char(c) if c.is_ascii_alphabetic() => {
+                Some(if !event.modifiers.shift && self.at_input_limit() {
+                    Err(EngineError::InputTooLong)
+                } else {
+                    Ok(true)
+                })
+            }
+            Key::Backspace
+            | Key::Delete
+            | Key::Escape
+            | Key::PageUp
+            | Key::PageDown
+            | Key::Left
+            | Key::Right
+            | Key::Up
+            | Key::Down => Some(Ok(self.is_composing())),
+            _ => None,
+        }
+    }
+
     pub(crate) fn initialize_dormant_lexicon(&mut self, lexicon: Lexicon) {
         debug_assert!(self.lexicon.is_dormant() && !self.is_composing());
         self.lexicon = lexicon;
@@ -111,8 +154,7 @@ impl PinyinSession {
     /// Processes one key and returns a snapshot of the resulting composition.
     ///
     /// Command-style shortcuts are never consumed. Digit keys `1..=9` select
-    /// candidates on the current page. Space and Enter commit the highlighted
-    /// candidate, or the raw Pinyin text if no candidate exists.
+    /// candidates on the current page. Enter optionally commits literal input.
     pub fn process_key(&mut self, event: KeyEvent) -> Result<CompositionUpdate, EngineError> {
         if event.is_script_toggle() {
             let script = match self.chinese_script {
@@ -169,8 +211,7 @@ impl PinyinSession {
 
         match key {
             Key::Char(character) if character.is_ascii_alphabetic() => {
-                if self.raw.len() + self.confirmed.iter().map(|s| s.raw.len()).sum::<usize>() >= 128
-                {
+                if self.at_input_limit() {
                     return Err(EngineError::InputTooLong);
                 }
                 self.pending_learning.clear();
@@ -201,17 +242,27 @@ impl PinyinSession {
                 }
                 Ok(self.snapshot(true))
             }
-            Key::Char(character) if character.is_ascii_digit() && character != '0' => {
+            Key::Char(character) if character.is_ascii_digit() => {
                 if !self.is_composing() {
                     return Ok(self.snapshot(false));
                 }
 
-                let index = usize::from(character as u8 - b'1');
-                let candidate_count = self.current_page().len();
-                if index >= candidate_count {
+                let number = usize::from(character as u8 - b'0');
+                if number > self.current_page().len() && self.page != 0 {
+                    // Once the user has paged into the list, an out-of-range
+                    // shortcut on the short final page must not end composition.
                     return Ok(self.snapshot(true));
                 }
-                self.select_candidate(index)
+                if number == 0 || number > self.current_page().len() {
+                    // Preserve an unassigned digit in literal mixed input.
+                    let mut update = self.commit_literal()?;
+                    update
+                        .commit
+                        .get_or_insert_with(String::new)
+                        .push(character);
+                    return Ok(update);
+                }
+                self.select_candidate(number - 1)
             }
             Key::Backspace => {
                 if !self.is_composing() {
@@ -260,7 +311,11 @@ impl PinyinSession {
                 if !self.is_composing() {
                     return Ok(self.snapshot(false));
                 }
-                self.commit_current()
+                if self.enter_literal {
+                    self.commit_literal()
+                } else {
+                    self.commit_current()
+                }
             }
             Key::Space => {
                 if !self.is_composing() {
@@ -299,7 +354,8 @@ impl PinyinSession {
                 if !self.is_composing() {
                     return Ok(self.snapshot(false));
                 }
-                if self.raw_caret < self.raw.len()
+                if self.arrows_edit
+                    || self.raw_caret < self.raw.len()
                     || self.highlighted.map_or(true, |index| index == 0)
                 {
                     self.raw_caret = self.raw_caret.saturating_sub(1);
@@ -314,7 +370,7 @@ impl PinyinSession {
                 }
                 if self.raw_caret < self.raw.len() {
                     self.raw_caret += 1;
-                } else {
+                } else if !self.arrows_edit {
                     self.move_highlight(1);
                 }
                 Ok(self.snapshot(true))
@@ -945,11 +1001,26 @@ impl PinyinSession {
                 let prefix: String = self.confirmed.iter().map(|c| c.text.as_str()).collect();
                 let output =
                     Self::candidate_output(self.chinese_script, &prefix, &completion.candidate);
-                if !self.choices.iter().any(|c| {
-                    c.consumed == self.raw.len()
-                        && Self::candidate_output(self.chinese_script, &prefix, &c.candidate)
-                            == output
-                }) {
+                // A suggested extension should preserve what the user already
+                // typed. Unrelated homophones are not completions of that text.
+                let compatible = self
+                    .choices
+                    .iter()
+                    .find(|c| {
+                        c.consumed == self.raw.len()
+                            && !c.candidate.is_spelling()
+                            && !c.candidate.is_ai()
+                    })
+                    .map_or(true, |c| {
+                        completion.candidate.text.starts_with(&c.candidate.text)
+                    });
+                if compatible
+                    && !self.choices.iter().any(|c| {
+                        c.consumed == self.raw.len()
+                            && Self::candidate_output(self.chinese_script, &prefix, &c.candidate)
+                                == output
+                    })
+                {
                     let mut insertion = usize::from(!self.choices.is_empty());
                     if self
                         .choices
@@ -1018,9 +1089,26 @@ impl PinyinSession {
         let mut order = Vec::new();
         order.extend(tiers[0].iter().take(1).copied());
         order.extend(tiers[1].iter().take(1).copied());
+        // A close second full reading is more useful than a third single.
+        // Corrections retain their predictable position immediately after #1.
+        let mut alternative = false;
+        if self.ranking_snapshot.is_some() && self.page_size >= 3 && order.len() < self.page_size {
+            if let Some((&first, others)) = tiers[0].split_first() {
+                let top = &self.choices[first];
+                if let Some(&index) = others.iter().find(|&&i| {
+                    let next = &self.choices[i];
+                    next.candidate.comment == top.candidate.comment
+                        && next.candidate.text != top.candidate.text
+                        && next.score >= top.score.saturating_sub(512)
+                }) {
+                    order.push(index);
+                    alternative = true;
+                }
+            }
+        }
         order.extend(tiers[2].iter().take(1).copied());
         let slots = self.page_size.saturating_sub(order.len());
-        let singles = slots.min(3).min(tiers[4].len());
+        let singles = slots.min(3 - usize::from(alternative)).min(tiers[4].len());
         let words = (slots - singles).min(tiers[3].len());
         // If words run short, fill from singles before considering other prefixes.
         let singles = (slots - words).min(tiers[4].len());
@@ -1028,9 +1116,13 @@ impl PinyinSession {
         order.extend(tiers[4].iter().take(singles).copied());
         let remaining = self.page_size.saturating_sub(order.len());
         order.extend(tiers[5].iter().take(remaining).copied());
+        let mut placed = vec![false; self.choices.len()];
+        for &i in &order {
+            placed[i] = true;
+        }
         for tier in &tiers {
             for &index in tier {
-                if !order.contains(&index) {
+                if !placed[index] {
                     order.push(index);
                 }
             }
@@ -1165,11 +1257,11 @@ impl PinyinSession {
             return;
         }
 
-        if delta < 0 {
-            self.page = self.page.saturating_sub(delta.unsigned_abs());
-        } else {
-            self.page = self.page.saturating_add(delta as usize).min(page_count - 1);
+        let next = self.page.saturating_add_signed(delta).min(page_count - 1);
+        if next == self.page {
+            return;
         }
+        self.page = next;
         self.highlighted = if self.current_page().is_empty() {
             None
         } else {

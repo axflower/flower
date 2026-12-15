@@ -612,6 +612,16 @@ fn inspect_com(expected_dll: Option<&Path>) -> Result<ComInspection, String> {
     ))))
 }
 
+/// Read the machine-wide Flower registration only. A running host can retain
+/// a DLL from a previous installation after Inno has removed its siblings.
+pub(super) fn current_flower_dll() -> Option<PathBuf> {
+    let entry = inspect_com(None).ok()?;
+    let dll = entry.dll_path?;
+    (entry.state == ResourceState::PresentOwned
+        && dll.file_name()?.eq_ignore_ascii_case("flower.dll"))
+    .then_some(dll)
+}
+
 fn registered_dll_exists() -> Result<bool, String> {
     let inspection = inspect_com(None)?;
     if inspection.state != ResourceState::PresentOwned {

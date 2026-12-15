@@ -21,7 +21,7 @@ pub use engine::{
 };
 pub use platform::{is_supported_platform, TEXT_SERVICE_DESCRIPTION};
 pub use settings::{
-    Settings, SettingsError, SettingsStore, Theme, DEFAULT_CANDIDATE_PAGE_SIZE,
+    Settings, SettingsError, SettingsStore, Skin, Theme, DEFAULT_CANDIDATE_PAGE_SIZE,
     MAX_CANDIDATE_PAGE_SIZE, MIN_CANDIDATE_PAGE_SIZE,
 };
 

@@ -39,7 +39,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::settings::{
-    parse_candidate_page_size_input, Settings, SettingsStore, Theme, WritingShortcut,
+    parse_candidate_page_size_input, Settings, SettingsStore, Skin, Theme, WritingShortcut,
     WritingShortcuts, MAX_CANDIDATE_PAGE_SIZE, MIN_CANDIDATE_PAGE_SIZE,
 };
 use crate::user_dictionary::{DictionaryStore, UserDictionary};
@@ -139,6 +139,11 @@ fn category_controls(c: SettingsControls) -> [Vec<HWND>; 4] {
             c.labels[2],
             c.labels[3],
             c.page_edit,
+            c.skin_label,
+            c.skin_combo,
+            c.skin_preview,
+            c.enter_literal,
+            c.arrows_edit,
             c.theme_combo,
             c.script_combo,
         ],
@@ -368,6 +373,9 @@ const LEARNING_HINT_ID: i32 = 113;
 const AI_SCOPE_COMPATIBILITY_ID: i32 = 114;
 const SCRIPT_LABEL_ID: i32 = 119;
 const SCRIPT_COMBO_ID: i32 = 120;
+const SKIN_LABEL_ID: i32 = 121;
+const SKIN_COMBO_ID: i32 = 122;
+const SKIN_PREVIEW_ID: i32 = 123;
 const SAVE_BUTTON_ID: i32 = IDOK.0;
 const CANCEL_BUTTON_ID: i32 = IDCANCEL.0;
 
@@ -835,6 +843,11 @@ struct SettingsControls {
     restore_send_confirmation: HWND,
     script_combo: HWND,
     page_edit: HWND,
+    skin_label: HWND,
+    skin_combo: HWND,
+    skin_preview: HWND,
+    enter_literal: HWND,
+    arrows_edit: HWND,
     theme_combo: HWND,
     save_button: HWND,
     cancel_button: HWND,
@@ -989,6 +1002,15 @@ unsafe fn handle_settings_message(
                 if let Some(state) = unsafe { settings_state_pointer(hwnd).as_ref() } {
                     dictionary_action(hwnd, state, control_id);
                 }
+            } else if matches!(control_id, SKIN_COMBO_ID | THEME_COMBO_ID)
+                && notification == windows::Win32::UI::WindowsAndMessaging::CBN_SELCHANGE
+            {
+                if let Some(state) = unsafe { settings_state_pointer(hwnd).as_ref() } {
+                    let preview = state.borrow().controls.skin_preview;
+                    unsafe {
+                        let _ = windows::Win32::Graphics::Gdi::InvalidateRect(preview, None, FALSE);
+                    }
+                }
             } else if control_id == DOMAIN_COMBO_ID
                 && notification == windows::Win32::UI::WindowsAndMessaging::CBN_SELCHANGE
             {
@@ -1028,7 +1050,25 @@ unsafe fn handle_settings_message(
             if lparam.0 != 0 {
                 let item =
                     unsafe { &*(lparam.0 as *const windows::Win32::UI::Controls::DRAWITEMSTRUCT) };
-                paint_button(item);
+                if item.CtlID == SKIN_PREVIEW_ID as u32 {
+                    if let Some(state) = unsafe { settings_state_pointer(hwnd).as_ref() } {
+                        let controls = state.try_borrow().ok().map(|s| s.controls);
+                        if let Some((theme, skin)) =
+                            controls.and_then(|c| selected_appearance(c).ok())
+                        {
+                            let dpi = unsafe { GetDpiForWindow(hwnd) }.max(BASE_DPI);
+                            super::popup::paint_skin_preview(
+                                item.hDC,
+                                item.rcItem,
+                                dpi,
+                                theme,
+                                skin,
+                            );
+                        }
+                    }
+                } else {
+                    paint_button(item);
+                }
                 return LRESULT(1);
             }
             LRESULT(0)
@@ -1095,6 +1135,12 @@ unsafe fn handle_settings_message(
             // background after the user changes system colors.
             unsafe {
                 let _ = windows::Win32::Graphics::Gdi::InvalidateRect(hwnd, None, TRUE);
+                if let Some(state) = settings_state_pointer(hwnd).as_ref() {
+                    let preview = state.borrow().controls.skin_preview;
+                    if !preview.is_invalid() {
+                        let _ = windows::Win32::Graphics::Gdi::InvalidateRect(preview, None, FALSE);
+                    }
+                }
             }
             LRESULT(0)
         }
@@ -1197,7 +1243,7 @@ fn initialize_controls(hwnd: HWND, state: &RefCell<SettingsUiState>) -> Result<(
         hwnd,
         instance,
         windows::core::w!("STATIC"),
-        windows::core::w!("候选页大小（1-99）"),
+        windows::core::w!("每页候选数"),
         WS_CHILD.0 | WS_VISIBLE.0,
         PAGE_LABEL_ID,
     )?;
@@ -1222,17 +1268,66 @@ fn initialize_controls(hwnd: HWND, state: &RefCell<SettingsUiState>) -> Result<(
         hwnd,
         instance,
         windows::core::w!("STATIC"),
-        windows::core::w!("可输入 1 到 99。"),
+        windows::core::w!("1–99 项，前 9 项可按数字，其余用上下键或点击。"),
         WS_CHILD.0 | WS_VISIBLE.0,
         PAGE_HINT_ID,
     )?;
     update_controls(state, |controls| controls.labels[1] = label)?;
 
+    let skin_label = create_control(
+        hwnd,
+        instance,
+        windows::core::w!("STATIC"),
+        windows::core::w!("皮肤"),
+        WS_CHILD.0 | WS_VISIBLE.0,
+        SKIN_LABEL_ID,
+    )?;
+    let skin_combo = create_control(
+        hwnd,
+        instance,
+        windows::core::w!("COMBOBOX"),
+        PCWSTR::null(),
+        WS_CHILD.0 | WS_VISIBLE.0 | WS_TABSTOP.0 | WS_VSCROLL.0 | CBS_DROPDOWNLIST as u32,
+        SKIN_COMBO_ID,
+    )?;
+    for (index, (skin, label)) in Skin::CHOICES.into_iter().enumerate() {
+        let text = wide_null(label);
+        unsafe {
+            if SendMessageW(
+                skin_combo,
+                CB_ADDSTRING,
+                WPARAM::default(),
+                LPARAM(text.as_ptr() as isize),
+            )
+            .0 != index as isize
+            {
+                return Err("无法初始化皮肤列表".into());
+            }
+            if skin == settings.skin {
+                SendMessageW(skin_combo, CB_SETCURSEL, WPARAM(index), LPARAM::default());
+            }
+        }
+    }
+    const SS_OWNERDRAW: u32 = 0x000d;
+    let skin_preview = create_control(
+        hwnd,
+        instance,
+        windows::core::w!("STATIC"),
+        windows::core::w!("候选窗预览"),
+        WS_CHILD.0 | WS_VISIBLE.0 | SS_OWNERDRAW,
+        SKIN_PREVIEW_ID,
+    )?;
+    update_controls(state, |controls| {
+        controls.skin_label = skin_label;
+        controls.skin_combo = skin_combo;
+        controls.skin_preview = skin_preview;
+    })?;
+
     let label = create_control(
         hwnd,
         instance,
         windows::core::w!("STATIC"),
-        windows::core::w!("候选窗主题"),
+        windows::core::w!("明暗模式"),
         WS_CHILD.0 | WS_VISIBLE.0,
         THEME_LABEL_ID,
     )?;
@@ -1267,6 +1362,31 @@ fn initialize_controls(hwnd: HWND, state: &RefCell<SettingsUiState>) -> Result<(
         SCRIPT_COMBO_ID,
     )?;
     update_controls(state, |controls| controls.script_combo = script_combo)?;
+    for (id, caption, checked) in [
+        (124, "回车提交原文，保持中文模式", settings.enter_literal),
+        (125, "左右键只移动拼音光标", settings.arrows_edit),
+    ] {
+        let text = wide_null(caption);
+        let control = create_control(
+            hwnd,
+            instance,
+            windows::core::w!("BUTTON"),
+            PCWSTR(text.as_ptr()),
+            WS_CHILD.0
+                | WS_VISIBLE.0
+                | WS_TABSTOP.0
+                | windows::Win32::UI::WindowsAndMessaging::BS_AUTOCHECKBOX as u32,
+            id,
+        )?;
+        set_checked(control, checked);
+        update_controls(state, |controls| {
+            if id == 124 {
+                controls.enter_literal = control;
+            } else {
+                controls.arrows_edit = control;
+            }
+        })?;
+    }
     for text in ["简体", "通用繁体"] {
         let text: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
         unsafe {
@@ -1788,13 +1908,18 @@ fn control_layout(c: SettingsControls) -> Vec<(HWND, [i32; 4])> {
         (c.headings[3], [48, 172, 300, 28]),
         (c.headings[4], [48, 172, 300, 28]),
         (c.headings[5], [412, 172, 300, 28]),
-        (c.labels[0], [48, 224, 292, 24]),
-        (c.page_edit, [48, 256, 80, 32]),
-        (c.labels[1], [140, 260, 200, 24]),
-        (c.labels[2], [48, 320, 280, 24]),
-        (c.theme_combo, [48, 352, 280, 100]),
-        (c.labels[3], [412, 320, 280, 24]),
-        (c.script_combo, [412, 352, 280, 100]),
+        (c.skin_label, [412, 212, 280, 24]),
+        (c.skin_combo, [412, 240, 280, 176]),
+        (c.enter_literal, [48, 352, 330, 28]),
+        (c.arrows_edit, [412, 352, 292, 28]),
+        (c.skin_preview, [48, 394, 664, 42]),
+        (c.labels[0], [48, 212, 292, 24]),
+        (c.page_edit, [48, 240, 80, 32]),
+        (c.labels[1], [140, 237, 244, 40]),
+        (c.labels[2], [48, 280, 280, 24]),
+        (c.theme_combo, [48, 308, 280, 130]),
+        (c.labels[3], [412, 280, 280, 24]),
+        (c.script_combo, [412, 308, 280, 130]),
         (c.online_ai, [48, 216, 280, 28]),
         (c.online_ai_hint, [348, 212, 356, 44]),
         (c.ai_correction, [48, 324, 300, 28]),
@@ -1862,6 +1987,10 @@ fn replace_font(state: &RefCell<SettingsUiState>, dpi: u32) -> Result<(), Window
         controls.labels[1],
         controls.labels[2],
         controls.labels[3],
+        controls.skin_label,
+        controls.enter_literal,
+        controls.arrows_edit,
+        controls.skin_combo,
         controls.theme_combo,
         controls.script_combo,
         controls.notice,
@@ -2004,6 +2133,7 @@ fn theme_dropdown_open(state: &RefCell<SettingsUiState>) -> bool {
         controls.shortcuts[1],
         controls.shortcuts[2],
         controls.theme_combo,
+        controls.skin_combo,
         controls.domain_combo,
         controls.script_combo,
     ]
@@ -2409,17 +2539,7 @@ fn save_form_preserves_latest_send_consent() {
     assert_eq!(actual.online_polish, latest.online_polish);
 }
 
-fn read_form(state: &RefCell<SettingsUiState>) -> Result<Settings, String> {
-    let controls = state
-        .try_borrow()
-        .map(|state| state.controls)
-        .map_err(|_| "设置窗口状态正忙，无法读取设置".to_owned())?;
-    let page_text = read_control_text(controls.page_edit)?;
-    let page_size = parse_candidate_page_size_input(&page_text).ok_or_else(|| {
-        format!(
-            "候选页大小必须是 {MIN_CANDIDATE_PAGE_SIZE} 到 {MAX_CANDIDATE_PAGE_SIZE} 之间的整数。"
-        )
-    })?;
+fn selected_appearance(controls: SettingsControls) -> Result<(Theme, Skin), String> {
     let selected = unsafe {
         SendMessageW(
             controls.theme_combo,
@@ -2433,8 +2553,33 @@ fn read_form(state: &RefCell<SettingsUiState>) -> Result<Settings, String> {
         0 => Theme::System,
         1 => Theme::Light,
         2 => Theme::Dark,
-        _ => return Err("请选择候选窗主题。".to_owned()),
+        _ => return Err("请选择明暗模式。".to_owned()),
     };
+    let index = unsafe {
+        SendMessageW(
+            controls.skin_combo,
+            windows::Win32::UI::WindowsAndMessaging::CB_GETCURSEL,
+            WPARAM::default(),
+            LPARAM::default(),
+        )
+    }
+    .0;
+    let &(skin, _) = Skin::CHOICES.get(index as usize).ok_or("请选择皮肤。")?;
+    Ok((theme, skin))
+}
+
+fn read_form(state: &RefCell<SettingsUiState>) -> Result<Settings, String> {
+    let controls = state
+        .try_borrow()
+        .map(|state| state.controls)
+        .map_err(|_| "设置窗口状态正忙，无法读取设置".to_owned())?;
+    let page_text = read_control_text(controls.page_edit)?;
+    let page_size = parse_candidate_page_size_input(&page_text).ok_or_else(|| {
+        format!(
+            "候选页大小必须是 {MIN_CANDIDATE_PAGE_SIZE} 到 {MAX_CANDIDATE_PAGE_SIZE} 之间的整数。"
+        )
+    })?;
+    let (theme, skin) = selected_appearance(controls)?;
     let settings = Settings {
         online_ai_enabled: is_checked(controls.online_ai),
         candidate_layout_version: 1,
@@ -2458,6 +2603,9 @@ fn read_form(state: &RefCell<SettingsUiState>) -> Result<Settings, String> {
         },
         candidate_page_size: page_size,
         theme,
+        skin,
+        enter_literal: is_checked(controls.enter_literal),
+        arrows_edit: is_checked(controls.arrows_edit),
         ai_correction_enabled: is_checked(controls.ai_correction),
         ai_undeclared_scope_compatibility: is_checked(controls.ai_scope_compatibility),
     };
@@ -3058,7 +3206,8 @@ mod tests {
         show_category(preview.state.as_ref(), 0);
         set_checked(online_ai, false);
         for (label, expected) in [
-            (preview.state.borrow().controls.labels[2], "候选窗主题"),
+            (preview.state.borrow().controls.skin_label, "皮肤"),
+            (preview.state.borrow().controls.labels[2], "明暗模式"),
             (preview.state.borrow().controls.labels[3], "输出字形"),
         ] {
             assert_eq!(read_control_text(label).unwrap(), expected);
@@ -3078,6 +3227,44 @@ mod tests {
             read_form(preview.state.as_ref()).unwrap(),
             Settings::default()
         );
+        let controls = preview.state.borrow().controls;
+        set_checked(controls.enter_literal, true);
+        set_checked(controls.arrows_edit, true);
+        let edited = read_form(preview.state.as_ref()).unwrap();
+        assert!(edited.enter_literal && edited.arrows_edit);
+        set_checked(controls.enter_literal, false);
+        set_checked(controls.arrows_edit, false);
+        for (i, (skin, name)) in Skin::CHOICES.into_iter().enumerate() {
+            unsafe {
+                SendMessageW(
+                    controls.skin_combo,
+                    CB_SETCURSEL,
+                    WPARAM(i),
+                    LPARAM::default(),
+                );
+                SendMessageW(
+                    preview.hwnd,
+                    WM_COMMAND,
+                    WPARAM(
+                        SKIN_COMBO_ID as usize
+                            | ((windows::Win32::UI::WindowsAndMessaging::CBN_SELCHANGE as usize)
+                                << 16),
+                    ),
+                    LPARAM(controls.skin_combo.0 as isize),
+                );
+                let _ = UpdateWindow(controls.skin_preview);
+            }
+            assert_eq!(read_form(preview.state.as_ref()).unwrap().skin, skin);
+            write_preview_bitmap(preview.hwnd, &directory.join(format!("skin-{name}.bmp")));
+        }
+        unsafe {
+            SendMessageW(
+                controls.skin_combo,
+                CB_SETCURSEL,
+                WPARAM(0),
+                LPARAM::default(),
+            );
+        }
         assert_owned_shortcuts_and_categories(preview.hwnd, preview.state.as_ref(), &directory);
         // A saved modal value must survive subsequent main-form assembly.
         let online = crate::settings::OnlinePolishSettings {
@@ -3240,6 +3427,7 @@ mod tests {
             for (control, rect) in &mut visible {
                 if [
                     c.theme_combo,
+                    c.skin_combo,
                     c.script_combo,
                     c.domain_combo,
                     c.shortcuts[0],
@@ -3589,6 +3777,7 @@ mod tests {
         // fixture's empty-domain combo only for exercising its native popup.
         for combo in [
             controls.theme_combo,
+            controls.skin_combo,
             controls.domain_combo,
             controls.script_combo,
         ] {
@@ -3803,8 +3992,11 @@ mod tests {
         for target in c.categories.into_iter().chain([
             c.online_ai,
             c.page_edit,
+            c.skin_combo,
             c.theme_combo,
             c.script_combo,
+            c.enter_literal,
+            c.arrows_edit,
             c.save_button,
             c.cancel_button,
             c.reset_shortcuts,

@@ -32,6 +32,9 @@ pub struct Settings {
     #[serde(default)]
     pub candidate_layout_version: u8,
     pub theme: Theme,
+    pub skin: Skin,
+    pub enter_literal: bool,
+    pub arrows_edit: bool,
     pub ai_correction_enabled: bool,
     pub ai_undeclared_scope_compatibility: bool,
     pub online_polish: OnlinePolishSettings,
@@ -349,6 +352,9 @@ impl Default for Settings {
             candidate_page_size: DEFAULT_CANDIDATE_PAGE_SIZE,
             candidate_layout_version: 1,
             theme: Theme::System,
+            skin: Skin::default(),
+            enter_literal: false,
+            arrows_edit: false,
             ai_correction_enabled: true,
             ai_undeclared_scope_compatibility: true,
             online_polish: OnlinePolishSettings::default(),
@@ -396,6 +402,28 @@ pub enum Theme {
     System,
     Light,
     Dark,
+}
+
+/// Artwork and colors are independent of the existing brightness preference.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum Skin {
+    #[default]
+    FirstLight,
+    BerryBunny,
+    BambooRain,
+    StarFerry,
+    ApricotLetter,
+}
+
+impl Skin {
+    pub const CHOICES: [(Self, &'static str); 5] = [
+        (Self::FirstLight, "初晴"),
+        (Self::BerryBunny, "莓莓兔"),
+        (Self::BambooRain, "竹间雨"),
+        (Self::StarFerry, "星河渡"),
+        (Self::ApricotLetter, "杏花笺"),
+    ];
 }
 
 /// JSON-backed settings store at a caller-selected path.
@@ -677,6 +705,20 @@ mod tests {
             std::process::id(),
         ));
         SettingsStore::new(directory.join("settings.json"))
+    }
+
+    #[test]
+    fn skin_is_independent_of_legacy_theme_and_round_trips() {
+        let mut settings: Settings = serde_json::from_str(r#"{"theme":"dark"}"#).unwrap();
+        assert_eq!(settings.skin, Skin::FirstLight);
+        let store = temporary_store();
+        for (skin, _) in Skin::CHOICES {
+            settings.skin = skin;
+            store.save(&settings).unwrap();
+            let loaded = store.load().unwrap();
+            assert_eq!(loaded.skin, skin);
+            assert_eq!(loaded.theme, Theme::Dark);
+        }
     }
 
     #[test]
@@ -1009,6 +1051,9 @@ mod tests {
             online_ai_enabled: true,
             chinese_script: crate::ChineseScript::Traditional,
             theme: Theme::Dark,
+            skin: Skin::default(),
+            enter_literal: false,
+            arrows_edit: false,
             ai_correction_enabled: false,
             ai_undeclared_scope_compatibility: false,
             online_polish: OnlinePolishSettings {
@@ -1029,6 +1074,9 @@ mod tests {
             online_ai_enabled: false,
             chinese_script: crate::ChineseScript::Simplified,
             theme: Theme::Light,
+            skin: Skin::default(),
+            enter_literal: false,
+            arrows_edit: false,
             ai_correction_enabled: true,
             ai_undeclared_scope_compatibility: true,
             online_polish: OnlinePolishSettings::default(),
@@ -1057,6 +1105,9 @@ mod tests {
             online_ai_enabled: false,
             chinese_script: crate::ChineseScript::Simplified,
             theme: Theme::System,
+            skin: Skin::default(),
+            enter_literal: false,
+            arrows_edit: false,
             ai_correction_enabled: false,
             ai_undeclared_scope_compatibility: false,
             online_polish: OnlinePolishSettings::default(),
@@ -1073,6 +1124,9 @@ mod tests {
             online_ai_enabled: false,
             chinese_script: crate::ChineseScript::Simplified,
             theme: Theme::Dark,
+            skin: Skin::default(),
+            enter_literal: false,
+            arrows_edit: false,
             ai_correction_enabled: false,
             ai_undeclared_scope_compatibility: false,
             online_polish: OnlinePolishSettings::default(),
@@ -1118,6 +1172,9 @@ mod tests {
             online_ai_enabled: false,
             chinese_script: crate::ChineseScript::Traditional,
             theme: Theme::Dark,
+            skin: Skin::default(),
+            enter_literal: false,
+            arrows_edit: false,
             ai_correction_enabled: false,
             ai_undeclared_scope_compatibility: false,
             online_polish: OnlinePolishSettings::default(),
