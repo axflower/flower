@@ -10,7 +10,7 @@ use std::slice;
 
 use crate::registration::{
     execute_com_deletion, execute_registration, execute_unregistration, execute_user_layout,
-    validate_pe_dll, validate_wide_dll_path, ComDeletionBackend, DllValidationError,
+    validate_pe_for_view, validate_wide_dll_path, ComDeletionBackend, DllValidationError,
     InstallationSnapshot, OperationError, OperationOutcome, RegistrationBackend,
     RegistrationResource, ResourceInstallation, ResourceState, UserLayoutBackend,
     UserLayoutOperation, FLOWER_LANGID_ZH_CN, FLOWER_LANGUAGE_PROFILE_DESCRIPTION,
@@ -34,8 +34,8 @@ use windows::Win32::System::LibraryLoader::{
 use windows::Win32::System::Registry::{
     RegCloseKey, RegCreateKeyExW, RegDeleteKeyExW, RegEnumKeyExW, RegEnumValueW, RegOpenKeyExW,
     RegQueryInfoKeyW, RegQueryValueExW, RegSetValueExW, HKEY, HKEY_LOCAL_MACHINE, KEY_READ,
-    KEY_WOW64_64KEY, KEY_WRITE, REG_CREATED_NEW_KEY, REG_OPTION_NON_VOLATILE, REG_SZ,
-    REG_VALUE_TYPE,
+    KEY_WOW64_32KEY, KEY_WOW64_64KEY, KEY_WRITE, REG_CREATED_NEW_KEY, REG_OPTION_NON_VOLATILE,
+    REG_SAM_FLAGS, REG_SZ, REG_VALUE_TYPE,
 };
 use windows::Win32::System::Threading::{
     CreateMutexW, GetCurrentProcess, OpenProcessToken, ReleaseMutex, WaitForSingleObject, INFINITE,
@@ -87,6 +87,12 @@ struct ValidatedDll {
 }
 
 fn validate_dll(path: &Path) -> Result<ValidatedDll, DllValidationError> {
+    validate_image(path, KEY_WOW64_64KEY)
+}
+
+const DLL32: &str = "flower32.dll";
+
+fn validate_image(path: &Path, view: REG_SAM_FLAGS) -> Result<ValidatedDll, DllValidationError> {
     if path.as_os_str().is_empty() {
         return Err(DllValidationError::EmptyPath);
     }
@@ -117,7 +123,12 @@ fn validate_dll(path: &Path) -> Result<ValidatedDll, DllValidationError> {
     validate_wide_dll_path(&wide)?;
 
     let bytes = fs::read(&canonical).map_err(|error| DllValidationError::Io(error.to_string()))?;
-    validate_pe_dll(&bytes)?;
+    validate_pe_for_view(&bytes, view == KEY_WOW64_32KEY)?;
+    if view == KEY_WOW64_32KEY && canonical != path {
+        return Err(DllValidationError::Io(
+            "32 位 DLL 必须与主 DLL 同目录且不是链接。".into(),
+        ));
+    }
     Ok(ValidatedDll {
         path: canonical,
         wide,
@@ -246,6 +257,7 @@ fn registry_error(context: &str, error: windows::Win32::Foundation::WIN32_ERROR)
 }
 
 fn open_registry_key(
+    view: REG_SAM_FLAGS,
     path: &str,
     access: windows::Win32::System::Registry::REG_SAM_FLAGS,
 ) -> Result<Option<RegKey>, String> {
@@ -258,7 +270,7 @@ fn open_registry_key(
             HKEY_LOCAL_MACHINE,
             PCWSTR(path.as_ptr()),
             0,
-            access | KEY_WOW64_64KEY,
+            access | view,
             &mut key,
         )
     };
@@ -266,12 +278,12 @@ fn open_registry_key(
         return Ok(None);
     }
     if result != ERROR_SUCCESS {
-        return Err(registry_error("打开 64 位注册表项", result));
+        return Err(registry_error("打开注册表项", result));
     }
     Ok(Some(RegKey(key)))
 }
 
-fn create_registry_key(path: &str) -> Result<(RegKey, bool), String> {
+fn create_registry_key(view: REG_SAM_FLAGS, path: &str) -> Result<(RegKey, bool), String> {
     let path = wide_z(path);
     let mut key = HKEY(ptr::null_mut());
     let mut disposition = Default::default();
@@ -284,14 +296,14 @@ fn create_registry_key(path: &str) -> Result<(RegKey, bool), String> {
             0,
             PCWSTR::null(),
             REG_OPTION_NON_VOLATILE,
-            KEY_READ | KEY_WRITE | KEY_WOW64_64KEY,
+            KEY_READ | KEY_WRITE | view,
             None,
             &mut key,
             Some(&mut disposition),
         )
     };
     if result != ERROR_SUCCESS {
-        return Err(registry_error("创建 64 位注册表项", result));
+        return Err(registry_error("创建注册表项", result));
     }
     Ok((RegKey(key), disposition == REG_CREATED_NEW_KEY))
 }
@@ -558,8 +570,8 @@ impl ComInspection {
     }
 }
 
-fn inspect_com(expected_dll: Option<&Path>) -> Result<ComInspection, String> {
-    let Some(class_key) = open_registry_key(&flower_class_key(), KEY_READ)? else {
+fn inspect_com(view: REG_SAM_FLAGS, expected_dll: Option<&Path>) -> Result<ComInspection, String> {
+    let Some(class_key) = open_registry_key(view, &flower_class_key(), KEY_READ)? else {
         return Ok(ComInspection::missing());
     };
     if !registry_names_are_only(&registry_value_names(&class_key)?, &[""]) {
@@ -575,7 +587,7 @@ fn inspect_com(expected_dll: Option<&Path>) -> Result<ComInspection, String> {
         return Ok(ComInspection::conflict());
     }
 
-    let Some(inproc_key) = open_registry_key(&flower_inproc_key(), KEY_READ)? else {
+    let Some(inproc_key) = open_registry_key(view, &flower_inproc_key(), KEY_READ)? else {
         return Ok(ComInspection::conflict());
     };
     if !registry_names_are_only(&registry_subkey_names(&inproc_key)?, &[]) {
@@ -615,7 +627,7 @@ fn inspect_com(expected_dll: Option<&Path>) -> Result<ComInspection, String> {
 /// Read the machine-wide Flower registration only. A running host can retain
 /// a DLL from a previous installation after Inno has removed its siblings.
 pub(super) fn current_flower_dll() -> Option<PathBuf> {
-    let entry = inspect_com(None).ok()?;
+    let entry = inspect_com(KEY_WOW64_64KEY, None).ok()?;
     let dll = entry.dll_path?;
     (entry.state == ResourceState::PresentOwned
         && dll.file_name()?.eq_ignore_ascii_case("flower.dll"))
@@ -623,20 +635,21 @@ pub(super) fn current_flower_dll() -> Option<PathBuf> {
 }
 
 fn registered_dll_exists() -> Result<bool, String> {
-    let inspection = inspect_com(None)?;
+    let inspection = inspect_com(KEY_WOW64_64KEY, None)?;
     if inspection.state != ResourceState::PresentOwned {
         return Ok(false);
     }
     let Some(dll_path) = inspection.dll_path else {
         return Ok(false);
     };
-    Ok(fs::metadata(dll_path)
-        .map(|metadata| metadata.is_file())
-        .unwrap_or(false))
+    Ok(dll_path.is_file() && dll_path.with_file_name(DLL32).is_file())
 }
 
-fn create_com_registration(dll: &ValidatedDll) -> Result<ResourceInstallation, String> {
-    match inspect_com(Some(&dll.path))?.state {
+fn create_com_registration(
+    view: REG_SAM_FLAGS,
+    dll: &ValidatedDll,
+) -> Result<ResourceInstallation, String> {
+    match inspect_com(view, Some(&dll.path))?.state {
         ResourceState::PresentOwned => return Ok(ResourceInstallation::AlreadyPresent),
         ResourceState::Conflict => {
             return Err("现有 COM 类注册不属于此 Flower 身份；未覆盖现有值。".to_owned());
@@ -644,7 +657,7 @@ fn create_com_registration(dll: &ValidatedDll) -> Result<ResourceInstallation, S
         ResourceState::Missing => {}
     }
 
-    let (class_key, created) = create_registry_key(&flower_class_key())?;
+    let (class_key, created) = create_registry_key(view, &flower_class_key())?;
     if !created {
         return Err("COM 类注册在预检后出现并发冲突；未覆盖现有项。".to_owned());
     }
@@ -652,7 +665,7 @@ fn create_com_registration(dll: &ValidatedDll) -> Result<ResourceInstallation, S
     let mut child_created = false;
     let result = (|| {
         set_registry_string(&class_key, None, FLOWER_TEXT_SERVICE_DESCRIPTION)?;
-        let (inproc_key, created) = create_registry_key(&flower_inproc_key())?;
+        let (inproc_key, created) = create_registry_key(view, &flower_inproc_key())?;
         if !created {
             return Err("InprocServer32 在预检后出现并发冲突；未覆盖现有项。".to_owned());
         }
@@ -667,7 +680,7 @@ fn create_com_registration(dll: &ValidatedDll) -> Result<ResourceInstallation, S
     drop(class_key);
 
     if let Err(error) = result {
-        return match cleanup_created_com(child_created, &dll.path) {
+        return match cleanup_created_com(view, child_created, &dll.path) {
             Ok(()) => Err(error),
             Err(rollback) => Err(format!("{error}\nCOM 注册回滚失败：{rollback}")),
         };
@@ -675,43 +688,40 @@ fn create_com_registration(dll: &ValidatedDll) -> Result<ResourceInstallation, S
     Ok(ResourceInstallation::Created)
 }
 
-fn cleanup_created_com(delete_inproc_key: bool, dll_path: &Path) -> Result<(), String> {
+fn cleanup_created_com(
+    view: REG_SAM_FLAGS,
+    delete_inproc_key: bool,
+    dll_path: &Path,
+) -> Result<(), String> {
     if delete_inproc_key {
-        execute_com_deletion(&mut WindowsComDeletionBackend, dll_path)
+        execute_com_deletion(&mut WindowsComDeletionBackend(view), dll_path)
             .map_err(|error| error.to_string())
     } else {
-        delete_registry_key(&flower_class_key())
+        delete_registry_key(view, &flower_class_key())
     }
 }
 
-fn remove_com_registration() -> Result<(), String> {
-    let inspection = inspect_com(None)?;
+fn remove_com_registration(view: REG_SAM_FLAGS) -> Result<(), String> {
+    let inspection = inspect_com(view, None)?;
     match inspection.state {
         ResourceState::Missing => return Ok(()),
         ResourceState::Conflict => {
-            return Err("COM 类注册不是可安全识别的 Flower 64 位安装；未删除。".to_owned());
+            return Err("COM 类注册不是可安全识别的 Flower 安装；未删除。".to_owned());
         }
         ResourceState::PresentOwned => {}
     }
     let dll_path = inspection
         .dll_path
         .ok_or_else(|| "完整 COM 安装缺少 DLL 路径。".to_owned())?;
-    execute_com_deletion(&mut WindowsComDeletionBackend, &dll_path)
+    execute_com_deletion(&mut WindowsComDeletionBackend(view), &dll_path)
         .map_err(|error| error.to_string())
 }
 
-fn delete_registry_key(path: &str) -> Result<(), String> {
+fn delete_registry_key(view: REG_SAM_FLAGS, path: &str) -> Result<(), String> {
     let path = wide_z(path);
     // SAFETY: `path` is null-terminated and `RegDeleteKeyExW` is explicitly
-    // restricted to the 64-bit registry view.
-    let result = unsafe {
-        RegDeleteKeyExW(
-            HKEY_LOCAL_MACHINE,
-            PCWSTR(path.as_ptr()),
-            KEY_WOW64_64KEY.0,
-            0,
-        )
-    };
+    // restricted to the selected registry view.
+    let result = unsafe { RegDeleteKeyExW(HKEY_LOCAL_MACHINE, PCWSTR(path.as_ptr()), view.0, 0) };
     if result == ERROR_SUCCESS || result == ERROR_FILE_NOT_FOUND || result == ERROR_PATH_NOT_FOUND {
         Ok(())
     } else {
@@ -719,15 +729,16 @@ fn delete_registry_key(path: &str) -> Result<(), String> {
     }
 }
 
-struct WindowsComDeletionBackend;
+struct WindowsComDeletionBackend(REG_SAM_FLAGS);
 
 impl ComDeletionBackend for WindowsComDeletionBackend {
     fn delete_inproc_server(&mut self) -> Result<(), String> {
-        delete_registry_key(&flower_inproc_key())
+        delete_registry_key(self.0, &flower_inproc_key())
     }
 
     fn restore_inproc_server(&mut self, dll: &Path) -> Result<(), String> {
-        let (inproc_key, created) = create_registry_key(&flower_inproc_key())?;
+        let view = self.0;
+        let (inproc_key, created) = create_registry_key(view, &flower_inproc_key())?;
         if !created {
             return Err("恢复 InprocServer32 时发现并发出现的未知项；未覆盖。".to_owned());
         }
@@ -743,7 +754,7 @@ impl ComDeletionBackend for WindowsComDeletionBackend {
         })();
         drop(inproc_key);
         if let Err(error) = result {
-            return match delete_registry_key(&flower_inproc_key()) {
+            return match delete_registry_key(view, &flower_inproc_key()) {
                 Ok(()) => Err(error),
                 Err(cleanup) => Err(format!("{error}；清理失败的恢复项也失败：{cleanup}")),
             };
@@ -752,7 +763,7 @@ impl ComDeletionBackend for WindowsComDeletionBackend {
     }
 
     fn delete_class_key(&mut self) -> Result<(), String> {
-        delete_registry_key(&flower_class_key())
+        delete_registry_key(self.0, &flower_class_key())
     }
 }
 
@@ -832,6 +843,7 @@ fn inspect_language_profile() -> Result<ResourceState, String> {
     // EnumProfiles can retain a user/session cache after UnregisterProfile.
     // That ghost has no description and must not prevent installing again.
     let machine_profile = open_registry_key(
+        KEY_WOW64_64KEY,
         &format!(
             r"Software\Microsoft\CTF\TIP\{FLOWER_TEXT_SERVICE_CLSID}\LanguageProfile\0x00000804\{FLOWER_LANGUAGE_PROFILE_GUID}"
         ),
@@ -1077,8 +1089,18 @@ impl RegistrationBackend for WindowsRegistrationBackend {
         expected_dll: Option<&Path>,
     ) -> Result<InstallationSnapshot, String> {
         let categories = read_categories()?;
+        let native = inspect_com(KEY_WOW64_64KEY, expected_dll)?;
+        let sibling = expected_dll
+            .or(native.dll_path.as_deref())
+            .map(|p| p.with_file_name(DLL32));
+        let x86 = inspect_com(KEY_WOW64_32KEY, sibling.as_deref())?;
         Ok(InstallationSnapshot {
-            com: inspect_com(expected_dll)?.state,
+            com: native.state,
+            com32: if sibling.is_none() && x86.dll_path.is_some() {
+                ResourceState::Conflict
+            } else {
+                x86.state
+            },
             language_profile: inspect_language_profile()?,
             keyboard_category: category_state(&categories, GUID_TFCAT_TIP_KEYBOARD),
             ui_element_category: category_state(&categories, GUID_TFCAT_TIPCAP_UIELEMENTENABLED),
@@ -1094,7 +1116,14 @@ impl RegistrationBackend for WindowsRegistrationBackend {
         match resource {
             RegistrationResource::Com => {
                 let validated = validate_dll(dll).map_err(|error| error.to_string())?;
-                create_com_registration(&validated)
+                create_com_registration(KEY_WOW64_64KEY, &validated)
+            }
+            RegistrationResource::Com32 => {
+                let path = dll.with_file_name(DLL32);
+                super::install_path::check_input_method_image(&path)?;
+                let validated =
+                    validate_image(&path, KEY_WOW64_32KEY).map_err(|e| e.to_string())?;
+                create_com_registration(KEY_WOW64_32KEY, &validated)
             }
             RegistrationResource::LanguageProfile => install_language_profile(dll),
             RegistrationResource::KeyboardCategory => install_category(GUID_TFCAT_TIP_KEYBOARD),
@@ -1109,7 +1138,8 @@ impl RegistrationBackend for WindowsRegistrationBackend {
 
     fn remove_resource(&mut self, resource: RegistrationResource) -> Result<(), String> {
         match resource {
-            RegistrationResource::Com => remove_com_registration(),
+            RegistrationResource::Com => remove_com_registration(KEY_WOW64_64KEY),
+            RegistrationResource::Com32 => remove_com_registration(KEY_WOW64_32KEY),
             RegistrationResource::LanguageProfile => remove_language_profile(),
             RegistrationResource::KeyboardCategory => remove_category(GUID_TFCAT_TIP_KEYBOARD),
             RegistrationResource::UiElementCategory => {
@@ -1255,7 +1285,12 @@ pub fn enable() -> Result<OperationOutcome, OperationError> {
         message,
         rollback_errors: Vec::new(),
     })?;
-    execute_user_layout(&mut WindowsUserLayoutBackend, UserLayoutOperation::Enable)
+    let result = execute_user_layout(&mut WindowsUserLayoutBackend, UserLayoutOperation::Enable)?;
+    if let Ok(settings) = crate::settings::SettingsStore::for_current_user().and_then(|s| s.load())
+    {
+        let _ = super::shared_appearance::publish(&settings);
+    }
+    Ok(result)
 }
 
 pub fn disable() -> Result<OperationOutcome, OperationError> {

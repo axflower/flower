@@ -239,6 +239,21 @@ class InstallerSourceTests(unittest.TestCase):
 
 
 class InstallerTests(unittest.TestCase):
+    def test_new_dual_arch_package_cannot_drop_wow_dll_even_with_fresh_hashes(self):
+        def upgrade_without_wow(contents):
+            for name in list(contents):
+                data = contents.pop(name)
+                if name.endswith('/manifest.json') and name.count('/') == 1:
+                    manifest = json.loads(data)
+                    manifest['version'] = '0.5.28'
+                    data = json.dumps(manifest).encode()
+                contents[name.replace('flower-0.4.7-', 'flower-0.5.28-')] = data
+
+        self.archive = self.archive.rename(self.archive.with_name('flower-0.5.28-windows-x64.zip'))
+        self.rewrite(upgrade_without_wow, rehash_payload=True)
+        with self.assertRaisesRegex(installer.InstallerError, '32 位输入法 DLL'):
+            installer.verify_package(self.archive)
+
     def test_base_rejects_unrecorded_model_and_variant_filename_mismatch(self):
         original = self.archive.read_bytes()
         self.rewrite(lambda c: c.update({

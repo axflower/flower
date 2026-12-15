@@ -203,6 +203,36 @@ fn native_trace_shift_uppercase_and_caps_restore_base_mode() {
 }
 
 #[test]
+fn native_tsf_clipboard_is_never_claimed_even_with_late_keyboard_state() {
+    unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.ok().unwrap();
+    let _apartment = Apartment;
+    let host = NativeDocument::new().unwrap();
+    let (service, shared) = basic_service(&host);
+    let sink: ITfKeyEventSink = service.cast().unwrap();
+    for (ctrl, modifiers) in [(0x11, Modifiers::CONTROL), (0xa2, Modifiers::NONE), (0xa3, Modifiers::NONE)] {
+        let _keyboard = RoutedKeys::keyboard(modifiers, false);
+        assert!(!unsafe { sink.OnKeyDown(&host.context, WPARAM(ctrl), LPARAM(1)) }.unwrap().as_bool());
+        for vk in [0x43, 0x56] {
+            let key = WPARAM(vk);
+            for lp in [LPARAM(1), LPARAM(1 << 30)] {
+                assert!(!unsafe { sink.OnTestKeyDown(&host.context, key, lp) }.unwrap().as_bool(), "prediction claimed {vk:X} with Ctrl {ctrl:X}");
+                assert!(!unsafe { sink.OnKeyDown(&host.context, key, lp) }.unwrap().as_bool());
+            }
+            assert!(!unsafe { sink.OnTestKeyUp(&host.context, key, LPARAM(0)) }.unwrap().as_bool());
+            assert!(!unsafe { sink.OnKeyUp(&host.context, key, LPARAM(0)) }.unwrap().as_bool());
+        }
+        drop(_keyboard);
+        let _keyboard = RoutedKeys::keyboard(Modifiers::NONE, false);
+        assert!(!unsafe { sink.OnKeyUp(&host.context, WPARAM(ctrl), LPARAM(0)) }.unwrap().as_bool());
+        assert_eq!(read_document(&host, None), "");
+        assert!(!shared.borrow().as_ref().unwrap().english);
+    }
+    let keys = RoutedKeys::new(&host, &service, &shared);
+    assert!(keys.down(&host.context, 0x43, Modifiers::NONE, false));
+    assert_eq!(read_document(&host, None), "c");
+}
+
+#[test]
 fn native_tsf_direct_shift_switches_without_window_messages() {
     unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }
         .ok()
@@ -231,7 +261,7 @@ fn native_tsf_direct_shift_switches_without_window_messages() {
         }
         {
             let _keyboard = RoutedKeys::keyboard(Modifiers::NONE, false);
-            let lp = LPARAM(0xc0000001 | (scan << 16));
+            let lp = LPARAM(0xc0000001u32 as isize | (scan << 16));
             for _ in 0..3 {
                 assert!(unsafe { sink.OnTestKeyUp(&host.context, WPARAM(vk), lp) }
                     .unwrap()
@@ -356,7 +386,7 @@ fn native_tsf_and_message_observers_share_each_shift_once() {
         }
         {
             let _keyboard = RoutedKeys::keyboard(Modifiers::NONE, false);
-            let lp = LPARAM(0xc02a0001);
+            let lp = LPARAM(0xc02a0001u32 as isize);
             if !tsf_first {
                 remove_key_message(WM_KEYUP, 0x10, lp);
             }
@@ -582,7 +612,7 @@ fn native_message_queue_standalone_shift_roundtrip() {
     .as_bool());
     drop(_keyboard);
     let _keyboard = RoutedKeys::keyboard(Modifiers::NONE, false);
-    unsafe { PostThreadMessageW(thread, WM_KEYUP, WPARAM(0x10), LPARAM(0xc02a0001)) }.unwrap();
+    unsafe { PostThreadMessageW(thread, WM_KEYUP, WPARAM(0x10), LPARAM(0xc02a0001u32 as isize)) }.unwrap();
     assert!(unsafe { PeekMessageW(&mut message, None, WM_KEYDOWN, WM_KEYUP, PM_REMOVE) }.as_bool());
     assert!(shared.borrow().as_ref().unwrap().english);
     assert!(!unsafe {
@@ -694,7 +724,7 @@ fn native_message_queue_right_shift_restores_mode_and_flushes_raw_spelling() {
         remove_key_message(
             windows::Win32::UI::WindowsAndMessaging::WM_KEYUP,
             0x10,
-            LPARAM(0xc0360001),
+            LPARAM(0xc0360001u32 as isize),
         );
     }
     assert!(shared.borrow().as_ref().unwrap().english);

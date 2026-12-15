@@ -878,7 +878,11 @@ unsafe fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     if msg == WM_NCCREATE {
         let create = unsafe { &*(lp.0 as *const CREATESTRUCTW) };
         unsafe {
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, create.lpCreateParams as isize);
+            SetWindowLongPtrW(
+                hwnd,
+                GWLP_USERDATA,
+                create.lpCreateParams as crate::platform::WindowLong,
+            );
         }
     }
     let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut State;
@@ -1322,7 +1326,7 @@ fn confirmed(hwnd: HWND, label: &str) -> bool {
 fn window_owns_state(hwnd: HWND, ptr: *mut State) -> bool {
     !ptr.is_null()
         && unsafe { IsWindow(hwnd) }.as_bool()
-        && unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } == ptr as isize
+        && unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } == ptr as crate::platform::WindowLong
 }
 
 /// Freeze all three identities before the confirmation's nested message pump.
@@ -1832,7 +1836,7 @@ mod tests {
                     );
                     if scenario == 4 {
                         // Restore only this fixture's still-live state for teardown.
-                        SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr as isize);
+                        SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr as crate::platform::WindowLong);
                     }
                     if scenario == 0 {
                         assert!(deleted.unwrap());

@@ -268,6 +268,11 @@ fn is_wide_path_separator(character: u16) -> bool {
 
 /// Performs strict bounds checks for an AMD64 PE32+ DLL image.
 pub fn validate_pe_dll(bytes: &[u8]) -> Result<(), DllValidationError> {
+    validate_pe_for_view(bytes, false)
+}
+
+pub fn validate_pe_for_view(bytes: &[u8], wow64: bool) -> Result<(), DllValidationError> {
+    let directories: usize = if wow64 { 96 } else { 112 };
     if !matches!(read_u16(bytes, 0), Ok(Some(0x5a4d))) {
         return Err(DllValidationError::InvalidPe("缺少 MZ 文件头"));
     }
@@ -292,8 +297,14 @@ pub fn validate_pe_dll(bytes: &[u8]) -> Result<(), DllValidationError> {
     if coff_end > bytes.len() {
         return Err(DllValidationError::InvalidPe("COFF 头被截断"));
     }
-    if read_u16(bytes, coff).map_err(DllValidationError::InvalidPe)? != Some(0x8664) {
-        return Err(DllValidationError::InvalidPe("目标架构不是 x64"));
+    if read_u16(bytes, coff).map_err(DllValidationError::InvalidPe)?
+        != Some(if wow64 { 0x14c } else { 0x8664 })
+    {
+        return Err(DllValidationError::InvalidPe(if wow64 {
+            "目标架构不是 x86"
+        } else {
+            "目标架构不是 x64"
+        }));
     }
 
     let section_count = read_u16(bytes, coff + 2)
@@ -311,8 +322,8 @@ pub fn validate_pe_dll(bytes: &[u8]) -> Result<(), DllValidationError> {
     if characteristics & 0x2000 == 0 {
         return Err(DllValidationError::InvalidPe("映像不是 DLL"));
     }
-    if optional_size < 112 {
-        return Err(DllValidationError::InvalidPe("PE32+ 可选头过短"));
+    if optional_size < directories {
+        return Err(DllValidationError::InvalidPe("PE 可选头过短"));
     }
 
     let optional = coff_end;
@@ -322,18 +333,20 @@ pub fn validate_pe_dll(bytes: &[u8]) -> Result<(), DllValidationError> {
     if optional_end > bytes.len() {
         return Err(DllValidationError::InvalidPe("可选头被截断"));
     }
-    if read_u16(bytes, optional).map_err(DllValidationError::InvalidPe)? != Some(0x20b) {
-        return Err(DllValidationError::InvalidPe("可选头不是 PE32+"));
+    if read_u16(bytes, optional).map_err(DllValidationError::InvalidPe)?
+        != Some(if wow64 { 0x10b } else { 0x20b })
+    {
+        return Err(DllValidationError::InvalidPe("可选头与目标架构不匹配"));
     }
 
-    let data_directory_count = read_u32(bytes, optional + 108)
+    let data_directory_count = read_u32(bytes, optional + directories - 4)
         .map_err(DllValidationError::InvalidPe)?
         .ok_or(DllValidationError::InvalidPe("缺少数据目录数量"))?
         as usize;
     let directory_bytes = data_directory_count
         .checked_mul(8)
         .ok_or(DllValidationError::InvalidPe("数据目录长度溢出"))?;
-    let required_optional_size = 112usize
+    let required_optional_size = directories
         .checked_add(directory_bytes)
         .ok_or(DllValidationError::InvalidPe("数据目录长度溢出"))?;
     if required_optional_size > optional_size {
@@ -408,6 +421,7 @@ impl ResourceState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct InstallationSnapshot {
     pub com: ResourceState,
+    pub com32: ResourceState,
     pub language_profile: ResourceState,
     pub keyboard_category: ResourceState,
     pub ui_element_category: ResourceState,
@@ -425,6 +439,7 @@ impl InstallationSnapshot {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RegistrationResource {
     Com,
+    Com32,
     LanguageProfile,
     KeyboardCategory,
     UiElementCategory,
@@ -432,8 +447,9 @@ pub enum RegistrationResource {
 }
 
 impl RegistrationResource {
-    const INSTALL_ORDER: [Self; 5] = [
+    const INSTALL_ORDER: [Self; 6] = [
         Self::Com,
+        Self::Com32,
         Self::LanguageProfile,
         Self::KeyboardCategory,
         Self::UiElementCategory,
@@ -443,6 +459,7 @@ impl RegistrationResource {
     fn state(self, snapshot: InstallationSnapshot) -> ResourceState {
         match self {
             Self::Com => snapshot.com,
+            Self::Com32 => snapshot.com32,
             Self::LanguageProfile => snapshot.language_profile,
             Self::KeyboardCategory => snapshot.keyboard_category,
             Self::UiElementCategory => snapshot.ui_element_category,
@@ -453,6 +470,7 @@ impl RegistrationResource {
     fn label(self) -> &'static str {
         match self {
             Self::Com => "COM 类注册",
+            Self::Com32 => "32 位 COM 类注册",
             Self::LanguageProfile => "TSF 语言配置",
             Self::KeyboardCategory => "TSF 键盘分类",
             Self::UiElementCategory => "TSF UIElement 能力分类",

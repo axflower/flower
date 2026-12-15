@@ -1380,6 +1380,22 @@ class PackageTests(unittest.TestCase):
         with self.assertRaisesRegex(flower_package.PackagingError, "歧义"):
             self.run_package(runner, "duplicate")
 
+    def test_wow_dll_requires_i386_pe32_and_its_own_export_directory(self) -> None:
+        native = make_pe(is_dll=True)
+        wow = bytearray(native)
+        _u16(wow, 0x84, 0x14C)
+        _u16(wow, 0x98, 0x10B)
+        wow[0x98 + 92:0x98 + 104] = native[0x98 + 108:0x98 + 120]
+        wow[0x98 + 108:0x98 + 120] = bytes(12)
+        image = flower_package._parse_pe(wow, 'flower32.dll')
+        self.assertEqual(flower_package._export_names(image, wow), flower_package.EXPECTED_DLL_EXPORTS)
+        for data, role in [(wow, 'flower.dll'), (native, 'flower32.dll')]:
+            with self.assertRaises(flower_package.PackagingError):
+                flower_package._parse_pe(data, role)
+        _u16(wow, 0x98, 0x20B)
+        with self.assertRaises(flower_package.PackagingError):
+            flower_package._parse_pe(wow, 'flower32.dll')
+
     def test_binary_validation_rejects_bad_arch_truncation_flags_and_exports(
         self,
     ) -> None:

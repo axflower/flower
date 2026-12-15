@@ -25,7 +25,7 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy, rust-docs
-          targets: x86_64-pc-windows-msvc
+          targets: x86_64-pc-windows-msvc, i686-pc-windows-msvc
 
       - name: Rust format
         shell: pwsh
@@ -33,7 +33,11 @@ jobs:
 
       - name: Rust tests
         shell: pwsh
-        run: cargo test --workspace --locked
+        run: |
+          $env:FLOWER_TEST_SCRATCH = (New-Item -Type Directory -Path (Join-Path $env:RUNNER_TEMP 'flower-tests') -Force).FullName
+          cargo test --workspace --locked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --lib --locked --target i686-pc-windows-msvc -- native_tsf_clipboard native_host_boundary_writable_acp_keys_and_commit native_owned_popup
 
       - name: Strict Clippy
         shell: pwsh
@@ -77,6 +81,9 @@ jobs:
             throw "ZIP must contain exactly one top-level directory."
           }
           $packageRoot = $topLevels[0].FullName
+          if (-not (Test-Path -LiteralPath (Join-Path $packageRoot 'flower32.dll') -PathType Leaf)) {
+            throw 'Missing WOW64 input service.'
+          }
           & "./scripts/verify_windows_icons.ps1" -BinaryRoot $packageRoot
           Push-Location -LiteralPath $packageRoot
           try {

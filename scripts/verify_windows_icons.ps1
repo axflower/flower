@@ -58,7 +58,11 @@ public static class FlowerIconVerifier {
 }
 '@
 $icon = (Resolve-Path (Join-Path $PSScriptRoot '../assets/flower.ico')).Path
-foreach ($name in @('flower.dll', 'flower-register.exe', 'flower-settings.exe')) {
+$names = @('flower.dll', 'flower-register.exe', 'flower-settings.exe')
+if (Test-Path -LiteralPath (Join-Path $BinaryRoot 'flower32.dll')) {
+    $names += 'flower32.dll'
+}
+foreach ($name in $names) {
     $binary = (Resolve-Path -LiteralPath (Join-Path $BinaryRoot $name)).Path
     [FlowerIconVerifier]::Verify($binary, $icon)
 }

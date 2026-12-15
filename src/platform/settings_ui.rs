@@ -120,7 +120,10 @@ fn select_shortcuts(c: SettingsControls, shortcuts: WritingShortcuts) {
             SetWindowLongPtrW(
                 control,
                 GWLP_USERDATA,
-                value.map_or(0, |s| s.key as isize | ((s.modifiers as isize) << 16)),
+                value.map_or(0, |s| {
+                    s.key as crate::platform::WindowLong
+                        | ((s.modifiers as crate::platform::WindowLong) << 16)
+                }),
             );
             let _ = windows::Win32::UI::WindowsAndMessaging::SetWindowTextW(
                 control,
@@ -396,7 +399,10 @@ pub fn run_settings_app() -> Result<(), String> {
         }
     };
     let settings = match store.load() {
-        Ok(settings) => settings,
+        Ok(settings) => {
+            let _ = super::shared_appearance::publish(&settings);
+            settings
+        }
         Err(error) => {
             let message = format!(
                 "无法读取设置文件：{error}\n\n路径：{}\n\n是否使用默认设置继续？\n\
@@ -766,7 +772,7 @@ fn capture_shortcut(hwnd: HWND, state: &RefCell<SettingsUiState>, message: &MSG)
             2 => values.expand = Some(value),
             _ => return true,
         }
-        if values.is_valid() {
+        if values.is_valid() && !(value.modifiers == 1 && matches!(value.key, 0x43 | 0x56)) {
             select_shortcuts(c, values);
         } else {
             let text = wide_null("组合不支持、为系统保留或与另一功能冲突；原值未更改。");
@@ -905,7 +911,11 @@ unsafe fn handle_settings_message(
             if lparam.0 != 0 {
                 let create = unsafe { &*(lparam.0 as *const CREATESTRUCTW) };
                 unsafe {
-                    SetWindowLongPtrW(hwnd, GWLP_USERDATA, create.lpCreateParams as isize);
+                    SetWindowLongPtrW(
+                        hwnd,
+                        GWLP_USERDATA,
+                        create.lpCreateParams as crate::platform::WindowLong,
+                    );
                 }
             }
             unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
@@ -2474,13 +2484,19 @@ fn save_settings(hwnd: HWND, state: &RefCell<SettingsUiState>) {
         return;
     }
 
+    let synced = SettingsStore::for_current_user().as_ref().ok() != Some(&store)
+        || super::shared_appearance::publish(&settings).is_ok();
     if let Ok(mut state) = state.try_borrow_mut() {
         state.settings = settings;
     }
     if window_is_owned(hwnd, state) {
         message_box(
             hwnd,
-            "设置已保存。\n\n在线AI总开关立即生效，无需切换输入法。\n模型、快捷键及其他设置仍需重新切换 Flower。",
+            if synced {
+                "设置已保存。\n\n皮肤、明暗模式和在线AI总开关立即生效。\n模型、快捷键及其他设置仍需重新切换 Flower。"
+            } else {
+                "设置已保存，但无法同步搜索框的皮肤。请检查当前用户注册表写入权限后重新保存。"
+            },
             "Flower 设置",
             MB_OK,
         );
@@ -2769,7 +2785,7 @@ fn window_is_owned(hwnd: HWND, state: &RefCell<SettingsUiState>) -> bool {
     if !unsafe { IsWindow(hwnd) }.as_bool() {
         return false;
     }
-    let expected = state_pointer(state) as isize;
+    let expected = state_pointer(state) as crate::platform::WindowLong;
     unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) == expected }
 }
 
@@ -2781,7 +2797,7 @@ fn cleanup_window(hwnd: HWND, state: &RefCell<SettingsUiState>) -> WindowCleanup
         return WindowCleanup::AlreadyGone;
     }
 
-    let expected = state_pointer(state) as isize;
+    let expected = state_pointer(state) as crate::platform::WindowLong;
     let current = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) };
     if current != expected {
         return WindowCleanup::UnattachedLiveWindow;

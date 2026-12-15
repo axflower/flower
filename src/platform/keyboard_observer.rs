@@ -54,6 +54,38 @@ fn physical_key_stamp(
     })
 }
 
+// Some hosts dispatch their accelerator only if the TSF test itself declines.
+// A direct TSF callback can arrive before the thread's keyboard table catches up.
+fn host_clipboard_key(shared: &SharedActivation, context: &ITfContext, vk: usize) -> bool {
+    if !matches!(vk, 0x43 | 0x56) {
+        return false;
+    }
+    // Keep explicitly assigned multi-modifier writing bindings available.
+    if [VK_SHIFT, VK_MENU, VK_LWIN, VK_RWIN].into_iter().any(virtual_key_is_down)
+        && current_writing_shortcut(shared, vk).is_some()
+    {
+        return false;
+    }
+    let control = [VK_CONTROL, VIRTUAL_KEY(0xa2), VIRTUAL_KEY(0xa3)]
+        .into_iter().any(virtual_key_is_down);
+    let key = context_key(context).ok();
+    let Ok(mut state) = shared.try_borrow_mut() else { return control };
+    let Some(active) = state.as_mut() else { return control };
+    let gesture = &mut active.writing_gesture;
+    let held = gesture.held & 1 != 0 && gesture.binding.is_some_and(|(ctx, epoch, generation, token)| {
+        Some(ctx) == key && epoch == active.focus_epoch && generation == active.context_generation.get() && token == active.token
+    });
+    if !control && !held {
+        return false;
+    }
+    // No actual callback is guaranteed after FALSE. Disarm a pending modifier
+    // tap idempotently so releasing Ctrl+Shift+V cannot open a writing panel.
+    gesture.invalid = true;
+    gesture.task = None;
+    active.shift.pressed = None;
+    true
+}
+
 fn needs_physical_key_callback(
     shared: &SharedActivation,
     context: Option<&ITfContext>,

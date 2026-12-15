@@ -1569,6 +1569,59 @@ mod windows_exports {
         }
     }
 
+    fn in_app_container() -> bool {
+        use windows::Win32::Foundation::{CloseHandle, HANDLE};
+        use windows::Win32::Security::{GetTokenInformation, TokenIsAppContainer, TOKEN_QUERY};
+        use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+        let mut token = HANDLE::default();
+        let mut flag = 0u32;
+        let mut size = 0;
+        unsafe {
+            if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).is_err() {
+                return false;
+            }
+            let result = GetTokenInformation(
+                token,
+                TokenIsAppContainer,
+                Some((&mut flag as *mut u32).cast()),
+                4,
+                &mut size,
+            );
+            let _ = CloseHandle(token);
+            result.is_ok() && size == 4 && flag != 0
+        }
+    }
+
+    // Launch on the foreground UI thread while the click still has user activation.
+    // Never pass host data, a path, or command line arguments through the URI.
+    #[derive(Default)]
+    struct SettingsUriLaunch(RefCell<Option<windows::Foundation::IAsyncOperation<bool>>>);
+
+    impl SettingsUriLaunch {
+        fn start(&self) -> Result<()> {
+            if self.0.borrow().is_some() {
+                return Ok(());
+            }
+            let uri = windows::Foundation::Uri::CreateUri(&windows::core::HSTRING::from(
+                "flower-settings-3d5b7cb1:open",
+            ))?;
+            let operation = windows::System::Launcher::LaunchUriAsync(&uri)?;
+            self.0.replace(Some(operation));
+            Ok(())
+        }
+
+        fn poll(&self) {
+            let Some(operation) = self.0.take() else {
+                return;
+            };
+            if operation.Status().ok() == Some(windows::Foundation::AsyncStatus::Started) {
+                self.0.replace(Some(operation));
+            } else if !operation.GetResults().unwrap_or(false) {
+                settings_launch_error(AiStatus::ClientFailed);
+            }
+        }
+    }
+
     fn settings_idle(shared: &SharedActivation, token: ActivationToken, owner: ThreadId) {
         settings_idle_with(shared, token, owner, |result| {
             use std::os::windows::process::CommandExt;
@@ -3348,10 +3401,14 @@ mod windows_exports {
     }
 
     unsafe fn native_password_clear(focus: windows::Win32::Foundation::HWND) -> bool {
-        use windows::Win32::UI::WindowsAndMessaging::{
-            CallWindowProcW, GetClassLongPtrW, GCLP_WNDPROC, WNDPROC,
-        };
+        #[cfg(target_pointer_width = "64")]
+        use windows::Win32::UI::WindowsAndMessaging::GetClassLongPtrW;
+        use windows::Win32::UI::WindowsAndMessaging::{CallWindowProcW, GCLP_WNDPROC, WNDPROC};
+        #[cfg(target_pointer_width = "64")]
         let procedure = GetClassLongPtrW(focus, GCLP_WNDPROC);
+        #[cfg(target_pointer_width = "32")]
+        let procedure =
+            windows::Win32::UI::WindowsAndMessaging::GetClassLongW(focus, GCLP_WNDPROC) as usize;
         if procedure == 0 {
             return false;
         }
@@ -5018,15 +5075,23 @@ mod windows_exports {
                 record(Stage::PopupTheme, popup_activation_hresult(&error));
                 return Err(popup_activation_hresult(&error).into());
             }
+            if self.get_impl().stores.is_none() {
+                popup.follow_appearance(crate::platform::shared_appearance::read);
+            }
             let token = next_activation_token();
             let owner_thread = std::thread::current().id();
             // Focusing a settings control must not start a model broker.
             let ai_unavailable = AiStatus::Waiting;
             let ai = None;
+            let uri_launch = in_app_container().then(|| Rc::new(SettingsUriLaunch::default()));
             {
+                let uri_launch = uri_launch.clone();
                 let weak = Rc::downgrade(&self.get_impl().activation);
                 let sink: Rc<dyn Fn()> = Rc::new(move || {
                     if let Some(shared) = weak.upgrade() {
+                        if let Some(launch) = &uri_launch {
+                            launch.poll();
+                        }
                         ai_idle(&shared, token, owner_thread);
                     }
                 });
@@ -5070,6 +5135,12 @@ mod windows_exports {
                 let Some(manager) = manager else { return };
                 let context = focused_context_key(&manager);
                 if context.is_none() {
+                    return;
+                }
+                if let Some(launch) = &uri_launch {
+                    if ui_allows(&shared, token) && launch.start().is_err() {
+                        settings_launch_error(AiStatus::ClientFailed);
+                    }
                     return;
                 }
                 let failed = {
@@ -5641,6 +5712,9 @@ mod windows_exports {
                 record(Stage::TestKeyFocus, S_FALSE);
                 return Ok(FALSE);
             };
+            if host_clipboard_key(&self.get_impl().activation, context, wparam.0) {
+                return Ok(FALSE);
+            }
             if needs_physical_key_callback(
                 &self.get_impl().activation,
                 Some(context),
@@ -5704,6 +5778,11 @@ mod windows_exports {
             if !self.get_impl().owns_current_thread() {
                 return Err(E_UNEXPECTED.into());
             }
+            if context
+                .is_some_and(|ctx| host_clipboard_key(&self.get_impl().activation, ctx, wparam.0))
+            {
+                return Ok(FALSE);
+            }
             Ok(BOOL::from(needs_physical_key_callback(
                 &self.get_impl().activation,
                 context,
@@ -5741,6 +5820,9 @@ mod windows_exports {
                 }
                 return Ok(FALSE);
             };
+            if host_clipboard_key(&self.get_impl().activation, context, wparam.0) {
+                return Ok(FALSE);
+            }
             let shift = shift_identity(wparam.0, lparam);
             let _ = observe_physical_key(
                 &self.get_impl().activation,
@@ -6876,6 +6958,9 @@ mod windows_exports {
                 .unwrap();
             WRITING_CAPTURE_CALLS.with(|c| c.set(0));
             for digit in [0x31, 0x32] {
+                // The writing window pumped native messages. Supply the actual
+                // chord again for each new, independent shortcut attempt.
+                let _keys = LocalKeyboard::set(Modifiers::CONTROL.with_shift());
                 assert!(
                     unsafe { sink.OnTestKeyDown(&host.context, WPARAM(digit), LPARAM(0)) }
                         .unwrap()
@@ -8549,10 +8634,17 @@ mod windows_exports {
                     .unwrap();
                     let previous = GetFocus();
                     let _ = SetFocus(window);
-                    let original =
-                        SetWindowLongPtrW(window, GWLP_WNDPROC, subclass as *const () as isize);
+                    let original = SetWindowLongPtrW(
+                        window,
+                        GWLP_WNDPROC,
+                        subclass as *const () as crate::platform::WindowLong,
+                    );
                     assert_ne!(original, 0);
-                    ORIGINAL.with(|v| v.set(std::mem::transmute::<isize, WNDPROC>(original)));
+                    ORIGINAL.with(|v| {
+                        v.set(std::mem::transmute::<crate::platform::WindowLong, WNDPROC>(
+                            original,
+                        ))
+                    });
                     // Positive control: normal message dispatch hits the
                     // subclass and observes its deliberately false mask.
                     QUERY_CALLS.with(|v| v.set(0));
@@ -10302,6 +10394,7 @@ mod windows_exports {
             .enumerate()
             {
                 eprintln!("native auto phrase case {index}");
+                let _keyboard = LocalKeyboard::set(Modifiers::NONE);
                 let value = scopes.map_or_else(VARIANT::default, |scopes| {
                     let scope: IUnknown = TestScope(scopes).into();
                     VARIANT::from(scope)

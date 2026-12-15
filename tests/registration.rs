@@ -137,6 +137,7 @@ impl FakeRegistrationBackend {
     fn state_mut(&mut self, resource: RegistrationResource) -> &mut ResourceState {
         match resource {
             RegistrationResource::Com => &mut self.snapshot.com,
+            RegistrationResource::Com32 => &mut self.snapshot.com32,
             RegistrationResource::LanguageProfile => &mut self.snapshot.language_profile,
             RegistrationResource::KeyboardCategory => &mut self.snapshot.keyboard_category,
             RegistrationResource::UiElementCategory => &mut self.snapshot.ui_element_category,
@@ -201,6 +202,7 @@ impl RegistrationBackend for FakeRegistrationBackend {
 fn missing() -> InstallationSnapshot {
     InstallationSnapshot {
         com: ResourceState::Missing,
+        com32: ResourceState::Missing,
         language_profile: ResourceState::Missing,
         keyboard_category: ResourceState::Missing,
         ui_element_category: ResourceState::Missing,
@@ -211,6 +213,7 @@ fn missing() -> InstallationSnapshot {
 fn complete() -> InstallationSnapshot {
     InstallationSnapshot {
         com: ResourceState::PresentOwned,
+        com32: ResourceState::PresentOwned,
         language_profile: ResourceState::PresentOwned,
         keyboard_category: ResourceState::PresentOwned,
         ui_element_category: ResourceState::PresentOwned,
@@ -231,6 +234,7 @@ fn register_is_idempotent_and_installs_identity_components_in_order() {
         backend.writes,
         vec![
             RegistrationResource::Com,
+            RegistrationResource::Com32,
             RegistrationResource::LanguageProfile,
             RegistrationResource::KeyboardCategory,
             RegistrationResource::UiElementCategory,
@@ -243,7 +247,7 @@ fn register_is_idempotent_and_installs_identity_components_in_order() {
         execute_registration(&mut backend, dll),
         Ok(OperationOutcome::Unchanged)
     );
-    assert_eq!(backend.writes.len(), 5);
+    assert_eq!(backend.writes.len(), 6);
     assert!(backend.removals.is_empty());
 }
 
@@ -277,7 +281,10 @@ fn failed_register_rolls_back_only_items_created_by_this_run() {
 
     let error = execute_registration(&mut backend, Path::new(r"C:\Flower\flower.dll")).unwrap_err();
     assert!(error.message.contains("TSF 语言配置安装失败"));
-    assert_eq!(backend.removals, vec![RegistrationResource::Com]);
+    assert_eq!(
+        backend.removals,
+        vec![RegistrationResource::Com32, RegistrationResource::Com]
+    );
     assert_eq!(backend.snapshot.com, ResourceState::Missing);
     assert_eq!(
         backend.snapshot.keyboard_category,
@@ -289,6 +296,7 @@ fn failed_register_rolls_back_only_items_created_by_this_run() {
 fn missing_capability_can_be_added_without_disturbing_an_existing_install() {
     let dll = Path::new(r"C:\Flower\flower.dll");
     for resource in [
+        RegistrationResource::Com32,
         RegistrationResource::UiElementCategory,
         RegistrationResource::ImmersiveCategory,
     ] {
@@ -334,6 +342,7 @@ fn failed_install_that_wrote_its_resource_is_rechecked_and_cleaned() {
         vec![
             RegistrationResource::KeyboardCategory,
             RegistrationResource::LanguageProfile,
+            RegistrationResource::Com32,
             RegistrationResource::Com,
         ]
     );
@@ -426,6 +435,7 @@ fn unregister_removes_tsf_before_com_and_repeats_safely() {
             RegistrationResource::UiElementCategory,
             RegistrationResource::KeyboardCategory,
             RegistrationResource::LanguageProfile,
+            RegistrationResource::Com32,
             RegistrationResource::Com,
         ]
     );
@@ -434,7 +444,7 @@ fn unregister_removes_tsf_before_com_and_repeats_safely() {
         execute_unregistration(&mut backend),
         Ok(OperationOutcome::Unchanged)
     );
-    assert_eq!(backend.removals.len(), 5);
+    assert_eq!(backend.removals.len(), 6);
 }
 
 #[test]
@@ -746,6 +756,16 @@ fn pe_validation_accepts_amd64_pe32_plus_dll_and_rejects_malformed_images() {
     let mut wrong_machine = valid.clone();
     wrong_machine[0x84..0x86].copy_from_slice(&0x014cu16.to_le_bytes());
     assert!(validate_pe_dll(&wrong_machine).is_err());
+    use flower::registration::validate_pe_for_view;
+    assert!(validate_pe_for_view(&valid, true).is_err());
+    assert!(validate_pe_for_view(&wrong_machine, true).is_err());
+    let mut wow = wrong_machine.clone();
+    wow[0x98..0x9a].copy_from_slice(&0x010bu16.to_le_bytes());
+    wow[0x98 + 92..0x98 + 96].copy_from_slice(&16u32.to_le_bytes());
+    assert_eq!(validate_pe_for_view(&wow, true), Ok(()));
+    assert!(validate_pe_dll(&wow).is_err());
+    wow[0x98 + 92..0x98 + 96].copy_from_slice(&u32::MAX.to_le_bytes());
+    assert!(validate_pe_for_view(&wow, true).is_err());
 
     let mut wrong_magic = valid.clone();
     wrong_magic[0x98..0x9a].copy_from_slice(&0x010bu16.to_le_bytes());

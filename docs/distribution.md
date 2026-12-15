@@ -1,8 +1,16 @@
 # Flower Windows x64 分发与使用
 
-Flower 支持 Windows 10/11 x64。当前版本为 0.5.27，提供完整离线 EXE
+Flower 支持 Windows 10/11 x64。当前版本为 0.5.28，提供完整离线 EXE
 测试安装器与 ZIP 包；下文安装示例使用本版本文件名。
 测试包尚未签名，校验哈希不等于验证发布者身份。不支持 x86 或 ARM64 宿主。
+
+## 0.5.28 搜索框、32 位 WPS 和复制粘贴
+
+- 升级前请先保存工作，关闭 Flower 开机自启动并停用输入法，卸载旧版，按提示重启，再安装新版并启动 Flower。重启仍在使用旧 DLL 的应用。常驻搜索进程可在注销并重新登录后重新加载。
+- 候选窗在显示前和显示期间同步皮肤与明暗模式。启动 Flower、打开设置或保存设置时，当前用户的 `HKCU\Software\Flower\CandidateAppearanceV1` 记录一个外观编号，允许应用包读取。该项不包含词库、正文或模型配置。旧设置可以通过打开一次新版设置同步。
+- EXE 安装器注册 `flower-settings-3d5b7cb1:open`，让 Windows 搜索等 AppContainer 宿主通过系统打开设置。系统可能提示确认。此操作只打开设置窗口，不传入文本或命令行参数。ZIP 手工注册不安装这项协议，请从稳定目录打开 `flower-settings.exe`。
+- 同一安装目录的 `flower.dll` 服务 64 位程序，`flower32.dll` 服务 32 位 WPS 等 WOW64 程序。安装、注销均由 64 位注册工具处理，同一输入法共用一个语言配置。两个 DLL 必须保留在同一目录。离线纠错仍由 64 位设置程序运行。此包不支持 32 位 Windows。
+- Ctrl+C、Ctrl+V 由宿主处理。若旧设置曾把这两组键绑定到写作功能，请为该功能另选快捷键。升级后可在搜索框、WPS 空白文档和记事本分别确认皮肤、齿轮、输入 `nihao` 后选词，以及复制粘贴和松开 Ctrl 后的输入。
 
 ## 0.5.27 候选窗显示修复
 
@@ -292,7 +300,7 @@ Flower 支持 Windows 10/11 x64。当前版本为 0.5.27，提供完整离线 EX
 
 1. 校验下载文件旁的 `.sha256`。例如：
    ```powershell
-    Get-FileHash .\flower-0.5.27-windows-x64-setup.exe -Algorithm SHA256
+    Get-FileHash .\flower-0.5.28-windows-x64-setup.exe -Algorithm SHA256
    ```
 2. EXE 安装器请求管理员权限，仅进行机器级安装与注册，不更改默认输入法。
 3. 在普通用户桌面从开始菜单运行“启动 Flower”，再按 `Win + Space`
@@ -729,7 +737,7 @@ Unicode 入口仅向标准输出打印一个合法非控制字符，无换行，
 ## 构建与核验
 
 需要 Python 3.11+、Rust stable、MSVC C++ Build Tools、Windows SDK 和
-`x86_64-pc-windows-msvc`。组包需当前 Rust 工具链的 `rust-docs` 以收集标准库许可。
+`x86_64-pc-windows-msvc`、`i686-pc-windows-msvc` 两个目标及相应的 MSVC 库。组包需当前 Rust 工具链的 `rust-docs` 以收集标准库许可。
 EXE 另需 Inno Setup 6；这些是开发依赖，目标机器不需要 Rust/Python。
 
 ```powershell

@@ -76,6 +76,16 @@ Source: "{#PackageDir}\flower-register.exe"; DestName: "flower-path-check.exe"; 
 Source: "notice.zh-CN.txt"; DestDir: "{app}\versions\{#BuildId}"; DestName: "INSTALLER-README.txt"; Flags: ignoreversion uninsrestartdelete
 Source: "{#EngineLicense}"; DestDir: "{app}\versions\{#BuildId}\licenses\installer"; DestName: "INNO-SETUP.txt"; Flags: ignoreversion uninsrestartdelete
 
+#ifdef ExpectedWowHash
+[Registry]
+; A single fixed action for AppContainer hosts. No arguments or URI substitutions.
+Root: HKLM64; Subkey: "Software\Classes\flower-settings-3d5b7cb1"; ValueType: string; ValueData: "URL:Flower Settings"; Flags: uninsdeletevalue uninsdeletekeyifempty
+Root: HKLM64; Subkey: "Software\Classes\flower-settings-3d5b7cb1"; ValueType: string; ValueName: "URL Protocol"; ValueData: ""; Flags: uninsdeletevalue
+Root: HKLM64; Subkey: "Software\Classes\flower-settings-3d5b7cb1\shell"; Flags: uninsdeletekeyifempty
+Root: HKLM64; Subkey: "Software\Classes\flower-settings-3d5b7cb1\shell\open"; Flags: uninsdeletekeyifempty
+Root: HKLM64; Subkey: "Software\Classes\flower-settings-3d5b7cb1\shell\open\command"; ValueType: string; ValueData: """{app}\versions\{#BuildId}\flower-settings.exe"""; Flags: uninsdeletevalue uninsdeletekeyifempty
+#endif
+
 [Icons]
 Name: "{commonprograms}\Flower\启动 Flower"; Filename: "{app}\versions\{#BuildId}\flower-register.exe"; Parameters: "enable"; IconFilename: "{app}\versions\{#BuildId}\flower-settings.exe"
 Name: "{commonprograms}\Flower\停用 Flower"; Filename: "{app}\versions\{#BuildId}\flower-register.exe"; Parameters: "disable"; IconFilename: "{app}\versions\{#BuildId}\flower-settings.exe"
@@ -194,6 +204,9 @@ var
 begin
   Result := True;
   if RegKeyExists(HKLM64, ClassKey) then Exit;
+#ifdef ExpectedWowHash
+  if RegKeyExists(HKLM32, ClassKey) then Exit;
+#endif
   if HasSubkeys(TipKey + '\Category\Item\' + FlowerClass) then Exit;
   if RegKeyExists(HKLM64, TipKey + '\Category\Category\' +
     KeyboardCategory + '\' + FlowerClass) then Exit;
@@ -233,6 +246,10 @@ end;
 function TrustedPayload: Boolean;
 begin
   Result := False;
+#ifdef ExpectedWowHash
+  if not FileExists(PayloadDir + '\flower32.dll') then Exit;
+  if CompareText(GetSHA256OfFile(PayloadDir + '\flower32.dll'), '{#ExpectedWowHash}') <> 0 then Exit;
+#endif
   if not FileExists(PayloadDir + '\flower.dll') then Exit;
   if not FileExists(PayloadDir + '\flower-register.exe') then Exit;
   Result :=
@@ -240,11 +257,26 @@ begin
     (CompareText(GetSHA256OfFile(PayloadDir + '\flower-register.exe'), '{#ExpectedToolHash}') = 0);
 end;
 
+#ifdef ExpectedWowHash
+function OwnsWowRegistration: Boolean;
+var
+  Registered, Expected: String;
+begin
+  Result := False;
+  if not RegQueryStringValue(HKLM32, ClassKey + '\InprocServer32', '', Registered) then Exit;
+  Expected := CanonicalFile(PayloadDir + '\flower32.dll');
+  Result := (Expected <> '') and (CompareStringOrdinal(Registered, -1, Expected, -1, True) = 2);
+end;
+#endif
+
 function OwnedRegistrationComplete: Boolean;
 var
   Registered, Expected, Description: String;
 begin
   Result := False;
+#ifdef ExpectedWowHash
+  if not OwnsWowRegistration then Exit;
+#endif
   if not RegQueryStringValue(HKLM64, ClassKey + '\InprocServer32', '', Registered) then Exit;
   Expected := CanonicalFile(PayloadDir + '\flower.dll');
   if (Expected = '') or (CompareStringOrdinal(Registered, -1, Expected, -1, True) <> 2) then Exit;
@@ -310,6 +342,12 @@ var
 begin
   Result := '';
   Root := ExpandConstant('{app}');
+#ifdef ExpectedWowHash
+  if RegKeyExists(HKLM64, 'Software\Classes\flower-settings-3d5b7cb1') then begin
+    Result := '已发现 Flower 设置协议，请先卸载旧版本。';
+    Exit;
+  end;
+#endif
   if HasFlowerRegistration or RegKeyExists(HKLM64, InstallerKey) then
     Result := '已发现 Flower 注册或安装记录。请先由各用户停用 Flower、退出旧宿主，再使用旧安装工具注销或卸载；本安装器不会覆盖旧安装。'
   else if not InstallRootAvailable(Root) then
@@ -393,6 +431,12 @@ begin
     Result := True;
     Exit;
   end;
+#ifdef ExpectedWowHash
+  if RegKeyExists(HKLM32, ClassKey) and not OwnsWowRegistration then begin
+    MsgBox('32 位 Flower 注册不属于本次安装，已停止卸载。', mbError, MB_OK);
+    Exit;
+  end;
+#endif
   if not RegQueryStringValue(HKLM64, ClassKey + '\InprocServer32', '', Registered) then begin
     MsgBox('Flower 注册残缺，无法确认路径所有权。已停止卸载并保留文件。', mbError, MB_OK);
     Exit;

@@ -511,7 +511,11 @@ unsafe fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     if msg == WM_NCCREATE {
         let create = unsafe { &*(lp.0 as *const CREATESTRUCTW) };
         unsafe {
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, create.lpCreateParams as isize);
+            SetWindowLongPtrW(
+                hwnd,
+                GWLP_USERDATA,
+                create.lpCreateParams as crate::platform::WindowLong,
+            );
         }
     }
     let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut State;

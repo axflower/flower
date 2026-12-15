@@ -1,10 +1,18 @@
 //! Platform-specific host integration.
 
+// windows-rs maps the LongPtr aliases to LONG on Win32.
+#[cfg(all(windows, target_pointer_width = "32"))]
+type WindowLong = i32;
+#[cfg(all(windows, target_pointer_width = "64"))]
+type WindowLong = isize;
+
 mod candidate;
 mod composition;
 #[cfg(target_os = "windows")]
 mod diagnostics;
 mod popup;
+#[cfg(windows)]
+mod shared_appearance;
 pub mod windows;
 
 #[cfg(target_os = "windows")]

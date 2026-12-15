@@ -325,7 +325,11 @@ unsafe extern "system" fn help_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         });
         help_font(&mut state);
         help_layout(hwnd, &state);
-        SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(state) as isize);
+        SetWindowLongPtrW(
+            hwnd,
+            GWLP_USERDATA,
+            Box::into_raw(state) as crate::platform::WindowLong,
+        );
         return LRESULT(0);
     }
     let raw = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut HelpState;
@@ -453,7 +457,9 @@ unsafe fn enable_changed(hwnd: HWND, enabled: bool) {
     }
 }
 unsafe fn readonly_changed(hwnd: HWND, readonly: bool) {
-    if (GetWindowLongPtrW(hwnd, GWL_STYLE) & ES_READONLY as isize != 0) != readonly {
+    if (GetWindowLongPtrW(hwnd, GWL_STYLE) & ES_READONLY as crate::platform::WindowLong != 0)
+        != readonly
+    {
         SendMessageW(hwnd, EM_SETREADONLY, WPARAM(readonly as usize), LPARAM(0));
     }
 }
@@ -775,7 +781,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
     if message == WM_NCCREATE {
         let cs = &*(lp.0 as *const CREATESTRUCTW);
         let raw = cs.lpCreateParams as *mut Shared;
-        SetWindowLongPtrW(hwnd, GWLP_USERDATA, raw as isize);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, raw as crate::platform::WindowLong);
         (*raw).borrow_mut().hwnd = hwnd;
     }
     let raw = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut Shared;
@@ -3145,7 +3151,10 @@ mod tests {
                 text(body).replace("\r\n", "\n"),
                 crate::writing::help::SETUP_GUIDE.replace("\r\n", "\n")
             );
-            assert_ne!(GetWindowLongPtrW(body, GWL_STYLE) & ES_READONLY as isize, 0);
+            assert_ne!(
+                GetWindowLongPtrW(body, GWL_STYLE) as u32 & ES_READONLY as u32,
+                0
+            );
             write_client_bitmap(help, &directory.join("writing-help.bmp"));
             let help_rect = RECT {
                 left: 0,
@@ -3329,7 +3338,7 @@ mod tests {
                     GetClientRect(panel.hwnd(), &mut client).unwrap();
                     assert_eq!(client.right, width * dpi / 96);
                     let style = GetWindowLongPtrW(panel.hwnd(), GWL_STYLE);
-                    assert_eq!(style & WS_HSCROLL.0 as isize != 0, width < 360);
+                    assert_eq!(style as u32 & WS_HSCROLL.0 != 0, width < 360);
                 }
                 reveal(&s, control(&s, CONNECTION));
                 assert_control_visible(&s, CONNECTION);

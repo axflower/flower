@@ -521,6 +521,8 @@ mod windows_impl {
         last_caret: Option<PopupRect>,
         dpi: u32,
         appearance: Appearance,
+        appearance_source: Option<fn() -> Option<(Theme, Skin)>>,
+        appearance_ticks: u8,
         pending_actions: VecDeque<CandidatePopupAction>,
         action_sink: Option<PopupActionSink>,
         settings_sink: Option<Rc<dyn Fn()>>,
@@ -691,6 +693,8 @@ mod windows_impl {
                 last_caret: None,
                 dpi: BASE_DPI,
                 appearance: Appearance::default(),
+                appearance_source: None,
+                appearance_ticks: 0,
                 pending_actions: VecDeque::new(),
                 action_sink: None,
                 settings_sink: None,
@@ -761,6 +765,12 @@ mod windows_impl {
         /// registry settings.
         pub fn set_theme(&mut self, theme: Theme) -> Result<(), PopupError> {
             self.set_appearance(theme, Skin::FirstLight)
+        }
+
+        pub(crate) fn follow_appearance(&self, source: fn() -> Option<(Theme, Skin)>) {
+            if let Some(state) = self.state.as_deref() {
+                state.borrow_mut().appearance_source = Some(source);
+            }
         }
 
         pub fn set_appearance(&mut self, theme: Theme, skin: Skin) -> Result<(), PopupError> {
@@ -1107,6 +1117,11 @@ mod windows_impl {
             caret: PopupRect,
             owner: HWND,
         ) -> Result<(), PopupError> {
+            if !self.is_visible() {
+                if let Some(state) = self.state.as_deref() {
+                    refresh_appearance(state, true);
+                }
+            }
             self.show_at_owned_with(caret, owner, bind_popup_owner, Self::recreate_owned)
         }
 
@@ -1591,7 +1606,11 @@ mod windows_impl {
                 return Ok(());
             }
             SetLastError(ERROR_SUCCESS);
-            let previous = SetWindowLongPtrW(hwnd, GWLP_HWNDPARENT, owner.0 as isize);
+            let previous = SetWindowLongPtrW(
+                hwnd,
+                GWLP_HWNDPARENT,
+                owner.0 as crate::platform::WindowLong,
+            );
             if previous == 0 && GetLastError() != ERROR_SUCCESS {
                 return Err(PopupError::win32(
                     "bind text window owner",
@@ -1668,7 +1687,11 @@ mod windows_impl {
                     // SAFETY: The creation parameter is the non-owning state
                     // pointer supplied by `CandidatePopupWindow::new`.
                     unsafe {
-                        SetWindowLongPtrW(hwnd, GWLP_USERDATA, create.lpCreateParams as isize);
+                        SetWindowLongPtrW(
+                            hwnd,
+                            GWLP_USERDATA,
+                            create.lpCreateParams as crate::platform::WindowLong,
+                        );
                     }
                 }
                 // SAFETY: Forward the live creation message to the default
@@ -1778,6 +1801,13 @@ mod windows_impl {
                 LRESULT(0)
             }
             windows::Win32::UI::WindowsAndMessaging::WM_TIMER if wparam.0 == AI_IDLE_TIMER => {
+                if unsafe { IsWindowVisible(hwnd) }.as_bool() {
+                    if let Some(state) = unsafe { popup_state_pointer(hwnd).as_ref() } {
+                        if refresh_appearance(state, false) {
+                            let _ = unsafe { InvalidateRect(hwnd, None, false) };
+                        }
+                    }
+                }
                 let callback = unsafe { popup_state_pointer(hwnd).as_ref() }
                     .and_then(|state| state.try_borrow().ok())
                     .and_then(|state| state.idle_sink.clone());
@@ -2071,7 +2101,7 @@ mod windows_impl {
         // SAFETY: This reads the live window's user data slot. The expected
         // pointer comparison avoids writing to a recycled, unrelated HWND.
         let current = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) };
-        if current != expected as isize {
+        if current != expected as crate::platform::WindowLong {
             return if current == 0 {
                 DetachOutcome::AlreadyDetached
             } else {
@@ -2082,7 +2112,9 @@ mod windows_impl {
         // SAFETY: The slot still contains exactly the state pointer owned by
         // this object. Clearing it prevents a later WndProc from observing the
         // state after the Box is released.
-        if unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) == expected as isize } {
+        if unsafe {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) == expected as crate::platform::WindowLong
+        } {
             DetachOutcome::Detached
         } else {
             DetachOutcome::Failed
@@ -2255,6 +2287,28 @@ mod windows_impl {
             }
         }
         coverage
+    }
+
+    fn refresh_appearance(state: &RefCell<PopupState>, first_frame: bool) -> bool {
+        let Ok(mut state) = state.try_borrow_mut() else {
+            return false;
+        };
+        let Some(read) = state.appearance_source else {
+            return false;
+        };
+        state.appearance_ticks += 1;
+        if !first_frame && state.appearance_ticks < 10 {
+            return false;
+        }
+        state.appearance_ticks = 0;
+        let Some((theme, skin)) = read() else {
+            return false;
+        };
+        if (state.appearance.theme, state.appearance.skin) == (theme, skin) {
+            return false;
+        }
+        state.appearance = Appearance { theme, skin };
+        true
     }
 
     fn paint_popup(
@@ -4058,6 +4112,42 @@ mod windows_impl {
                 1,
                 "replacement uses the original idle callback"
             );
+        }
+
+        #[test]
+        fn native_owned_popup_reads_saved_skin_before_reopening_and_while_visible() {
+            thread_local! { static SKIN: Cell<Option<Skin>> = const { Cell::new(None) }; }
+            let mut popup = CandidatePopupWindow::new().unwrap();
+            popup.follow_appearance(|| SKIN.with(Cell::get).map(|skin| (Theme::Dark, skin)));
+            let caret = PopupRect::new(32, 32, 34, 56);
+            let check = |popup: &CandidatePopupWindow, expected| {
+                let state = popup.state.as_ref().unwrap().borrow();
+                assert_eq!(
+                    (state.appearance.theme, state.appearance.skin),
+                    (Theme::Dark, expected)
+                );
+                assert!(state.presented.is_some());
+            };
+            for skin in [Skin::BerryBunny, Skin::BambooRain] {
+                SKIN.with(|s| s.set(Some(skin)));
+                popup.update_snapshot(&long_snapshot()).unwrap();
+                popup.show_at_owned(caret, HWND::default()).unwrap();
+                check(&popup, skin);
+                SKIN.with(|s| s.set(Some(Skin::StarFerry)));
+                for _ in 0..10 {
+                    unsafe {
+                        windows::Win32::UI::WindowsAndMessaging::SendMessageW(
+                            popup.hwnd,
+                            windows::Win32::UI::WindowsAndMessaging::WM_TIMER,
+                            WPARAM(AI_IDLE_TIMER),
+                            LPARAM(0),
+                        )
+                    };
+                }
+                check(&popup, Skin::StarFerry);
+                popup.hide();
+            }
+            SKIN.with(|s| s.set(None));
         }
 
         #[test]

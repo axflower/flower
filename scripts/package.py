@@ -29,6 +29,9 @@ except ModuleNotFoundError:
 
 
 TARGET = "x86_64-pc-windows-msvc"
+WOW_TARGET = "i686-pc-windows-msvc"
+WOW_INTRODUCED = (0, 5, 28)
+WOW_DLL = "flower32.dll"
 EXPECTED_ROOT_LICENSE = "MIT OR Apache-2.0"
 EXPECTED_DLL_EXPORTS = frozenset({"DllGetClassObject", "DllCanUnloadNow"})
 SAFE_FILE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+-]{0,127}\Z")
@@ -587,7 +590,10 @@ def _verify_spoken_ranking_payload(payload: Mapping[str, bytes]) -> dict:
         if _sha256(payload[path]) != digest:
             raise PackagingError(f"字幕排序数据可信摘要不匹配：{path}")
         files[path] = {"size": len(payload[path]), "sha256": digest}
-    if payload[SPOKEN_RANKING_TABLE] not in payload["flower.dll"]:
+    dlls = [payload["flower.dll"]]
+    if WOW_DLL in payload:
+        dlls.append(payload[WOW_DLL])
+    if any(payload[SPOKEN_RANKING_TABLE] not in dll for dll in dlls):
         raise PackagingError("Flower DLL 未内嵌本包的字幕排序数据")
     return {"files": files, "license": "CC-BY-4.0", "source_doi": "10.1371/journal.pone.0010729.s002"}
 
@@ -862,7 +868,11 @@ def _parse_pe(data: bytes, role: str) -> PeImage:
     if coff_end > len(data):
         raise PackagingError(f"{role}的 COFF 头被截断")
     machine = _u16(data, coff, f"{role}目标架构")
-    if machine != 0x8664:
+    wow = role == WOW_DLL
+    directories = 96 if wow else 112
+    if wow and machine != 0x14C:
+        raise PackagingError(f"{role}不是 i386（machine=0x{machine:04x}）")
+    if not wow and machine != 0x8664:
         raise PackagingError(f"{role}不是 AMD64（machine=0x{machine:04x}）")
     section_count = _u16(data, coff + 2, f"{role}节数量")
     if section_count == 0 or section_count > 96:
@@ -870,24 +880,24 @@ def _parse_pe(data: bytes, role: str) -> PeImage:
     optional_size = _u16(data, coff + 16, f"{role}可选头长度")
     characteristics = _u16(data, coff + 18, f"{role}文件特性")
     is_dll = bool(characteristics & 0x2000)
-    if role == "flower.dll" and not is_dll:
+    if role in ("flower.dll", WOW_DLL) and not is_dll:
         raise PackagingError("flower.dll 缺少 DLL 文件标志")
-    if role != "flower.dll" and is_dll:
+    if role not in ("flower.dll", WOW_DLL) and is_dll:
         raise PackagingError(f"{role}不得带 DLL 文件标志")
-    if optional_size < 112:
+    if optional_size < directories:
         raise PackagingError(f"{role}的 PE32+ 可选头过短")
 
     optional = coff_end
     optional_end = optional + optional_size
     if optional_end > len(data):
         raise PackagingError(f"{role}的可选头被截断")
-    if _u16(data, optional, f"{role}可选头 magic") != 0x20B:
+    if _u16(data, optional, f"{role}可选头 magic") != (0x10B if wow else 0x20B):
         raise PackagingError(f"{role}不是 PE32+")
 
-    directory_count = _u32(data, optional + 108, f"{role}数据目录数量")
+    directory_count = _u32(data, optional + directories - 4, f"{role}数据目录数量")
     if directory_count > 16:
         raise PackagingError(f"{role}数据目录数量异常：{directory_count}")
-    required_optional_size = 112 + directory_count * 8
+    required_optional_size = directories + directory_count * 8
     if required_optional_size > optional_size:
         raise PackagingError(f"{role}的数据目录超出可选头边界")
 
@@ -942,8 +952,8 @@ def _parse_pe(data: bytes, role: str) -> PeImage:
 
     export_directory = (0, 0)
     if directory_count >= 1:
-        export_rva = _u32(data, optional + 112, f"{role}导出目录 RVA")
-        export_size = _u32(data, optional + 116, f"{role}导出目录大小")
+        export_rva = _u32(data, optional + directories, f"{role}导出目录 RVA")
+        export_size = _u32(data, optional + directories + 4, f"{role}导出目录大小")
         if (export_rva == 0) != (export_size == 0):
             raise PackagingError(f"{role}导出目录 RVA/大小不匹配")
         export_directory = (export_rva, export_size)
@@ -1116,7 +1126,7 @@ def _validate_binary(path: Path, role: str) -> tuple[bytes, str]:
         raise PackagingError(f"{role}不存在：{path}")
     data = _read_bytes(path, role)
     image = _parse_pe(data, role)
-    if role == "flower.dll":
+    if role in ("flower.dll", WOW_DLL):
         export_names = _export_names(image, data)
         missing = EXPECTED_DLL_EXPORTS - export_names
         if missing:
@@ -1126,7 +1136,7 @@ def _validate_binary(path: Path, role: str) -> tuple[bytes, str]:
 
 
 def _artifact_output_path(
-    filename: object, target_directory: Path, role: str
+    filename: object, target_directory: Path, role: str, target: str = TARGET
 ) -> Path:
     if not isinstance(filename, str) or not filename:
         raise PackagingError(f"{role} artifact 缺少文件路径")
@@ -1134,10 +1144,10 @@ def _artifact_output_path(
     if not path.is_absolute():
         path = target_directory / path
     resolved = path.resolve()
-    release_directory = (target_directory / TARGET / "release").resolve()
+    release_directory = (target_directory / target / "release").resolve()
     if resolved.parent != release_directory:
         raise PackagingError(
-            f"{role} artifact 不在 {TARGET}/release 目录：{resolved}"
+            f"{role} artifact 不在 {target}/release 目录：{resolved}"
         )
     return resolved
 
@@ -1152,8 +1162,8 @@ def _is_release_profile(profile: object) -> bool:
 
 
 def _select_artifacts(
-    stdout: str, root_id: str, target_directory: Path
-) -> ArtifactPaths:
+    stdout: str, root_id: str, target_directory: Path, *, dll_only: bool = False
+) -> ArtifactPaths | Path:
     dll_candidates: list[Path] = []
     executable_candidates: dict[str, list[Path]] = {
         "flower-register.exe": [],
@@ -1225,7 +1235,8 @@ def _select_artifacts(
                     "根包 cdylib artifact 必须恰好包含一个 flower.dll"
                 )
             dll_candidates.append(
-                _artifact_output_path(dll_files[0], target_directory, "flower.dll")
+                _artifact_output_path(dll_files[0], target_directory, "flower.dll",
+                                      WOW_TARGET if dll_only else TARGET)
             )
             continue
 
@@ -1265,6 +1276,8 @@ def _select_artifacts(
                 "要求 opt_level=3、debug_assertions=false、test=false"
             )
         raise PackagingError("cargo build 结果缺少或有歧义的 flower.dll artifact")
+    if dll_only:
+        return dll_candidates[0]
     for role, candidates in executable_candidates.items():
         if len(candidates) != 1:
             if not candidates and role in nonrelease_roles:
@@ -1284,7 +1297,7 @@ def _select_artifacts(
 
 
 def _binary_records(
-    artifacts: ArtifactPaths,
+    artifacts: ArtifactPaths, wow: Path | None = None,
 ) -> tuple[dict[str, bytes], list[dict]]:
     binary_data: dict[str, bytes] = {}
     records: list[dict] = []
@@ -1293,6 +1306,8 @@ def _binary_records(
         ("settings_ui", "flower-settings.exe", artifacts.settings),
         ("registration_cli", "flower-register.exe", artifacts.register),
     )
+    if wow is not None:
+        entries += (("text_service_dll_x86", WOW_DLL, wow),)
     for role, output_name, source in entries:
         data, digest = _validate_binary(source, output_name)
         binary_data[output_name] = data
@@ -1784,6 +1799,10 @@ def _build_payloads(
         "data/pinyin/mvp_lexicon.tsv": lexicon,
         "Cargo.lock": cargo_lock,
     }
+    if release >= WOW_INTRODUCED:
+        if WOW_DLL not in binary_data:
+            raise PackagingError("缺少 32 位输入法 DLL")
+        payload[WOW_DLL] = binary_data[WOW_DLL]
     spoken_ranking_record = None
     if release >= SPOKEN_RANKING_INTRODUCED:
         for path in SPOKEN_RANKING_IDENTITIES:
@@ -1985,7 +2004,21 @@ def build_package(
         "cargo build",
     )
     artifacts = _select_artifacts(build_stdout, root_id, target_directory)
-    binary_data, binary_records = _binary_records(artifacts)
+    wow = None
+    extra_dependencies = []
+    release = tuple(int(part) for part in re.split(r"[-+]", version, maxsplit=1)[0].split("."))
+    if release >= WOW_INTRODUCED:
+        wow_metadata, _, wow_packages = _load_metadata(_checked_output(
+            invoke, ["cargo", "metadata", "--locked", "--offline", "--format-version", "1",
+                     "--filter-platform", WOW_TARGET], repo, "cargo metadata x86"))
+        if wow_metadata["resolve"]["root"] != root_id:
+            raise PackagingError("两种架构的根包身份不一致")
+        extra_dependencies = _resolved_dependencies(wow_metadata, root_id, wow_packages)
+        wow_stdout = _checked_output(
+            invoke, ["cargo", "build", "--locked", "--release", "--lib", "--target", WOW_TARGET,
+                     "--message-format=json-render-diagnostics"], repo, "cargo build x86")
+        wow = _select_artifacts(wow_stdout, root_id, target_directory, dll_only=True)
+    binary_data, binary_records = _binary_records(artifacts, wow)
 
     rustc_version = _checked_output(
         invoke, ["rustc", "-Vv"], repo, "获取 rustc 版本"
@@ -2002,6 +2035,8 @@ def build_package(
         raise PackagingError(f"rustc sysroot 目录不存在：{sysroot}")
 
     dependencies = _resolved_dependencies(metadata, root_id, package_by_id)
+    native_ids = {dep["id"] for dep in dependencies}
+    dependencies.extend(dep for dep in extra_dependencies if dep["id"] not in native_ids)
     dependency_payload, dependency_notices = _dependency_license_bundle(dependencies)
     rust_payload, rust_std = _rust_std_bundle(sysroot, rustc_version)
     payload, top_level = _build_payloads(

@@ -1191,7 +1191,10 @@ mod tests {
             .iter()
             .next())
         .is_err());
+        #[cfg(target_pointer_width = "64")]
         assert!(std::panic::catch_unwind(|| num(u32::MAX as usize + 1)).is_err());
+        #[cfg(target_pointer_width = "32")]
+        assert_eq!(num(usize::MAX), u32::MAX);
     }
 
     #[test]

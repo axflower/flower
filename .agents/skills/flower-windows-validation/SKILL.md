@@ -7,7 +7,7 @@ description: 在 Flower 仓库执行 Windows x64 原生构建、ZIP 验证、COM
 
 ## 0.5.24 直接 TSF 与消息队列兼容
 
-当 Edge 可切换而开始菜单搜索不可切换，先只读核对各宿主实际加载模块路径；不能仅因系统进程常驻便归因旧 DLL。当前契约见 `design/shift-tsf-direct-routing-0.5.24.md`：保留 WH_GETMESSAGE，并为未经过该队列的 ITfKeyEventSink 事件请求真实回调。微软 TestKeyDown/Up 示例会再次检查实际 KeyDown/Up 的 pfEaten；必要时预测 TRUE、实际 FALSE 是观察后透传，不能再把预测 TRUE 一概当吞键。预测仍不得更新模式、手势或文档。
+当 Edge 可切换而开始菜单搜索不可切换，先只读核对各宿主实际加载模块路径；不能仅因系统进程常驻便归因旧 DLL。当前契约见 `design/shift-tsf-direct-routing-0.5.24.md`：保留 WH_GETMESSAGE，并为未经过该队列的 ITfKeyEventSink 事件请求真实回调。微软 TestKeyDown/Up 示例会再次检查实际 KeyDown/Up 的 pfEaten；必要时预测 TRUE、实际 FALSE 是观察后透传，不能再把预测 TRUE 一概当吞键。一般预测不得更新模式、手势或文档。0.5.28 的复制粘贴例外见同一设计补充，允许幂等撤销未决修饰键手势，防止宿主不发实际回调时松键误触发。
 
 去重记录绑定 activation/context/focus epoch/context generation、按键身份、方向及 repeat；跳过跨来源的同一次实际观察，不能让 TSF 自己留下的戳压掉下一次真实 Down。应观察需要结束的 Up 边界；新按下前先清理旧 context/epoch/generation 的 Shift，随后仍用 bit 30 防止失焦后的 repeat 重新起手。无 WM 的 TSF 两阶段、真实消息队列、两路先后次序都要验证，尤其英文 Shift+字母取消、Ctrl 组合、拼音提交和预测重复。
 
@@ -100,8 +100,9 @@ description: 在 Flower 仓库执行 Windows x64 原生构建、ZIP 验证、COM
 
 - Git词库改用`license-file`时，先核对真实Cargo source/版本与完整通知；仅对已审定固定身份、路径和正文摘要做窄支持，manifest保留真实空SPDX及NOASSERTION/本地测试状态，不伪造MIT或泛化接受任意文件。扩充词库须同步构建器与安装器的精确资产白名单、可信大小/SHA和版本化必需记录，旧包携带新资产时也须完整验证；不能信包内自签摘要。载荷上限依据实际展开量有界调整，AI子载荷上限独立保留，勿为新大表向所有历史小fixture复制巨量数据。
 
-- 校验外层 `.zip.sha256`、单顶层结构、包内 `SHA256SUMS`、manifest、三个真实 PE/导出、许可和两个 EXE 的 `--help`。
-- 图标由 `build.rs` 调用 Windows SDK `rc.exe` 嵌入。运行 `scripts/verify_windows_icons.ps1 -BinaryRoot <解压目录>`，以资源方式加载三个 PE，对照 `assets/flower.ico` 检查组图标和各尺寸图像；不得执行 DLL 导出来验证资源。
+- 校验外层 `.zip.sha256`、单顶层结构、包内 `SHA256SUMS`、manifest、所有 PE 与 DLL 导出、许可和两个 EXE 的 `--help`。从 0.5.28 起，x64 安装包还需要 i686-pc-windows-msvc 的 `--lib` 产物 `flower32.dll`。核对 PE32 i386 与 PE32+ AMD64 各自的目录偏移、导出、图标、依赖许可、同目录 COM 的 HKLM32/HKLM64 两个视图。先读实际宿主 PE 架构，不能用 64 位输入成功证明 32 位 WPS 已验证。原生 32 位测试可运行 `cargo test --release --lib --target i686-pc-windows-msvc --locked -- native_host_boundary_writable_acp_keys_and_commit native_tsf_clipboard native_owned_popup`。
+- 受限搜索框先核对 SearchHost 实载 DLL 与 TokenIsAppContainer。外观单独验证首次显示、重开、已显示时的更新和受限进程对隔离外观编号的只读访问。齿轮的系统协议由 EXE 安装器安装，只打开设置，不传入 URI 内容。协议编译、异步请求成功和实际前台窗口出现分别取证。Ctrl+C/V 除队列观察外，还要测试仅直接 TSF 回调、键态滞后、按键重复和 Ctrl 释放后恢复拼音。预测阶段需直接透传，不能依赖宿主继续调用实际回调。
+- 图标由 `build.rs` 调用 Windows SDK `rc.exe` 嵌入。运行 `scripts/verify_windows_icons.ps1 -BinaryRoot <解压目录>`，以资源方式加载所有随包 PE（含 0.5.28 起的 `flower32.dll`），对照 `assets/flower.ico` 检查组图标和各尺寸图像；不得执行 DLL 导出来验证资源。
 - 品牌名称更新保持 CLSID/profile GUID 不变。旧名称安装应使用旧稳定目录的注册工具先注销，不通过放宽所有权检查或直接覆盖 registry 来改名。
 - 机器 `register`/`unregister` 要管理员；普通用户 `enable`/`disable` 只作用于目标当前用户。不要更改默认输入法、重写语言列表或清理其他输入法。
 - 从稳定安装目录注册，不从 session scratch、下载目录或 target 注册。冲突时停止，不覆盖未知安装。

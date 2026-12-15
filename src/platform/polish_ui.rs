@@ -228,7 +228,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         let create = &*(lp.0 as *const CREATESTRUCTW);
         let state = &*(create.lpCreateParams as *const Rc<State>);
         let raw = Rc::into_raw(Rc::clone(state));
-        SetWindowLongPtrW(hwnd, GWLP_USERDATA, raw as isize);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, raw as crate::platform::WindowLong);
         state.hwnd.set(hwnd);
     }
     let raw = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const State;

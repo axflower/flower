@@ -119,7 +119,7 @@ def verify_package(archive: Path) -> VerifiedPackage:
                 raise InstallerError("ZIP 存在多个顶层或大小写冲突的重复条目")
             seen.add(name.casefold())
             relative = components[1]
-            if (relative not in ROOT_FILES
+            if (relative not in ROOT_FILES and relative != pack.WOW_DLL
                     and relative not in pack.VOCABULARY_FILES
                     and relative != pack.VOCABULARY_ARCHIVE
                     and relative not in pack.CONVERSION_FILES
@@ -154,6 +154,8 @@ def verify_package(archive: Path) -> VerifiedPackage:
         raise InstallerError("manifest 身份、目标或顶层目录不匹配")
     variant = manifest.get("variant", "base")
     release = tuple(int(part) for part in re.split(r"[-+]", version, maxsplit=1)[0].split("."))
+    if (release >= pack.WOW_INTRODUCED) != (pack.WOW_DLL in payload):
+        raise InstallerError("32 位输入法 DLL 与版本要求不符")
     if (release >= (0, 4, 21) or "expanded_vocabulary" in manifest
             or pack.VOCABULARY_ARCHIVE in payload
             or any(path.startswith(pack.VOCABULARY_PREFIX) for path in payload)):
@@ -207,7 +209,9 @@ def verify_package(archive: Path) -> VerifiedPackage:
         "flower-register.exe": "registration_cli",
         "flower-settings.exe": "settings_ui",
     }
-    if not isinstance(records, list) or len(records) != 3:
+    if pack.WOW_DLL in payload:
+        roles[pack.WOW_DLL] = "text_service_dll_x86"
+    if not isinstance(records, list) or len(records) != len(roles):
         raise InstallerError("manifest 二进制清单无效")
     if {row.get("path") for row in records if isinstance(row, dict)} != set(roles):
         raise InstallerError("manifest 二进制路径无效")
@@ -220,7 +224,7 @@ def verify_package(archive: Path) -> VerifiedPackage:
         ):
             raise InstallerError(f"manifest 二进制元数据不匹配：{name}")
         image = pack._parse_pe(payload[name], name)
-        if name == "flower.dll" and not pack.EXPECTED_DLL_EXPORTS.issubset(
+        if name in ("flower.dll", pack.WOW_DLL) and not pack.EXPECTED_DLL_EXPORTS.issubset(
             pack._export_names(image, payload[name])
         ):
             raise InstallerError("DLL 缺少必需导出")
@@ -331,6 +335,8 @@ def build_installer(
             f"/DPackageDir={payload}", f"/DFilesInclude={include}",
             f"/DOutputDir={stage}",
             f"/DExpectedDllHash={_digest(verified.payload['flower.dll'])}",
+            *([f"/DExpectedWowHash={_digest(verified.payload[pack.WOW_DLL])}"]
+              if pack.WOW_DLL in verified.payload else []),
             f"/DExpectedToolHash={_digest(verified.payload['flower-register.exe'])}",
             f"/DExpectedSettingsHash={_digest(verified.payload['flower-settings.exe'])}",
             f"/DEngineLicense={license_snapshot}",
