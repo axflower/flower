@@ -212,6 +212,94 @@ fn unsplit_syllables_and_explicit_boundaries() {
 }
 
 #[test]
+fn action_sequences_and_travel_keep_their_readings_and_commit() {
+    for (prefix, raw, expected) in [
+        ("", "xianquchifanba", "先去吃饭吧"),
+        ("现在", "xianquchifanba", "先去吃饭吧"),
+        ("我们", "xianquchifanba", "先去吃饭吧"),
+        ("", "dajiaxianqushangban", "大家先去上班"),
+        ("", "xianqushuijiaoba", "先去睡觉吧"),
+        ("", "xianqumaicai", "先去买菜"),
+        ("", "xiankankan", "先看看"),
+        ("", "xianhedianshui", "先喝点水"),
+        ("", "xianxiaban", "先下班"),
+        ("", "xianqujieren", "先去接人"),
+        ("", "xianzuo", "先做"),
+        ("", "jinwanquchifan", "今晚去吃饭"),
+        ("", "xiaoliquchifan", "小李去吃饭"),
+        ("", "wozaichengdu", "我在成都"),
+        ("", "wozaixian", "我在西安"),
+        ("", "congxianchufa", "从西安出发"),
+        ("", "xianjiaotongdaxue", "西安交通大学"),
+        ("", "quxianlvyou", "去西安旅游"),
+        ("", "quxianchuchai", "去西安出差"),
+        ("", "quxiantanqin", "去西安探亲"),
+        ("", "tanqin", "弹琴"),
+        ("", "xi'anqubeijing", "西安去北京"),
+        ("", "shanghaidaobeijing", "上海到北京"),
+        ("", "quxiantu", "曲线图"),
+        ("", "xianquzhe", "先驱者"),
+        ("", "zhuhaijinwanqu", "珠海金湾区"),
+    ] {
+        let mut router = type_raw("", 7);
+        router.set_candidate_width(Some(544));
+        router.set_host_prefix(prefix);
+        for ch in raw.chars() {
+            let key = KeyEvent::plain(Key::Char(ch));
+            assert!(router.test_key(key).unwrap());
+            assert!(router.process_key(key).unwrap().handled);
+        }
+        let first = &router.session().candidates_on_current_page()[0];
+        assert_eq!(first.text, expected, "{prefix} / {raw}");
+        assert!(!first.is_completion() && !first.is_spelling());
+        let update = router.process_key(KeyEvent::plain(Key::Space)).unwrap();
+        assert_eq!(update.commit.as_deref(), Some(expected));
+        assert!(!router.is_composing());
+        if raw == "xianquchifanba" {
+            let words: Vec<_> = router
+                .pending_learning()
+                .iter()
+                .map(|e| (e.pinyin.as_str(), e.text.as_str()))
+                .collect();
+            assert_eq!(words, [("xian'qu", "先去"), ("chi'fan'ba", "吃饭吧")]);
+        }
+    }
+}
+
+#[test]
+fn explicit_homophones_still_commit_and_can_be_learned() {
+    for (raw, word) in [("xianqu", "先驱"), ("xi'an", "西安")] {
+        let mut router = type_raw(raw, 7);
+        let index = router
+            .session()
+            .candidates_on_current_page()
+            .iter()
+            .position(|c| c.text == word)
+            .unwrap();
+        assert_eq!(
+            router.select_candidate(index).unwrap().commit.as_deref(),
+            Some(word)
+        );
+        let mut dictionary = UserDictionary::default();
+        dictionary
+            .remember_commit(
+                router.pending_promotions(),
+                router.pending_phrase_learning(),
+                router.pending_learning(),
+                "",
+            )
+            .unwrap();
+        let mut next = type_raw("", 7);
+        next.set_ranking_orders(Arc::new(dictionary.rankings.clone()));
+        next.set_ranking_snapshot(Arc::new(dictionary.ranking_snapshot()));
+        for ch in raw.chars() {
+            next.process_key(KeyEvent::plain(Key::Char(ch))).unwrap();
+        }
+        assert_eq!(next.session().candidates_on_current_page()[0].text, word);
+    }
+}
+
+#[test]
 fn destination_particle_and_erhua_contrasts() {
     for (raw, first) in [
         ("woyaoqubeijing", "我要去北京"),

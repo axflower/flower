@@ -69,63 +69,53 @@ const KEY_ESCAPE: u32 = WM_APP + 42;
 const CLASS: PCWSTR = w!("Flower.WritingPanel.050");
 type Shared = Rc<RefCell<State>>;
 const BACKGROUND: windows::Win32::Foundation::COLORREF =
-    windows::Win32::Foundation::COLORREF(0x00f8f7f4);
+    windows::Win32::Foundation::COLORREF(0x00f7f6f2);
 const WHITE: windows::Win32::Foundation::COLORREF =
     windows::Win32::Foundation::COLORREF(0x00ffffff);
 const TEXT_COLOR: windows::Win32::Foundation::COLORREF =
-    windows::Win32::Foundation::COLORREF(0x003a2b17);
+    windows::Win32::Foundation::COLORREF(0x00332b1c);
 const MUTED: windows::Win32::Foundation::COLORREF =
-    windows::Win32::Foundation::COLORREF(0x00756652);
+    windows::Win32::Foundation::COLORREF(0x007b7161);
 const ACCENT: windows::Win32::Foundation::COLORREF =
-    windows::Win32::Foundation::COLORREF(0x00696b0f);
+    windows::Win32::Foundation::COLORREF(0x00695d13);
 const BORDER: windows::Win32::Foundation::COLORREF =
-    windows::Win32::Foundation::COLORREF(0x00e9e5dc);
+    windows::Win32::Foundation::COLORREF(0x00ebe8e0);
 
 fn paint_panel(s: &Shared, dc: windows::Win32::Graphics::Gdi::HDC) {
     use windows::Win32::Graphics::Gdi::*;
-    let (hwnd, dpi, offset, connection) = {
-        let state = s.borrow();
-        (state.hwnd, state.dpi, state.scroll, state.connection_open)
-    };
+    let state = s.borrow();
+    let dpi = state.dpi;
     unsafe {
         let mut client = RECT::default();
-        let _ = GetClientRect(hwnd, &mut client);
+        let _ = GetClientRect(state.hwnd, &mut client);
         let saved = SaveDC(dc);
-        let brush = GetStockObject(DC_BRUSH);
-        SelectObject(dc, brush);
-        SelectObject(dc, GetStockObject(DC_PEN));
-        SetDCBrushColor(dc, BACKGROUND);
-        FillRect(dc, &client, HBRUSH(brush.0));
+        let brush = HBRUSH(GetStockObject(DC_BRUSH).0);
         SetDCBrushColor(dc, WHITE);
-        SetDCPenColor(dc, BORDER);
-        let width = (client.right * 96 / dpi).max(360);
-        let extra = if width < 620 { 176 } else { 0 };
-        for (top, bottom) in [(96, 432 + extra), (440 + extra, 744 + extra)]
-            .into_iter()
-            .chain(connection.then_some((892 + extra, 1152 + extra)))
-        {
-            let _ = RoundRect(
-                dc,
-                24 * dpi / 96 - offset[0],
-                top * dpi / 96 - offset[1],
-                (width - 24) * dpi / 96 - offset[0],
-                bottom * dpi / 96 - offset[1],
-                16 * dpi / 96,
-                16 * dpi / 96,
-            );
-        }
+        FillRect(dc, &client, brush);
+        let y = 80 * dpi / 96 - state.scroll[1];
+        SetDCBrushColor(dc, BORDER);
+        FillRect(
+            dc,
+            &RECT {
+                left: 28 * dpi / 96,
+                top: y,
+                right: client.right - 28 * dpi / 96,
+                bottom: y + 1,
+            },
+            brush,
+        );
         let _ = RestoreDC(dc, saved);
     }
 }
 
-fn paint_button(item: &windows::Win32::UI::Controls::DRAWITEMSTRUCT) {
+pub(super) fn paint_action(primary: bool, item: &windows::Win32::UI::Controls::DRAWITEMSTRUCT) {
     use windows::Win32::Graphics::Gdi::*;
     use windows::Win32::UI::Controls::{ODS_DISABLED, ODS_FOCUS, ODS_SELECTED};
     unsafe {
         let saved = SaveDC(item.hDC);
         SelectObject(item.hDC, GetStockObject(DC_BRUSH));
         SelectObject(item.hDC, GetStockObject(DC_PEN));
-        let primary = item.CtlID == GENERATE as u32;
+
         let disabled = item.itemState.0 & ODS_DISABLED.0 != 0;
         let pressed = item.itemState.0 & ODS_SELECTED.0 != 0;
         let fill = if disabled {
@@ -141,12 +131,7 @@ fn paint_button(item: &windows::Win32::UI::Controls::DRAWITEMSTRUCT) {
         SetDCPenColor(item.hDC, if primary { fill } else { BORDER });
         let r = item.rcItem;
         // Owner-drawn rounded corners must not retain pixels from prior states.
-        let background = if [HELP as u32, CONNECTION as u32].contains(&item.CtlID) {
-            BACKGROUND
-        } else {
-            WHITE
-        };
-        SetDCBrushColor(item.hDC, background);
+        SetDCBrushColor(item.hDC, WHITE);
         FillRect(item.hDC, &r, HBRUSH(GetStockObject(DC_BRUSH).0));
         SetDCBrushColor(item.hDC, fill);
         let _ = RoundRect(item.hDC, r.left, r.top, r.right, r.bottom, 10, 10);
@@ -165,13 +150,13 @@ fn paint_button(item: &windows::Win32::UI::Controls::DRAWITEMSTRUCT) {
         if font.0 != 0 {
             SelectObject(item.hDC, HGDIOBJ(font.0 as *mut _));
         }
-        let mut label = wide(&text(item.hwndItem));
+        let mut label: Vec<_> = text(item.hwndItem).encode_utf16().collect();
         let mut rect = r;
         DrawTextW(
             item.hDC,
             &mut label,
             &mut rect,
-            DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
         );
         if item.itemState.0 & ODS_FOCUS.0 != 0 {
             let focus = RECT {
@@ -208,12 +193,17 @@ fn create_setup_help(owner: HWND) -> Result<HWND, String> {
             hInstance: HINSTANCE(module.0),
             lpszClassName: HELP_CLASS,
             hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
-            hbrBackground: GetSysColorBrush(COLOR_BTNFACE),
+            hbrBackground: windows::Win32::Graphics::Gdi::HBRUSH(
+                windows::Win32::Graphics::Gdi::GetStockObject(
+                    windows::Win32::Graphics::Gdi::WHITE_BRUSH,
+                )
+                .0,
+            ),
             ..Default::default()
         });
         let work = work_area();
         let dpi = GetDpiForSystem().max(96) as i32;
-        let width = (720 * dpi / 96).min(work.right - work.left);
+        let width = (760 * dpi / 96).min(work.right - work.left);
         let height = (760 * dpi / 96).min(work.bottom - work.top);
         let hwnd = CreateWindowExW(
             WS_EX_CONTROLPARENT,
@@ -251,7 +241,7 @@ unsafe extern "system" fn help_keys(
 unsafe fn help_layout(hwnd: HWND, state: &HelpState) {
     let mut rect = RECT::default();
     if GetClientRect(hwnd, &mut rect).is_ok() {
-        let margin = 24 * state.dpi / 96;
+        let margin = 28 * state.dpi / 96;
         let _ = MoveWindow(
             state.body,
             margin,
@@ -264,7 +254,7 @@ unsafe fn help_layout(hwnd: HWND, state: &HelpState) {
 }
 unsafe fn help_font(state: &mut HelpState) {
     let font = CreateFontW(
-        -14 * state.dpi / 96,
+        -15 * state.dpi / 96,
         0,
         0,
         0,
@@ -288,6 +278,13 @@ unsafe fn help_font(state: &mut HelpState) {
     }
 }
 unsafe extern "system" fn help_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if msg == WM_CTLCOLORSTATIC {
+        use windows::Win32::Graphics::Gdi::*;
+        let dc = HDC(wp.0 as *mut _);
+        SetTextColor(dc, TEXT_COLOR);
+        SetBkColor(dc, WHITE);
+        return LRESULT(GetStockObject(WHITE_BRUSH).0 as isize);
+    }
     if msg == WM_CREATE {
         let guide = wide(
             &crate::writing::help::SETUP_GUIDE
@@ -295,7 +292,7 @@ unsafe extern "system" fn help_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 .replace('\n', "\r\n"),
         );
         let body = CreateWindowExW(
-            WS_EX_CLIENTEDGE,
+            WINDOW_EX_STYLE(0),
             w!("EDIT"),
             PCWSTR(guide.as_ptr()),
             WS_CHILD
@@ -653,7 +650,7 @@ pub(crate) fn open_panel_with_store(
         next: 0,
         pending: false,
         rendering: false,
-        status: "在线模型处理；请先管理模型 API。打开或保存不发送文本。".into(),
+        status: "点击生成后，文本将发送至当前模型。可在下方更换连接。".into(),
     }));
     unsafe {
         let module = GetModuleHandleW(None).map_err(|_| "无法创建面板。".to_string())?;
@@ -676,7 +673,7 @@ pub(crate) fn open_panel_with_store(
             WS_EX_CONTROLPARENT,
             CLASS,
             if expanding {
-                w!("AI扩写")
+                w!("AI 扩写")
             } else {
                 w!("AI 帮写")
             },
@@ -804,25 +801,28 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
         }
         WM_ERASEBKGND => LRESULT(1),
         WM_DRAWITEM => {
-            paint_button(&*(lp.0 as *const windows::Win32::UI::Controls::DRAWITEMSTRUCT));
+            paint_action(
+                wp.0 == GENERATE,
+                &*(lp.0 as *const windows::Win32::UI::Controls::DRAWITEMSTRUCT),
+            );
             LRESULT(1)
         }
         WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT | WM_CTLCOLORBTN => {
             use windows::Win32::Graphics::Gdi::*;
             let dc = HDC(wp.0 as *mut _);
             let id = GetDlgCtrlID(HWND(lp.0 as *mut _)) as usize;
-            let on_card = ![10, 11, STATUS].contains(&id);
+
             SetBkMode(dc, OPAQUE);
-            SetBkColor(dc, if on_card { WHITE } else { BACKGROUND });
+            SetBkColor(dc, WHITE);
             SetTextColor(
                 dc,
-                if [11, 12, 13, RETRY_NOTE].contains(&id) {
+                if [11, 12, 13, RETRY_NOTE, STATUS].contains(&id) {
                     MUTED
                 } else {
                     TEXT_COLOR
                 },
             );
-            SetDCBrushColor(dc, if on_card { WHITE } else { BACKGROUND });
+            SetDCBrushColor(dc, WHITE);
             LRESULT(GetStockObject(DC_BRUSH).0 as isize)
         }
         WM_CREATE => {
@@ -990,8 +990,8 @@ fn work_area() -> RECT {
 }
 fn initial_size(dpi: i32, width: i32, height: i32) -> (i32, i32) {
     (
-        (740 * dpi / 96).min(width).max(1),
-        (960 * dpi / 96).min(height).max(1),
+        (1000 * dpi / 96).min(width).max(1),
+        (756 * dpi / 96).min(height).max(1),
     )
 }
 fn require_draft(task: Task) -> Result<(), String> {
@@ -1037,7 +1037,13 @@ fn valid_page_input(input: &str, task: Task) -> bool {
         }
 }
 fn content_height(width: i32, _connection: bool) -> i32 {
-    1000 + if width < 620 { 176 } else { 0 }
+    if width >= 920 {
+        690
+    } else if width >= 620 {
+        844
+    } else {
+        1034
+    }
 }
 #[cfg(test)]
 fn scroll_limit(dpi: i32, viewport: [i32; 2]) -> [i32; 2] {
@@ -1049,36 +1055,66 @@ fn scroll_limit(dpi: i32, viewport: [i32; 2]) -> [i32; 2] {
 }
 fn positions(width: i32) -> Vec<(usize, [i32; 4])> {
     let narrow = width < 620;
-    let extra = if narrow { 176 } else { 0 };
-    let inner = (width - 80).max(120);
+    let split = width >= 920;
+    let margin = if narrow { 40 } else { 28 };
+    let full = width - 2 * margin;
+    let inner = if split { (full - 28) / 2 } else { full };
+    let input_h = if split { 238 } else { 116 };
+    let fields = 160 + input_h + 14;
+    let generate = fields + 70 + if narrow { 150 } else { 0 };
+    let result = if split { 96 } else { generate + 54 };
+    let x = if split {
+        width - margin - inner
+    } else {
+        margin
+    };
+    let output_h = if split { input_h + 70 } else { 140 };
+    let apply = result + 64 + output_h + 14;
+    let footer = apply + 50;
     let mut v = vec![
-        (10, [24, 20, 180, 32]),
-        (HELP, [(width - 160).max(200), 20, 136, 32]),
-        (11, [24, 60, width - 48, 24]),
-        (1, [40, 112, inner, 24]),
-        (12, [40, 144, inner, 24]),
-        (INPUT, [40, 176, inner, 120]),
-        (3, [40, 456 + extra, inner, 24]),
-        (13, [40, 488 + extra, inner, 24]),
-        (OUTPUT, [40, 520 + extra, inner, 152]),
-        (STATUS, [24, 760 + extra, width - 48, 72]),
-        (CONNECTION, [24, 844 + extra, 180, 32]),
-        (RETRY, [40, 888 + extra, inner, 44]),
-        (RETRY_NOTE, [40, 936 + extra, inner, 44]),
+        (10, [margin, 16, 152, 32]),
+        (HELP, [width - margin - 120, 22, 120, 34]),
+        (11, [margin, 50, full - 132, 24]),
+        (1, [margin, 96, inner, 24]),
+        (12, [margin, 124, inner, 28]),
+        (INPUT, [margin, 160, inner, input_h]),
+        (3, [x, result, inner, 24]),
+        (13, [x, result + 28, inner, 28]),
+        (OUTPUT, [x, result + 64, inner, output_h]),
+        (STATUS, [margin, footer, full, 72]),
+        (CONNECTION, [margin, footer + 76, 144, 34]),
+        (
+            RETRY,
+            [
+                if narrow { margin } else { 192 },
+                footer + if narrow { 116 } else { 76 },
+                if narrow { full } else { full - 164 },
+                36,
+            ],
+        ),
+        (
+            RETRY_NOTE,
+            [
+                if narrow { margin } else { 192 },
+                footer + if narrow { 154 } else { 114 },
+                if narrow { full } else { full - 164 },
+                24,
+            ],
+        ),
     ];
     for (i, id) in [TONE, LENGTH, SCRIPT].into_iter().enumerate() {
-        let col = if narrow { 0 } else { i as i32 };
-        let row = if narrow { i as i32 * 72 } else { 0 };
-        let w = if narrow { inner } else { (inner - 24) / 3 };
-        v.push((id + 1000, [40 + col * (w + 12), 308 + row, w, 24]));
-        v.push((id, [40 + col * (w + 12), 336 + row, w, 160]));
+        let w = if narrow { inner } else { (inner - 20) / 3 };
+        let left = margin + if narrow { 0 } else { i as i32 * (w + 10) };
+        let y = fields + if narrow { i as i32 * 75 } else { 0 };
+        v.push((id + 1000, [left, y, w, 24]));
+        v.push((id, [left, y + 26, w, 160]));
     }
     for (i, id) in [GENERATE, AGAIN, RESTORE].into_iter().enumerate() {
-        let w = (inner - 24) / 3;
-        v.push((id, [40 + i as i32 * (w + 12), 380 + extra, w, 36]));
+        let w = (inner - 20) / 3;
+        v.push((id, [margin + i as i32 * (w + 10), generate, w, 36]));
     }
-    v.push((COPY, [40, 688 + extra, 120, 36]));
-    v.push((APPLY, [172, 688 + extra, (inner - 132).max(120), 36]));
+    v.push((COPY, [x, apply, 104, 36]));
+    v.push((APPLY, [x + 114, apply, inner - 114, 36]));
     v
 }
 fn layout(s: &Shared) {
@@ -1271,7 +1307,7 @@ fn replace_font(s: &Shared) {
     };
     let font = unsafe {
         CreateFontW(
-            -14 * dpi / 96,
+            -15 * dpi / 96,
             0,
             0,
             0,
@@ -1290,7 +1326,7 @@ fn replace_font(s: &Shared) {
     if font.0.is_null() {
         return;
     }
-    let headings: Vec<_> = [26, 16]
+    let headings: Vec<_> = [23, 17]
         .into_iter()
         .map(|size| unsafe {
             CreateFontW(
@@ -1398,7 +1434,7 @@ fn build(s: &Shared) -> Result<(), String> {
         add(
             10,
             w!("STATIC"),
-            if expanding { "AI扩写" } else { "AI 帮写" },
+            if expanding { "AI 扩写" } else { "AI 帮写" },
             24,
             20,
             200,
@@ -1406,23 +1442,14 @@ fn build(s: &Shared) -> Result<(), String> {
             0,
         )?;
         add(HELP, w!("BUTTON"), "使用帮助", 560, 20, 136, 32, button)?;
-        add(
-            11,
-            w!("STATIC"),
-            "自选模型 API · 在线处理",
-            24,
-            60,
-            500,
-            24,
-            0,
-        )?;
+        add(11, w!("STATIC"), "在线写作", 24, 60, 500, 24, 0)?;
         add(
             1,
             w!("STATIC"),
             if expanding {
-                "01  原文（只读）"
+                "所选原文（只读）"
             } else {
-                "01  写下要点"
+                "写下要点"
             },
             40,
             112,
@@ -1433,7 +1460,7 @@ fn build(s: &Shared) -> Result<(), String> {
         add(
             12,
             w!("STATIC"),
-            "最多500字 · 仅在你确认生成后发送",
+            "最多 500 字，点击生成后发送",
             40,
             144,
             620,
@@ -1449,18 +1476,26 @@ fn build(s: &Shared) -> Result<(), String> {
         let input = add(INPUT, w!("EDIT"), "", 40, 176, 640, 120, edit)?;
         SendMessageW(input, EM_SETLIMITTEXT, WPARAM(32767), LPARAM(0));
         for (id, label, items) in [
-            (TONE, "语气", vec!["自然", "正式", "礼貌"]),
+            (
+                TONE,
+                "语气",
+                if expanding {
+                    vec!["沿用原文"]
+                } else {
+                    vec!["自然", "正式", "礼貌"]
+                },
+            ),
             (
                 LENGTH,
                 if expanding {
-                    "目标字数（100–2000）"
+                    "字数 100–2000"
                 } else {
                     "长度"
                 },
                 if expanding {
                     vec!["100", "300", "500", "800", "1200", "2000"]
                 } else {
-                    vec!["简短（50–100字）", "适中（100–200字）"]
+                    vec!["50–100 字", "100–200 字"]
                 },
             ),
             (SCRIPT, "输出字形", vec!["简体中文", "通用繁体中文"]),
@@ -1506,11 +1541,11 @@ fn build(s: &Shared) -> Result<(), String> {
             36,
             button,
         )?;
-        add(3, w!("STATIC"), "02  核对与编辑结果", 40, 456, 640, 24, 0)?;
+        add(3, w!("STATIC"), "生成结果", 40, 456, 640, 24, 0)?;
         add(
             13,
             w!("STATIC"),
-            &format!("尚无结果 · 完成后可编辑，最多{}字", output_limit),
+            &format!("完成后可编辑，最多 {} 字", output_limit),
             40,
             488,
             640,
@@ -1539,7 +1574,7 @@ fn build(s: &Shared) -> Result<(), String> {
         add(
             RETRY,
             w!("BUTTON"),
-            "智谱繁忙时自动等待后重试（最多2次）",
+            "智谱繁忙时自动重试，最多 2 次",
             40,
             1132,
             640,
@@ -1560,7 +1595,7 @@ fn build(s: &Shared) -> Result<(), String> {
         add(
             CONNECTION,
             w!("BUTTON"),
-            "管理模型 API…",
+            "模型与连接",
             24,
             932,
             180,
@@ -1736,6 +1771,8 @@ fn render(s: &Shared) {
                             Tone::Polite => 2,
                         },
                     );
+                } else {
+                    select(h, 0);
                 }
                 unsafe {
                     enable_changed(h, !running && matches!(task, Task::Draft { .. }));
@@ -2231,7 +2268,7 @@ fn write_clipboard(hwnd: HWND, value: &str) -> Result<(), ()> {
     }
 }
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     #[test]
     #[ignore = "owned panel and isolated Store; FLOWER_CONSENT_TEST_DIR required"]
     fn online_gate_reloads_open_panel_and_after_confirmation() {
@@ -2531,8 +2568,12 @@ mod tests {
     }
     #[test]
     fn responsive_controls_have_no_horizontal_overflow() {
-        for width in [360, 400, 619, 620, 740, 1000] {
-            for (id, [x, _, w, _]) in positions(width) {
+        for width in [360, 400, 619, 620, 740, 919, 920, 1000] {
+            for (id, [x, y, w, h]) in positions(width) {
+                assert!(
+                    y + if h == 160 { 30 } else { h } <= content_height(width, false),
+                    "{id} at {width}"
+                );
                 assert!(x >= 0 && x + w <= width, "control {id} at width {width}");
             }
             assert_eq!(
@@ -2555,7 +2596,7 @@ mod tests {
                     let bottom = (y + h) * dpi / 96;
                     assert!(right <= viewport[0] + limit[0], "control {id}");
                     assert!(bottom <= viewport[1] + limit[1], "control {id}");
-                    if [HELP, CONNECTION, SAVE, DELETE, GENERATE, APPLY].contains(&id) {
+                    if [HELP, CONNECTION, GENERATE, AGAIN, RESTORE, COPY, APPLY].contains(&id) {
                         // Each action fits wholly at a reachable horizontal offset.
                         let offset = (right - viewport[0]).max(0).min(limit[0]);
                         assert!(x * dpi / 96 >= offset, "action {id}");
@@ -2899,7 +2940,17 @@ mod tests {
             assert!(w <= 1366 && h <= 720);
             let limit = scroll_limit(dpi, [w - 40, h - 80]);
             assert!(limit[1] > 0);
-            assert!(696 * dpi / 96 - limit[1] <= h - 80);
+            let width = (w - 40) * 96 / dpi;
+            for action in [GENERATE, APPLY, CONNECTION, RETRY] {
+                let (_, [_, top, _, height]) = positions(width)
+                    .into_iter()
+                    .find(|(id, _)| *id == action)
+                    .unwrap();
+                assert!(
+                    (top + height) * dpi / 96 - limit[1] <= h - 80,
+                    "action {action} at {dpi} dpi"
+                );
+            }
             assert_eq!(limit[0], 0);
         }
     }
@@ -3240,7 +3291,7 @@ mod tests {
         assert_eq!(s.borrow().dpi, 120);
         reveal(&s, control(&s, HELP));
         write_client_bitmap(panel.hwnd(), &directory.join("writing-120dpi-top.bmp"));
-        command(&s, CONNECTION, BN_CLICKED);
+        assert!(!control(&s, CONNECTION).is_invalid());
         assert!(!s.borrow().connection_open);
         assert!(control(&s, KEY).is_invalid());
         reveal(&s, control(&s, CONNECTION));
@@ -3311,7 +3362,7 @@ mod tests {
             panel.hwnd(),
             &directory.join("writing-draft-small-144dpi.bmp"),
         );
-        command(&s, CONNECTION, BN_CLICKED);
+        assert!(!control(&s, CONNECTION).is_invalid());
         assert!(!s.borrow().connection_open);
         assert!(!unsafe { IsWindowVisible(control(&s, KEY)) }.as_bool());
         // Exact 260/300 logical client widths at both high-DPI scales. Only the
@@ -3342,8 +3393,8 @@ mod tests {
                 }
                 reveal(&s, control(&s, CONNECTION));
                 assert_control_visible(&s, CONNECTION);
-                command(&s, CONNECTION, BN_CLICKED);
-                for id in [HELP, CONNECTION, SAVE, DELETE, GENERATE, APPLY] {
+                assert!(!control(&s, CONNECTION).is_invalid());
+                for id in [HELP, CONNECTION, GENERATE, AGAIN, RESTORE, COPY, APPLY] {
                     reveal(&s, control(&s, id));
                     assert_control_visible(&s, id);
                     assert!(unsafe { IsWindowVisible(control(&s, id)) }.as_bool());
@@ -3356,13 +3407,13 @@ mod tests {
                         panel.hwnd(),
                         &directory.join(format!("writing-tiny-{width}-{dpi}dpi-help.bmp")),
                     );
-                    reveal(&s, control(&s, DELETE));
+                    reveal(&s, control(&s, APPLY));
                     write_client_bitmap(
                         panel.hwnd(),
-                        &directory.join(format!("writing-tiny-{width}-{dpi}dpi-key.bmp")),
+                        &directory.join(format!("writing-tiny-{width}-{dpi}dpi-apply.bmp")),
                     );
                 }
-                command(&s, CONNECTION, BN_CLICKED);
+                assert!(!control(&s, CONNECTION).is_invalid());
             }
         }
         // Callback reenters dispatch and destroys this window; no borrow or dangling owner.
@@ -3427,7 +3478,7 @@ mod tests {
             client.bottom
         );
     }
-    fn write_client_bitmap(hwnd: HWND, path: &std::path::Path) {
+    pub(crate) fn write_client_bitmap(hwnd: HWND, path: &std::path::Path) {
         write_bitmap(hwnd, path, false);
     }
     fn write_bitmap(hwnd: HWND, path: &std::path::Path, live: bool) {

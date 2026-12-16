@@ -40,6 +40,25 @@ fn update(store: &impl RegistryStore, path: &Path, enable: bool) -> Result<(), S
     }
 }
 
+fn migrate(store: &impl RegistryStore, previous: &Path, current: &Path) -> Result<(), String> {
+    let versions = current
+        .parent()
+        .and_then(Path::parent)
+        .ok_or("缺少安装目录")?;
+    if versions.file_name() != Some("versions".as_ref())
+        || previous.parent().and_then(Path::parent) != Some(versions)
+        || previous.file_name() != Some("flower-settings.exe".as_ref())
+        || previous == current
+    {
+        return Err("旧启动项与当前安装不匹配。".into());
+    }
+    let old = expected(previous)?;
+    if store.read()?.as_ref() == Some(&old) {
+        store.write(&expected(current)?)?;
+    }
+    Ok(())
+}
+
 #[cfg(windows)]
 mod registry {
     use super::*;
@@ -114,7 +133,7 @@ mod registry {
             unsafe { check(RegDeleteValueW(self.0, w!("Flower"))) }
         }
     }
-    pub(super) fn set(path: &Path, enable: bool) -> Result<(), String> {
+    pub(super) fn set(path: &Path, enable: bool, previous: Option<&Path>) -> Result<(), String> {
         let mut key = HKEY::default();
         unsafe {
             let result = RegOpenKeyExW(
@@ -143,14 +162,23 @@ mod registry {
                 check(result)?;
             }
         }
-        update(&Store(key), path, enable)
+        let store = Store(key);
+        if let Some(old) = previous {
+            return migrate(&store, old, path);
+        }
+        update(&store, path, enable)
     }
 }
 
 /// Caller must reject elevation and obtain this path from the read-only installation gate.
 #[cfg(windows)]
 pub fn set(path: &Path, enable: bool) -> Result<(), String> {
-    registry::set(path, enable)
+    registry::set(path, enable, None)
+}
+
+#[cfg(windows)]
+pub fn migrate_previous(previous: &Path, current: &Path) -> Result<(), String> {
+    registry::set(current, false, Some(previous))
 }
 
 #[cfg(test)]
@@ -175,6 +203,22 @@ mod tests {
             *self.value.borrow_mut() = None;
             Ok(())
         }
+    }
+    #[test]
+    fn upgrade_migrates_only_the_exact_enabled_sibling() {
+        let store = Store::default();
+        let old = Path::new(r"D:\Flower\versions\0.6.0-123456789abc\flower-settings.exe");
+        let new = Path::new(r"D:\Flower\versions\0.6.1-abc123456789\flower-settings.exe");
+        let other = Path::new(r"D:\Elsewhere\versions\old\flower-settings.exe");
+        migrate(&store, old, new).unwrap();
+        assert!(store.read().unwrap().is_none());
+        store.write(&expected(other).unwrap()).unwrap();
+        assert!(migrate(&store, other, new).is_err());
+        migrate(&store, old, new).unwrap();
+        assert_eq!(store.read().unwrap(), Some(expected(other).unwrap()));
+        store.write(&expected(old).unwrap()).unwrap();
+        migrate(&store, old, new).unwrap();
+        assert_eq!(store.read().unwrap(), Some(expected(new).unwrap()));
     }
     #[test]
     fn exact_ownership_and_idempotence() {

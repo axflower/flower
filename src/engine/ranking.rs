@@ -185,9 +185,11 @@ const COMMON_COLLOCATIONS: &[(&str, &str)] = &[
     ("shi'zhe'yang'de", "是这样的"),
     ("ta'men'zai", "他们在"),
     ("wo'men'zai", "我们在"),
+    ("xian'qu", "先去"),
     ("xian'shi'de", "显示的"),
     ("xian'you'de", "现有的"),
     ("xian'zai'de", "现在的"),
+    ("xian'zuo", "先做"),
     ("xiang'guan'de", "相关的"),
     ("ye'bu'shi", "也不是"),
     ("ye'mei'you", "也没有"),
@@ -339,22 +341,79 @@ fn phrase_link_bonus(prefix: &str, text: &str) -> i64 {
                 | "厦门"
         )
     };
-    // A place may precede the purpose of travel even without a motion verb.
-    // Match the preceding word exactly, never arbitrary suffixes of a name.
+    // The incoming beam may still contain the motion verb, while the final
+    // learning events can split 去 | 西安. Accept either precise boundary.
+    let destination = || prefix.strip_prefix('去').is_some_and(is_city);
     match text {
-        "出差" | "旅行" | "旅游" | "度假" | "开会" | "工作" | "上班" | "出发" | "转机" | "出行"
-            if is_city(prefix) =>
+        // Sequence adverbs and time expressions followed by an action can
+        // straddle different dictionary edges (去 / 去吃饭 / 去吃饭吧).
+        "下班" | "听我" | "喝点" | "喝点水" | "喝" | "听" | "做" | "见面" | "说吧" | "吃点饭"
+        | "吃点东西"
+            if last == '先' =>
         {
-            320
+            1536
         }
-        _ if is_city(text)
-            && (matches!(last, '去' | '在' | '从' | '回' | '赴' | '往' | '离' | '住')
-                || prefix == "到"
-                || ["来到", "到达", "飞到", "回到", "搬到", "抵达"]
-                    .iter()
-                    .any(|s| prefix.ends_with(s))) =>
+        "看看" if last == '先' => 1792,
+        "点饭" | "点东西" | "点儿" if last == '吃' => 1280,
+        "接人" if last == '去' => 960,
+        "点水" | "水" if last == '喝' => 1152,
+        _ if text.starts_with('去')
+            && matches!(
+                prefix,
+                "今晚"
+                    | "明晚"
+                    | "昨晚"
+                    | "今天"
+                    | "明天"
+                    | "先"
+                    | "小李"
+                    | "小王"
+                    | "小陈"
+                    | "小张"
+                    | "李明"
+                    | "小明"
+            ) =>
+        {
+            1408
+        }
+        _ if text.starts_with('先') && (prefix.ends_with("现在") || prefix.ends_with("正在")) => {
+            704
+        }
+        "吃饭" | "吃饭吧" | "上班" | "下班" | "睡觉" | "学校" | "医院" | "看看" | "开会"
+            if prefix.ends_with("先去") =>
         {
             448
+        }
+        "到" | "去" if is_city(prefix) => 1664,
+        "探亲" | "出游" | "访友" if destination() || is_city(prefix) => 1792,
+        "玩" | "看看" | "出差" | "旅游" if destination() => 1792,
+        "出差" | "旅行" | "旅游" | "度假" | "开会" | "工作" | "上班" | "出发" | "转机" | "出行"
+        | "玩" | "看看"
+            if is_city(prefix) =>
+        {
+            1152
+        }
+        // 现在 / 正在 describe time or aspect, not a location. Do the city
+        // lookup once on this hot path, after the action-specific rules.
+        _ if is_city(text) => {
+            if prefix.ends_with("现在") || prefix.ends_with("正在") {
+                0
+            } else if prefix == "去" && text == "西安" {
+                1664
+            } else if prefix == "到"
+                || prefix.strip_suffix('到').is_some_and(is_city)
+                || prefix.ends_with("我在")
+            {
+                1408
+            } else if matches!(last, '去' | '在' | '从' | '回' | '赴' | '往' | '离' | '住')
+                || ["来到", "到达", "飞到", "回到", "搬到", "抵达"]
+                    .iter()
+                    .any(|s| prefix.ends_with(s))
+            {
+                448
+            } else {
+                0
+            }
         }
         // Prefer plausible adjacent words before the beam is pruned. Larger
         // values offset a word boundary when a rarer homophone spans it.

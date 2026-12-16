@@ -37,6 +37,7 @@ struct State {
     profile: ApiProfile,
     controls: Vec<(HWND, [i32; 4])>,
     font: HFONT,
+    title: HFONT,
     scroll: i32,
 }
 
@@ -72,7 +73,7 @@ fn notice(hwnd: HWND, text: &str) {
     }
     let text = wide(text);
     unsafe {
-        MessageBoxW(hwnd, PCWSTR(text.as_ptr()), w!("在线 AI 设置"), MB_OK);
+        MessageBoxW(hwnd, PCWSTR(text.as_ptr()), w!("写作偏好 · Flower"), MB_OK);
     }
 }
 
@@ -104,7 +105,7 @@ fn show_online_settings_impl(
             hInstance: instance,
             lpszClassName: CLASS,
             hCursor: LoadCursorW(HINSTANCE::default(), IDC_ARROW).unwrap_or_default(),
-            hbrBackground: GetSysColorBrush(COLOR_BTNFACE),
+            hbrBackground: HBRUSH(GetStockObject(WHITE_BRUSH).0),
             ..Default::default()
         };
         if RegisterClassExW(&class) == 0 {
@@ -116,17 +117,18 @@ fn show_online_settings_impl(
             profile,
             controls: Vec::new(),
             font: HFONT::default(),
+            title: HFONT::default(),
             scroll: 0,
         });
         let created = CreateWindowExW(
             WS_EX_CONTROLPARENT,
             CLASS,
-            w!("在线 AI 设置"),
+            w!("写作偏好 · Flower"),
             WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_THICKFRAME | WS_VSCROLL,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
-            620,
-            560,
+            686,
+            572,
             owner,
             HMENU::default(),
             instance,
@@ -142,6 +144,9 @@ fn show_online_settings_impl(
         let initialized = initialize(hwnd, &mut state, initial, instance);
         if let Err(error) = initialized {
             let _ = DestroyWindow(hwnd);
+            if !state.title.is_invalid() {
+                let _ = DeleteObject(state.title);
+            }
             if !state.font.is_invalid() {
                 let _ = DeleteObject(state.font);
             }
@@ -207,6 +212,9 @@ fn show_online_settings_impl(
         if restore_owner && IsWindow(owner).as_bool() {
             let _ = EnableWindow(owner, true);
             let _ = SetActiveWindow(owner);
+        }
+        if !state.title.is_invalid() {
+            let _ = DeleteObject(state.title);
         }
         if !state.font.is_invalid() {
             let _ = DeleteObject(state.font);
@@ -297,22 +305,23 @@ fn initialize(
     instance: HINSTANCE,
 ) -> Result<(), String> {
     let specs = [
-        (200, "STATIC", "在线润色 · 当前模型 API", 0, [24, 16, 550, 62]),
-        (201, "STATIC", "按润色快捷键（默认 Ctrl+Shift+2）会将主动选中的文本发送给当前模型 API，适用供应商隐私与服务条款，可能产生费用。不会自动监听或上传选区。", 0, [24, 84, 550, 60]),
-        (ENABLE, "BUTTON", "允许按润色快捷键将所选文本发送至上方显示的当前连接", (BS_AUTOCHECKBOX | BS_MULTILINE) as u32, [24, 152, 550, 52]),
-        (202, "STATIC", "润色风格", 0, [24, 220, 160, 24]),
-        (STYLE, "COMBOBOX", "", CBS_DROPDOWNLIST as u32 | WS_VSCROLL.0, [24, 248, 240, 120]),
-        (203, "STATIC", "输出字形", 0, [304, 220, 240, 24]),
-        (SCRIPT, "COMBOBOX", "", CBS_DROPDOWNLIST as u32 | WS_VSCROLL.0, [304, 248, 270, 120]),
-        (SAVE_KEY, "BUTTON", "管理模型 API…", 0, [24, 306, 240, 36]),
-        (205, "STATIC", "保存密钥或参数不会发送网络请求。\n保存后重新切换到Flower生效。", 0, [24, 354, 550, 48]),
-        (SAVE, "BUTTON", "保存参数", 0, [304, 420, 130, 36]),
-        (CLOSE, "BUTTON", "关闭", 0, [446, 420, 128, 36]),
+        (206,"STATIC","在线润色",0,[28,22,542,32]),
+        (200,"STATIC","当前连接",0,[28,64,542,56]),
+        (201,"STATIC","按润色快捷键（默认 Ctrl+Shift+2）会将选中文字发送给当前模型，可能产生费用。服务商的隐私与服务条款适用。不会自动监听或上传选区。",0,[28,128,542,62]),
+        (ENABLE,"BUTTON","允许使用快捷键将选中文字发送给此模型",(BS_AUTOCHECKBOX|BS_MULTILINE) as u32,[28,198,542,38]),
+        (202,"STATIC","润色风格",0,[28,252,256,24]),
+        (STYLE,"COMBOBOX","",CBS_DROPDOWNLIST as u32|WS_VSCROLL.0,[28,282,256,120]),
+        (203,"STATIC","输出字形",0,[310,252,260,24]),
+        (SCRIPT,"COMBOBOX","",CBS_DROPDOWNLIST as u32|WS_VSCROLL.0,[310,282,260,120]),
+        (205,"STATIC","保存设置不会发送文本。重新切换到 Flower 后，新的写作偏好生效。",0,[28,342,542,56]),
+        (SAVE_KEY,"BUTTON","模型与连接",0,[28,414,162,38]),
+        (SAVE,"BUTTON","保存偏好",0,[438,414,132,38]),
+        (CLOSE,"BUTTON","关闭",0,[312,414,112,38]),
     ];
     for (id, class, text, extra, rect) in specs {
         let extra = extra
-            | if class == "BUTTON" {
-                BS_MULTILINE as u32
+            | if class == "BUTTON" && id != ENABLE {
+                BS_OWNERDRAW as u32
             } else {
                 0
             };
@@ -402,7 +411,7 @@ fn layout_at_dpi(hwnd: HWND, state: &mut State, dpi: u32) {
     unsafe {
         let scale = |n: i32| ((n as i64 * dpi as i64 + 48) / 96) as i32;
         let font = CreateFontW(
-            -scale(14),
+            -scale(15),
             0,
             0,
             0,
@@ -483,11 +492,38 @@ fn layout_at_dpi(hwnd: HWND, state: &mut State, dpi: u32) {
             ..Default::default()
         };
         SetScrollInfo(hwnd, SB_VERT, &info, true);
+        let title = CreateFontW(
+            -scale(22),
+            0,
+            0,
+            0,
+            600,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET.0 as u32,
+            0,
+            0,
+            CLEARTYPE_QUALITY.0 as u32,
+            0,
+            w!("Microsoft YaHei UI"),
+        );
         // Scale horizontally as well: a narrow work area never clips right-side controls.
         for (control, [x, y, w, h]) in rows {
             let _ = MoveWindow(control, x, y - state.scroll, w, h, true);
             if !font.is_invalid() {
-                SendMessageW(control, WM_SETFONT, WPARAM(font.0 as usize), LPARAM(1));
+                let selected = if GetDlgCtrlID(control) == 206 && !title.is_invalid() {
+                    title
+                } else {
+                    font
+                };
+                SendMessageW(control, WM_SETFONT, WPARAM(selected.0 as usize), LPARAM(1));
+            }
+        }
+        if !title.is_invalid() {
+            let old = std::mem::replace(&mut state.title, title);
+            if !old.is_invalid() {
+                let _ = DeleteObject(old);
             }
         }
         if !font.is_invalid() {
@@ -520,6 +556,26 @@ unsafe fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     }
     let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut State;
     match msg {
+        WM_CTLCOLORSTATIC | WM_CTLCOLORBTN => unsafe {
+            let dc = HDC(wp.0 as *mut _);
+            SetBkColor(dc, COLORREF(0xffffff));
+            SetTextColor(
+                dc,
+                COLORREF(if matches!(GetDlgCtrlID(HWND(lp.0 as *mut _)), 201 | 205) {
+                    0x007b7161
+                } else {
+                    0x00332b1c
+                }),
+            );
+            return LRESULT(GetStockObject(WHITE_BRUSH).0 as isize);
+        },
+        WM_DRAWITEM if lp.0 != 0 => unsafe {
+            super::writing_ui::paint_action(
+                wp.0 == SAVE as usize,
+                &*(lp.0 as *const windows::Win32::UI::Controls::DRAWITEMSTRUCT),
+            );
+            return LRESULT(1);
+        },
         WM_NCDESTROY => unsafe {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
         },
@@ -698,6 +754,10 @@ mod tests {
                     );
                     let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut State;
                     // Explicitly exercise actual short-window native dialog traversal.
+                    super::super::writing_ui::tests::write_client_bitmap(
+                        hwnd,
+                        &root.parent().unwrap().join("online.bmp"),
+                    );
                     SetWindowPos(
                         hwnd,
                         HWND::default(),

@@ -633,6 +633,7 @@ mod windows_exports {
         focus: windows::Win32::Foundation::HWND,
         root: windows::Win32::Foundation::HWND,
         process: u32,
+        root_owner: WindowOwner,
         invalid: Rc<Cell<bool>>,
         used: Cell<bool>,
         // Only inline polish is invalidated by every focus/context transition.
@@ -650,6 +651,50 @@ mod windows_exports {
         static RANKING_BODY_READS: Cell<usize> = const { Cell::new(0) };
     }
 
+    // TS_SS_DISJOINTSEL and TS_SD_READONLY are both bit 0, in different
+    // fields. A store supporting multiple selections may have one writable
+    // selection. Count the actual ranges separately in writing_selection.
+    fn writing_writable(status: windows::Win32::UI::TextServices::TS_STATUS) -> bool {
+        use windows::Win32::UI::TextServices::{TS_SD_LOADING, TS_SD_READONLY};
+        status.dwDynamicFlags & (TS_SD_READONLY | TS_SD_LOADING) == 0
+    }
+
+    #[test]
+    fn writing_status_separates_multi_selection_capability_from_read_only() {
+        use windows::Win32::UI::TextServices::*;
+        for capability in [0, TS_SS_DISJOINTSEL] {
+            for (flags, writable) in [(0, true), (TS_SD_READONLY, false), (TS_SD_LOADING, false)] {
+                assert_eq!(
+                    writing_writable(TS_STATUS {
+                        dwStaticFlags: capability,
+                        dwDynamicFlags: flags
+                    }),
+                    writable
+                );
+            }
+        }
+    }
+
+    fn retry_office_selection(code: HRESULT, fetched: u32, empty_slots: bool, flags: u32) -> bool {
+        use windows::Win32::{Foundation::E_NOTIMPL, UI::TextServices::TS_SS_DISJOINTSEL};
+        matches!(code, E_INVALIDARG | E_NOTIMPL)
+            && fetched == 0
+            && empty_slots
+            && flags & TS_SS_DISJOINTSEL == 0
+    }
+
+    #[test]
+    fn writing_selection_retry_requires_clean_failure_and_single_selection_store() {
+        use windows::Win32::{Foundation::E_NOTIMPL, UI::TextServices::TS_SS_DISJOINTSEL};
+        for code in [E_INVALIDARG, E_NOTIMPL] {
+            assert!(retry_office_selection(code, 0, true, 0));
+            assert!(!retry_office_selection(code, 1, true, 0));
+            assert!(!retry_office_selection(code, 0, false, 0));
+            assert!(!retry_office_selection(code, 0, true, TS_SS_DISJOINTSEL));
+        }
+        assert!(!retry_office_selection(E_UNEXPECTED, 0, true, 0));
+    }
+
     fn writing_selection(
         context: &ITfContext,
         cookie: u32,
@@ -660,6 +705,24 @@ mod windows_exports {
         let mut selections = [TF_SELECTION::default(), TF_SELECTION::default()];
         let mut fetched = 0;
         let result = unsafe { context.GetSelection(cookie, 0, &mut selections, &mut fetched) };
+        // Some single-selection stores reject a two-slot buffer. Never retry
+        // a partial response or a store advertising disjoint selections.
+        if result.as_ref().is_err_and(|e| {
+            // Never issue another COM call on a partial reply. In particular
+            // the ManuallyDrop slots must reach single_writing_selection.
+            fetched == 0
+                && selections.iter().all(|s| s.range.is_none())
+                && unsafe { context.GetStatus() }.is_ok_and(|status| {
+                    writing_writable(status)
+                        && retry_office_selection(e.code(), fetched, true, status.dwStaticFlags)
+                })
+        }) && office_document_window(context)
+        {
+            let retry = unsafe {
+                context.GetSelection(cookie, u32::MAX, &mut selections[..1], &mut fetched)
+            };
+            return single_writing_selection(selections, fetched, retry);
+        }
         single_writing_selection(selections, fetched, result)
     }
 
@@ -676,7 +739,10 @@ mod windows_exports {
         if fetched != 1 {
             return Err(E_UNEXPECTED.into());
         }
-        let [range, _extra] = ranges;
+        let [range, extra] = ranges;
+        if extra.is_some() {
+            return Err(E_UNEXPECTED.into());
+        }
         Ok((range.ok_or_else(|| Error::from(E_UNEXPECTED))?, style))
     }
 
@@ -714,27 +780,70 @@ mod windows_exports {
 
     type CapturedWritingRange = (ITfRange, TF_SELECTIONSTYLE, String);
 
+    #[derive(Clone, Copy)]
+    enum CaptureFailure {
+        Session,
+        Scope(ScopeBlockReason),
+        Status,
+        Selection,
+        Empty,
+        Read,
+        Changed,
+    }
+
+    impl CaptureFailure {
+        fn notice(self, result: &Result<HRESULT>) {
+            let message = match self {
+                Self::Session => {
+                    let hr = result.as_ref().map_or_else(|e| e.code(), |hr| *hr);
+                    writing_notice(&format!(
+                        "应用未允许读取选区（0x{:08X}）。请退出弹窗后重新选择正文。",
+                        hr.0
+                    ));
+                    return;
+                }
+                Self::Scope(reason) => reason.label(),
+                Self::Status => "应用未确认正文可编辑。请检查只读状态并等待文档加载完成。",
+                Self::Selection => "无法确认唯一选区。请只选择一段连续正文。",
+                Self::Empty => "请在可编辑正文中选择 1–500 字，不能只选空白。",
+                Self::Read => "所选文字超过 500 字或无法安全读取，请缩短选区。",
+                Self::Changed => "无法可靠绑定原选区，请重新选择。",
+            };
+            writing_notice(message);
+        }
+    }
+
     #[implement(ITfEditSession)]
     struct WritingCapture {
+        compatible: bool,
         context: ITfContext,
         task: crate::writing::Task,
         result: Rc<RefCell<Option<CapturedWritingRange>>>,
-        too_long: Rc<Cell<bool>>,
+        failure: Rc<Cell<CaptureFailure>>,
     }
 
     impl ITfEditSession_Impl for WritingCapture_Impl {
         fn DoEditSession(&self, cookie: u32) -> Result<()> {
             #[cfg(test)]
             WRITING_CAPTURE_CALLS.with(|calls| calls.set(calls.get() + 1));
-            // Strict declaration only: never inherit offline compatibility.
-            application_scope(&self.context, cookie, ScopePolicy::Ai)
-                .map_err(|_| Error::from(E_UNEXPECTED))?;
+            writing_scope(
+                &self.context,
+                cookie,
+                self.compatible && !matches!(self.task, crate::writing::Task::Draft { .. }),
+            )
+            .map_err(|reason| {
+                self.failure.set(CaptureFailure::Scope(reason));
+                Error::from(E_UNEXPECTED)
+            })?;
+            self.failure.set(CaptureFailure::Status);
             let status = unsafe { self.context.GetStatus()? };
-            if status.dwStaticFlags & windows::Win32::UI::TextServices::TS_SD_READONLY != 0 {
+            if !writing_writable(status) {
                 return Err(E_UNEXPECTED.into());
             }
+            self.failure.set(CaptureFailure::Selection);
             let (range, style) = writing_selection(&self.context, cookie)?;
             let empty = unsafe { range.IsEmpty(cookie)? }.as_bool();
+            self.failure.set(CaptureFailure::Empty);
             let original = match self.task {
                 crate::writing::Task::Draft { .. } if empty => String::new(),
                 crate::writing::Task::Polish { .. } | crate::writing::Task::Expand { .. }
@@ -745,13 +854,19 @@ mod windows_exports {
                     match writing_range_text(&range, cookie) {
                         Ok(text) => text,
                         Err(error) => {
-                            self.too_long.set(true);
+                            self.failure.set(CaptureFailure::Read);
                             return Err(error);
                         }
                     }
                 }
                 _ => return Err(E_UNEXPECTED.into()),
             };
+            if !matches!(self.task, crate::writing::Task::Draft { .. })
+                && original.trim().is_empty()
+            {
+                return Err(E_UNEXPECTED.into());
+            }
+            self.failure.set(CaptureFailure::Changed);
             let cloned = unsafe { range.Clone()? };
             *self.result.borrow_mut() = Some((cloned, style, original));
             Ok(())
@@ -800,20 +915,23 @@ mod windows_exports {
                     .validate_output(&binding.original, &self.output)
                     .is_err()
                 || !polish_activation_matches(binding, &shared)
-                || (binding.polish_guard.is_some() && !polish_host_matches(binding))
+                || ((binding.polish_guard.is_some() || binding.root_owner.pid != binding.process)
+                    && !polish_host_matches(binding))
                 || focused_context_key(&manager) != Some(binding.key)
                 || unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetFocus() }
                     != binding.focus
             {
                 return Err(E_UNEXPECTED.into());
             }
-            application_scope(&binding.context, cookie, ScopePolicy::Ai)
-                .map_err(|_| Error::from(E_UNEXPECTED))?;
+            writing_scope(
+                &binding.context,
+                cookie,
+                writing_compatibility(&shared, binding.token)
+                    && !matches!(binding.task, crate::writing::Task::Draft { .. }),
+            )
+            .map_err(|_| Error::from(E_UNEXPECTED))?;
             unsafe {
-                if binding.context.GetStatus()?.dwStaticFlags
-                    & windows::Win32::UI::TextServices::TS_SD_READONLY
-                    != 0
-                {
+                if !writing_writable(binding.context.GetStatus()?) {
                     return Err(E_UNEXPECTED.into());
                 }
                 let (selection, style) = writing_selection(&binding.context, cookie)?;
@@ -827,7 +945,9 @@ mod windows_exports {
                     || writing_activation_valid(&shared, binding.token).is_none()
                     || focused_context_key(&manager) != Some(binding.key)
                     || windows::Win32::UI::Input::KeyboardAndMouse::GetFocus() != binding.focus
-                    || (binding.polish_guard.is_some() && !polish_host_matches(binding))
+                    || ((binding.polish_guard.is_some()
+                        || binding.root_owner.pid != binding.process)
+                        && !polish_host_matches(binding))
                 {
                     return Err(E_UNEXPECTED.into());
                 }
@@ -860,9 +980,7 @@ mod windows_exports {
         output: &str,
     ) -> std::result::Result<(), String> {
         use windows::Win32::UI::Input::KeyboardAndMouse::{GetFocus, SetFocus};
-        use windows::Win32::UI::WindowsAndMessaging::{
-            GetAncestor, GetForegroundWindow, IsWindow, SetForegroundWindow, GA_ROOT,
-        };
+        use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, SetForegroundWindow};
         let denied = || WRITING_TARGET_ERROR.to_string();
         if binding.used.replace(true)
             || binding.invalid.get()
@@ -878,19 +996,9 @@ mod windows_exports {
         let (manager, client) =
             writing_activation_valid(&shared, binding.token).ok_or_else(denied)?;
         unsafe {
-            let mut process = 0;
-            let mut root_process = 0;
-            let root_thread = GetWindowThreadProcessId(binding.root, Some(&mut root_process));
             if panel.is_invalid()
                 || GetForegroundWindow() != panel
-                || !IsWindow(binding.focus).as_bool()
-                || !IsWindow(binding.root).as_bool()
-                || GetAncestor(binding.focus, GA_ROOT) != binding.root
-                || root_thread != windows::Win32::System::Threading::GetCurrentThreadId()
-                || root_process != binding.process
-                || GetWindowThreadProcessId(binding.focus, Some(&mut process))
-                    != windows::Win32::System::Threading::GetCurrentThreadId()
-                || process != binding.process
+                || !writing_windows_match(&binding)
                 || !SetForegroundWindow(binding.root).as_bool()
             {
                 return Err(denied());
@@ -951,28 +1059,133 @@ mod windows_exports {
         valid
     }
 
-    fn polish_host_matches(binding: &WritingBinding) -> bool {
-        use windows::Win32::UI::Input::KeyboardAndMouse::GetFocus;
-        use windows::Win32::UI::WindowsAndMessaging::{
-            GetAncestor, GetForegroundWindow, IsWindow, GA_ROOT,
-        };
-        if binding.owner != std::thread::current().id() {
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    struct WindowOwner {
+        pid: u32,
+        tid: u32,
+    }
+
+    fn window_owner(hwnd: HWND) -> WindowOwner {
+        let mut pid = 0;
+        let tid = unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+        WindowOwner { pid, tid }
+    }
+
+    fn process_image(pid: u32) -> Option<std::path::PathBuf> {
+        use std::os::windows::ffi::OsStringExt;
+        use windows::Win32::System::Threading::*;
+        unsafe {
+            let mut buf = vec![0u16; 32768];
+            let mut size = buf.len() as u32;
+            let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+            let result = QueryFullProcessImageNameW(
+                handle,
+                PROCESS_NAME_WIN32,
+                windows::core::PWSTR(buf.as_mut_ptr()),
+                &mut size,
+            );
+            let _ = windows::Win32::Foundation::CloseHandle(handle);
+            result.ok()?;
+            Some(std::ffi::OsString::from_wide(&buf[..size as usize]).into())
+        }
+    }
+
+    fn window_class(hwnd: HWND) -> String {
+        let mut buf = [0u16; 128];
+        let n = unsafe { windows::Win32::UI::WindowsAndMessaging::GetClassNameW(hwnd, &mut buf) };
+        String::from_utf16_lossy(&buf[..n.max(0) as usize])
+    }
+
+    // WPS embeds a local document frame inside another wps.exe process.
+    // Only the decoration may cross that boundary. The document, its parent
+    // and its frame must all stay on the editor thread. Never query text here.
+    fn wps_frame(focus: HWND, root: HWND, editor: WindowOwner, shell: WindowOwner) -> bool {
+        use windows::Win32::UI::WindowsAndMessaging::*;
+        if editor.pid == shell.pid || editor.tid == 0 || shell.tid == 0 {
             return false;
         }
-        unsafe {
-            let thread = windows::Win32::System::Threading::GetCurrentThreadId();
-            let mut process = 0;
-            let mut root_process = 0;
-            IsWindow(binding.focus).as_bool()
-                && IsWindow(binding.root).as_bool()
-                && GetForegroundWindow() == binding.root
-                && GetFocus() == binding.focus
-                && GetAncestor(binding.focus, GA_ROOT) == binding.root
-                && GetWindowThreadProcessId(binding.focus, Some(&mut process)) == thread
-                && GetWindowThreadProcessId(binding.root, Some(&mut root_process)) == thread
-                && process == binding.process
-                && root_process == binding.process
+        let mut hwnd = focus;
+        for name in ["_WwG", "_WwB", "_WwF", "OpusApp"] {
+            if window_owner(hwnd) != editor || window_class(hwnd) != name {
+                return false;
+            }
+            hwnd = unsafe { GetAncestor(hwnd, GA_PARENT) };
         }
+        for _ in 0..8 {
+            if window_owner(hwnd) != shell || window_class(hwnd) != "OpusApp" {
+                return false;
+            }
+            if hwnd == root {
+                let Some(image) = process_image(editor.pid) else {
+                    return false;
+                };
+                return image
+                    .file_name()
+                    .is_some_and(|name| name.eq_ignore_ascii_case("wps.exe"))
+                    && process_image(shell.pid).as_ref() == Some(&image);
+            }
+            hwnd = unsafe { GetAncestor(hwnd, GA_PARENT) };
+        }
+        false
+    }
+
+    fn writing_windows_match(binding: &WritingBinding) -> bool {
+        use windows::Win32::System::Threading::{GetCurrentProcessId, GetCurrentThreadId};
+        use windows::Win32::UI::WindowsAndMessaging::*;
+        let editor = window_owner(binding.focus);
+        let shell = window_owner(binding.root);
+        unsafe {
+            editor.pid == binding.process
+                && editor.pid == GetCurrentProcessId()
+                && editor.tid == GetCurrentThreadId()
+                && shell == binding.root_owner
+                && IsWindow(binding.focus).as_bool()
+                && IsWindow(binding.root).as_bool()
+                && GetAncestor(binding.focus, GA_ROOT) == binding.root
+                && (editor == shell
+                    || (!matches!(binding.task, crate::writing::Task::Draft { .. })
+                        && wps_frame(binding.focus, binding.root, editor, shell)))
+        }
+    }
+
+    fn polish_host_matches(binding: &WritingBinding) -> bool {
+        use windows::Win32::UI::Input::KeyboardAndMouse::GetFocus;
+        use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+        binding.owner == std::thread::current().id()
+            && writing_windows_match(binding)
+            && unsafe { GetForegroundWindow() == binding.root && GetFocus() == binding.focus }
+    }
+
+    #[cfg(test)]
+    #[test]
+    #[ignore = "read-only check of an existing WPS text canvas, no document access"]
+    fn native_wps_frame_identity() {
+        use windows::Win32::UI::WindowsAndMessaging::*;
+        let focus = HWND(
+            std::env::var("FLOWER_WPS_CANVAS")
+                .unwrap()
+                .parse::<usize>()
+                .unwrap() as *mut _,
+        );
+        let root = unsafe { GetAncestor(focus, GA_ROOT) };
+        let editor = window_owner(focus);
+        let shell = window_owner(root);
+        assert_ne!(editor.pid, shell.pid);
+        assert_ne!(editor.tid, shell.tid);
+        assert!(wps_frame(focus, root, editor, shell));
+        assert!(!wps_frame(
+            unsafe { GetAncestor(focus, GA_PARENT) },
+            root,
+            editor,
+            shell
+        ));
+        assert!(!wps_frame(focus, root, shell, editor));
+        assert!(!wps_frame(
+            focus,
+            root,
+            editor,
+            WindowOwner { tid: 0, ..shell }
+        ));
     }
 
     fn polish_activation_matches(binding: &WritingBinding, shared: &SharedActivation) -> bool {
@@ -1175,11 +1388,13 @@ mod windows_exports {
         let task = crate::writing::Task::Polish {
             style: options.style,
         };
+        let failure = Rc::new(Cell::new(CaptureFailure::Session));
         let session: ITfEditSession = WritingCapture {
+            compatible: writing_compatibility(shared, token),
             context: context.clone(),
             task,
             result: Rc::clone(&result),
-            too_long: Rc::new(Cell::new(false)),
+            failure: Rc::clone(&failure),
         }
         .into();
         let captured =
@@ -1190,7 +1405,7 @@ mod windows_exports {
                 && !text.trim().is_empty()
                 && text.chars().count() <= 500
         }) else {
-            writing_notice("请在可编辑的安全输入框中选择 1–500 字；当前选区不可润色。");
+            failure.get().notice(&captured);
             return;
         };
         let mut process = 0;
@@ -1209,6 +1424,7 @@ mod windows_exports {
             focus,
             root,
             process,
+            root_owner: window_owner(root),
             invalid,
             used: Cell::new(false),
             polish_guard: Some(guard),
@@ -1354,7 +1570,6 @@ mod windows_exports {
             drop(panel);
         }
         let result = Rc::new(RefCell::new(None));
-        let too_long = Rc::new(Cell::new(false));
         let Some((manager, _)) = writing_activation_valid(shared, token) else {
             return;
         };
@@ -1364,11 +1579,13 @@ mod windows_exports {
         if original_key.is_none() || focused_context_key(&manager) != original_key {
             return;
         }
+        let failure = Rc::new(Cell::new(CaptureFailure::Session));
         let session: ITfEditSession = WritingCapture {
+            compatible: writing_compatibility(shared, token),
             context: context.clone(),
             task,
             result: Rc::clone(&result),
-            too_long: Rc::clone(&too_long),
+            failure: Rc::clone(&failure),
         }
         .into();
         let invalid = Rc::new(Cell::new(false));
@@ -1417,6 +1634,7 @@ mod windows_exports {
                                 focus,
                                 root,
                                 process,
+                                root_owner: window_owner(root),
                                 invalid,
                                 used: Cell::new(false),
                                 polish_guard: None,
@@ -1436,14 +1654,11 @@ mod windows_exports {
                 }
             }
         }
-        if too_long.get() {
-            writing_notice("所选文字超过 500 字或无法安全读取，请缩短选区。");
-        }
         if matches!(task, crate::writing::Task::Expand { .. })
             && (apply.is_none()
                 || !matches!(&source, PanelSource::Selection(text) if !text.trim().is_empty()))
         {
-            writing_notice("请在可编辑的安全输入框中选择 1–500 字；当前选区无法扩写。");
+            failure.get().notice(&captured);
             return;
         }
         if writing_activation_valid(shared, token).is_none() {
@@ -1472,58 +1687,15 @@ mod windows_exports {
         }
     }
 
-    /// Owns both the worker and its DLL lifetime. Cancellation cannot interrupt
-    /// an ACL syscall; drop waits for the bounded local validator to return.
+    // A validated gear click carries no document data. Run both the local
+    // path check and launch here, independent of TSF focus and idle delivery.
     struct SettingsLaunchWorker {
-        cancel: Arc<std::sync::atomic::AtomicBool>,
-        result: std::sync::mpsc::Receiver<std::result::Result<std::path::PathBuf, AiStatus>>,
-        thread: Option<std::thread::JoinHandle<()>>,
-        epoch: u64,
-        generation: u64,
-        context: Option<ContextKey>,
+        thread: Option<std::thread::JoinHandle<std::result::Result<(), AiStatus>>>,
         _registration: ObjectRegistration,
-    }
-
-    impl SettingsLaunchWorker {
-        fn start(
-            epoch: u64,
-            generation: u64,
-            context: Option<ContextKey>,
-            validate: impl FnOnce() -> std::result::Result<std::path::PathBuf, AiStatus>
-                + Send
-                + 'static,
-        ) -> std::io::Result<Self> {
-            let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
-            let cancelled = Arc::clone(&cancel);
-            let (sender, result) = std::sync::mpsc::channel();
-            let registration = ObjectRegistration::new();
-            let thread = std::thread::Builder::new()
-                .name("flower-settings-check".into())
-                .spawn(move || {
-                    if cancelled.load(std::sync::atomic::Ordering::Acquire) {
-                        return;
-                    }
-                    let result = validate();
-                    if !cancelled.load(std::sync::atomic::Ordering::Acquire) {
-                        let _ = sender.send(result);
-                    }
-                })?;
-            Ok(Self {
-                cancel,
-                result,
-                thread: Some(thread),
-                epoch,
-                generation,
-                context,
-                _registration: registration,
-            })
-        }
     }
 
     impl Drop for SettingsLaunchWorker {
         fn drop(&mut self) {
-            self.cancel
-                .store(true, std::sync::atomic::Ordering::Release);
             if let Some(thread) = self.thread.take() {
                 let _ = thread.join();
             }
@@ -1532,18 +1704,31 @@ mod windows_exports {
 
     fn queue_settings_check(
         active: &mut Activation,
-        context: ContextKey,
-        validate: impl FnOnce() -> std::result::Result<std::path::PathBuf, AiStatus> + Send + 'static,
+        launch: impl FnOnce() -> std::result::Result<(), AiStatus> + Send + 'static,
     ) -> std::io::Result<()> {
         if active.settings_worker.is_none() {
-            active.settings_worker = Some(SettingsLaunchWorker::start(
-                active.focus_epoch,
-                active.context_generation.get(),
-                Some(context),
-                validate,
-            )?);
+            let registration = ObjectRegistration::new();
+            let thread = std::thread::Builder::new()
+                .name("flower-settings-launch".into())
+                .spawn(launch)?;
+            active.settings_worker = Some(SettingsLaunchWorker {
+                thread: Some(thread),
+                _registration: registration,
+            });
         }
         Ok(())
+    }
+
+    fn launch_desktop_settings() -> std::result::Result<(), AiStatus> {
+        use std::os::windows::process::CommandExt;
+        let helper = protected_settings_helper()?;
+        let directory = helper.parent().ok_or(AiStatus::UnsupportedPath)?;
+        std::process::Command::new(&helper)
+            .current_dir(directory)
+            .creation_flags(0x08000000) // CREATE_NO_WINDOW; exact helper, no arguments.
+            .spawn()
+            .map(|_| ())
+            .map_err(|_| AiStatus::ClientFailed)
     }
 
     fn settings_launch_error(reason: AiStatus) {
@@ -1610,43 +1795,15 @@ mod windows_exports {
             Ok(())
         }
 
-        fn poll(&self) {
+        fn failed(&self) -> bool {
             let Some(operation) = self.0.take() else {
-                return;
+                return false;
             };
             if operation.Status().ok() == Some(windows::Foundation::AsyncStatus::Started) {
                 self.0.replace(Some(operation));
-            } else if !operation.GetResults().unwrap_or(false) {
-                settings_launch_error(AiStatus::ClientFailed);
+                return false;
             }
-        }
-    }
-
-    fn settings_idle(shared: &SharedActivation, token: ActivationToken, owner: ThreadId) {
-        settings_idle_with(shared, token, owner, |result| {
-            use std::os::windows::process::CommandExt;
-            if let Err(reason) = result.and_then(|helper| {
-                let directory = helper.parent().ok_or(AiStatus::UnsupportedPath)?;
-                std::process::Command::new(&helper)
-                    .current_dir(directory)
-                    .creation_flags(0x08000000) // CREATE_NO_WINDOW; exact helper, no arguments.
-                    .spawn()
-                    .map(|_| ())
-                    .map_err(|_| AiStatus::ClientFailed)
-            }) {
-                settings_launch_error(reason);
-            }
-        });
-    }
-
-    fn settings_idle_with(
-        shared: &SharedActivation,
-        token: ActivationToken,
-        owner: ThreadId,
-        publish: impl FnOnce(std::result::Result<std::path::PathBuf, AiStatus>),
-    ) {
-        if let Some(result) = poll_settings_result(shared, token, owner) {
-            publish(result);
+            !operation.GetResults().unwrap_or(false)
         }
     }
 
@@ -1654,50 +1811,27 @@ mod windows_exports {
         shared: &SharedActivation,
         token: ActivationToken,
         owner: ThreadId,
-    ) -> Option<std::result::Result<std::path::PathBuf, AiStatus>> {
+    ) -> Option<std::result::Result<(), AiStatus>> {
         if std::thread::current().id() != owner {
             return None;
         }
-        let manager = shared.try_borrow().ok().and_then(|s| {
-            s.as_ref()
-                .filter(|a| a.token == token)
-                .map(|a| a.thread_manager.clone())
-        });
-        let manager = manager?;
-        let focused = focused_context_key(&manager);
-        let completed = {
-            let mut state = shared.try_borrow_mut().ok()?;
-            let active = state.as_mut().filter(|a| a.token == token)?;
-            let worker = active.settings_worker.as_ref()?;
-            let valid = active.foreground
-                && !active.processing
-                && !worker.cancel.load(std::sync::atomic::Ordering::Acquire)
-                && worker.epoch == active.focus_epoch
-                && worker.generation == active.context_generation.get()
-                && focused.is_some()
-                && focused == worker.context;
-            if !valid {
-                worker
-                    .cancel
-                    .store(true, std::sync::atomic::Ordering::Release);
-            }
-            // Receiving may precede thread exit. Never join until is_finished:
-            // polling on the TSF owner remains nonblocking.
-            if !worker.thread.as_ref().is_some_and(|t| t.is_finished()) {
-                return None;
-            }
-            let result = worker
-                .result
-                .try_recv()
-                .unwrap_or(Err(AiStatus::ClientFailed));
-            let worker = active.settings_worker.take();
-            drop(worker);
-            valid.then_some(result)
-        };
-        if !ui_allows(shared, token) {
+        let mut state = shared.try_borrow_mut().ok()?;
+        let active = state
+            .as_mut()
+            .filter(|a| a.token == token && a.owner_thread == owner)?;
+        if !active
+            .settings_worker
+            .as_ref()?
+            .thread
+            .as_ref()?
+            .is_finished()
+        {
             return None;
         }
-        completed
+        let thread = active.settings_worker.as_mut()?.thread.take()?;
+        let result = thread.join().unwrap_or(Err(AiStatus::ClientFailed));
+        active.settings_worker = None;
+        Some(result)
     }
 
     type AiStartupResult = std::result::Result<Box<dyn AiTransport + Send>, AiStatus>;
@@ -2307,7 +2441,6 @@ mod windows_exports {
 
     /// Timer callback only queues read sessions. It never writes host text.
     fn ai_idle(shared: &SharedActivation, token: ActivationToken, owner: ThreadId) {
-        settings_idle(shared, token, owner);
         poll_ai_startup(shared, token, owner);
         if std::thread::current().id() != owner {
             return;
@@ -3236,6 +3369,129 @@ mod windows_exports {
     #[cfg(test)]
     fn scope_allows_learning(context: &ITfContext, cookie: u32) -> bool {
         check_scope(context, cookie, ScopePolicy::Learning).is_ok()
+    }
+
+    fn writing_compatibility(shared: &SharedActivation, token: ActivationToken) -> bool {
+        shared.try_borrow().is_ok_and(|s| {
+            s.as_ref()
+                .is_some_and(|a| a.token == token && a.settings.ai_undeclared_scope_compatibility)
+        })
+    }
+
+    fn host_name() -> String {
+        std::env::current_exe()
+            .ok()
+            .and_then(|p| p.file_name()?.to_str().map(str::to_ascii_lowercase))
+            .unwrap_or_default()
+    }
+
+    fn is_word_canvas(host: &str, classes: [&str; 4]) -> bool {
+        matches!(host, "wps.exe" | "winword.exe") && classes == ["_WwG", "_WwB", "_WwF", "OpusApp"]
+    }
+
+    fn office_document_window(context: &ITfContext) -> bool {
+        use windows::Win32::UI::{Input::KeyboardAndMouse::GetFocus, WindowsAndMessaging::*};
+        unsafe {
+            let view = || context.GetActiveView().and_then(|v| v.GetWnd()).ok();
+            let Some(window) = view() else { return false };
+            let focus = GetFocus();
+            let class = window_class;
+            let canvas = || {
+                let parent = GetAncestor(focus, GA_PARENT);
+                let frame = GetAncestor(parent, GA_PARENT);
+                let root = GetAncestor(focus, GA_ROOT);
+                IsWindowVisible(focus).as_bool()
+                    && root == GetForegroundWindow()
+                    && GetFocus() == focus
+                    && is_word_canvas(
+                        &host_name(),
+                        [&class(focus), &class(parent), &class(frame), &class(root)],
+                    )
+            };
+            if !canvas() {
+                return false;
+            }
+            let root = GetAncestor(focus, GA_ROOT);
+            let editor = window_owner(focus);
+            let shell = window_owner(root);
+            if editor != shell && !wps_frame(focus, root, editor, shell) {
+                return false;
+            }
+            // A WPS view can identify its outer OpusApp. Only accept that
+            // exact ancestor, and run the style checks on the local canvas.
+            if editor != shell && window_owner(window) == shell && IsChild(window, focus).as_bool()
+            {
+                checked_edit_window(focus, || (view() == Some(window)).then_some(focus), true)
+                    && canvas()
+                    && wps_frame(focus, root, editor, shell)
+            } else {
+                checked_edit_window(window, view, true) && canvas()
+            }
+        }
+    }
+
+    // Explicit writing shortcuts only. Do not inherit the general custom-window
+    // exception used by offline correction, even if that setting is enabled.
+    fn writing_scope(
+        context: &ITfContext,
+        cookie: u32,
+        compatible: bool,
+    ) -> std::result::Result<(), ScopeBlockReason> {
+        let result = application_scope(context, cookie, ScopePolicy::Ai);
+        writing_scope_decision(result, compatible, || {
+            native_edit_scope(context) || office_document_window(context)
+        })
+    }
+
+    fn writing_scope_decision(
+        result: std::result::Result<(), ScopeBlockReason>,
+        compatible: bool,
+        verified: impl FnOnce() -> bool,
+    ) -> std::result::Result<(), ScopeBlockReason> {
+        if compatible
+            && matches!(
+                result,
+                Err(ScopeBlockReason::Undeclared | ScopeBlockReason::Empty)
+            )
+            && verified()
+        {
+            return Ok(());
+        }
+        result
+    }
+
+    #[test]
+    fn writing_compatibility_only_accepts_verified_undeclared_editors() {
+        use ScopeBlockReason::*;
+        for reason in [Undeclared, Empty] {
+            assert!(writing_scope_decision(Err(reason), true, || true).is_ok());
+            assert!(writing_scope_decision(Err(reason), true, || false).is_err());
+            assert!(writing_scope_decision(Err(reason), false, || panic!()).is_err());
+        }
+        for reason in [
+            Sensitive,
+            Unsupported,
+            Selection,
+            Property,
+            Value,
+            Read,
+            InvalidValue,
+            InvalidList,
+            Interface,
+        ] {
+            assert!(writing_scope_decision(Err(reason), true, || panic!()).is_err());
+        }
+    }
+    #[test]
+    fn word_canvas_excludes_dialogs_and_unrelated_hosts() {
+        let canvas = ["_WwG", "_WwB", "_WwF", "OpusApp"];
+        assert!(is_word_canvas("wps.exe", canvas));
+        assert!(!is_word_canvas("other.exe", canvas));
+        for i in 0..4 {
+            let mut dialog = canvas;
+            dialog[i] = "Qt5QWindowIcon";
+            assert!(!is_word_canvas("wps.exe", dialog));
+        }
     }
 
     fn check_scope(
@@ -5102,14 +5358,22 @@ mod windows_exports {
             // Focusing a settings control must not start a model broker.
             let ai_unavailable = AiStatus::Waiting;
             let ai = None;
-            let uri_launch = in_app_container().then(|| Rc::new(SettingsUriLaunch::default()));
+            let packaged = in_app_container();
+            let uri_launch = Rc::new(SettingsUriLaunch::default());
             {
                 let uri_launch = uri_launch.clone();
                 let weak = Rc::downgrade(&self.get_impl().activation);
                 let sink: Rc<dyn Fn()> = Rc::new(move || {
                     if let Some(shared) = weak.upgrade() {
-                        if let Some(launch) = &uri_launch {
-                            launch.poll();
+                        if uri_launch.failed() {
+                            settings_launch_error(AiStatus::ClientFailed);
+                        }
+                        if let Some(Err(reason)) =
+                            poll_settings_result(&shared, token, owner_thread)
+                        {
+                            if uri_launch.start().is_err() {
+                                settings_launch_error(reason);
+                            }
                         }
                         ai_idle(&shared, token, owner_thread);
                     }
@@ -5139,43 +5403,21 @@ mod windows_exports {
                 if std::thread::current().id() != owner_thread || !ui_allows(&shared, token) {
                     return;
                 }
-                let allowed = shared.try_borrow().ok().is_some_and(|state| {
-                    state.as_ref().is_some_and(|active| {
-                        active.token == token && active.foreground && !active.processing
-                    })
-                });
-                if !allowed {
-                    return;
-                }
-                let manager = shared
-                    .try_borrow()
-                    .ok()
-                    .and_then(|s| s.as_ref().map(|a| a.thread_manager.clone()));
-                let Some(manager) = manager else { return };
-                let context = focused_context_key(&manager);
-                if context.is_none() {
-                    return;
-                }
-                if let Some(launch) = &uri_launch {
-                    if ui_allows(&shared, token) && launch.start().is_err() {
-                        settings_launch_error(AiStatus::ClientFailed);
+                // Retain the activation and UI gate at hit time. A setting
+                // request never needs a document, edit cookie or AI broker.
+                if !packaged {
+                    let queued = shared.try_borrow_mut().ok().and_then(|mut state| {
+                        let active = state
+                            .as_mut()
+                            .filter(|a| a.token == token && a.owner_thread == owner_thread)?;
+                        Some(queue_settings_check(active, launch_desktop_settings))
+                    });
+                    match queued {
+                        Some(Ok(())) | None => return,
+                        Some(Err(_)) => (),
                     }
-                    return;
                 }
-                let failed = {
-                    let Ok(mut state) = shared.try_borrow_mut() else {
-                        return;
-                    };
-                    let Some(active) = state
-                        .as_mut()
-                        .filter(|a| a.token == token && a.foreground && !a.processing)
-                    else {
-                        return;
-                    };
-                    queue_settings_check(active, context.unwrap(), protected_settings_helper)
-                        .is_err()
-                };
-                if failed {
+                if uri_launch.start().is_err() {
                     settings_launch_error(AiStatus::ClientFailed);
                 }
             });
@@ -7159,11 +7401,13 @@ mod windows_exports {
             task: crate::writing::Task,
         ) -> Option<CapturedWritingRange> {
             let result = Rc::new(RefCell::new(None));
+            let failure = Rc::new(Cell::new(CaptureFailure::Session));
             let session: ITfEditSession = WritingCapture {
+                compatible: true,
                 context: host.context.clone(),
                 task,
                 result: Rc::clone(&result),
-                too_long: Rc::new(Cell::new(false)),
+                failure: Rc::clone(&failure),
             }
             .into();
             let _ = unsafe {
@@ -7273,18 +7517,18 @@ mod windows_exports {
             let range = writing_fixture_capture(&host, crate::writing::Task::draft())
                 .unwrap()
                 .0;
-            for (fetched, failed, has_range, allowed) in [
-                (0, false, false, false),
-                (1, false, true, true),
-                (2, false, true, false),
-                (3, false, true, false),
-                (1, true, true, false),
-                (1, false, false, false),
+            for (fetched, failed, populated, allowed) in [
+                (0, false, 0, false),
+                (1, false, 1, true),
+                (1, false, 2, false), // contradictory reply, reject both ranges
+                (2, false, 2, false),
+                (3, false, 2, false),
+                (1, true, 1, false),
+                (1, false, 0, false),
             ] {
                 let mut selections = [TF_SELECTION::default(), TF_SELECTION::default()];
-                if has_range {
-                    selections[0].range = std::mem::ManuallyDrop::new(Some(range.clone()));
-                    selections[1].range = std::mem::ManuallyDrop::new(Some(range.clone()));
+                for selection in selections.iter_mut().take(populated) {
+                    selection.range = std::mem::ManuallyDrop::new(Some(range.clone()));
                 }
                 let result = single_writing_selection(
                     selections,
@@ -7494,7 +7738,7 @@ mod windows_exports {
 
         #[test]
         #[ignore = "isolated Store and owned TSF; FLOWER_CONSENT_TEST_DIR required"]
-        fn native_polish_ctrl_space_private_and_empty_read_no_body() {
+        fn native_polish_default_private_and_empty_read_no_body() {
             unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }
                 .ok()
                 .unwrap();
@@ -7509,12 +7753,6 @@ mod windows_exports {
                 .into();
                 let host = NativeDocument::with_owner(Some(&owner)).unwrap();
                 let (service, shared) = basic_service(&host);
-                shared
-                    .borrow_mut()
-                    .as_mut()
-                    .unwrap()
-                    .settings
-                    .writing_shortcuts = legacy_writing_shortcuts();
                 let sink: ITfKeyEventSink = service.cast().unwrap();
                 writing_fixture_edit(&host, Some("合成选区"), !empty);
                 let store = writing_settings_store().unwrap();
@@ -7526,18 +7764,22 @@ mod windows_exports {
                 ));
                 WRITING_CAPTURE_CALLS.with(|c| c.set(0));
                 WRITING_BODY_READS.with(|c| c.set(0));
-                let _keys = LocalKeyboard::set(Modifiers::CONTROL);
+                let _keys = LocalKeyboard::set(Modifiers::CONTROL.with_shift());
                 assert!(
-                    unsafe { sink.OnTestKeyDown(&host.context, WPARAM(0x20), LPARAM(1)) }
+                    unsafe { sink.OnTestKeyDown(&host.context, WPARAM(0x32), LPARAM(1)) }
                         .unwrap()
                         .as_bool()
                 );
                 WRITING_CAPTURE_CALLS.with(|c| assert_eq!(c.get(), 0));
                 assert!(
-                    unsafe { sink.OnKeyDown(&host.context, WPARAM(0x20), LPARAM(1)) }
+                    unsafe { sink.OnKeyDown(&host.context, WPARAM(0x32), LPARAM(1)) }
                         .unwrap()
                         .as_bool()
                 );
+                WRITING_NOTICES.with(|notices| {
+                    let text = notices.borrow().last().unwrap().clone();
+                    assert!(text.contains(if empty { "1–500" } else { "S10" }), "{text}");
+                });
                 // One read-only edit session is needed to check scope/selection;
                 // neither private nor empty selection may reach GetText.
                 WRITING_CAPTURE_CALLS.with(|c| assert_eq!(c.get(), 1));
@@ -7744,12 +7986,15 @@ mod windows_exports {
                 .ok()
                 .unwrap();
             let _apartment = Apartment;
-            for (scope, selected, online) in [
-                (Some(0), true, true),
-                (None, true, true),
-                (Some(31), true, true),
-                (Some(0), false, true),
-                (Some(0), true, false),
+            // The fixture owns a real Edit control. With compatibility on,
+            // an absent scope is allowed only on that verified native view.
+            for (scope, selected, online, compatible, allowed) in [
+                (Some(0), true, true, false, true),
+                (None, true, true, false, false),
+                (None, true, true, true, true),
+                (Some(31), true, true, true, false),
+                (Some(0), false, true, true, false),
+                (Some(0), true, false, true, false),
             ] {
                 let value = scope
                     .map(|value| {
@@ -7773,6 +8018,7 @@ mod windows_exports {
                     let mut state = shared.borrow_mut();
                     let active = state.as_mut().unwrap();
                     active.settings.online_ai_enabled = online;
+                    active.settings.ai_undeclared_scope_compatibility = compatible;
                     // Expansion is independently confirmed, not Polish opt-in.
                     active.settings.online_polish.enabled = false;
                     active.settings.model_api.active_id = None;
@@ -7799,10 +8045,13 @@ mod windows_exports {
                         .as_bool()
                 );
                 writing_pump_owned_messages();
-                let allowed = scope == Some(0) && selected && online;
                 let panel = WRITING_PANELS
                     .with(|panels| panels.borrow().get(&token).map(|p| p.window.hwnd()));
-                assert_eq!(panel.is_some(), allowed);
+                assert_eq!(
+                    panel.is_some(),
+                    allowed,
+                    "{scope:?}, selected={selected}, online={online}, compatible={compatible}"
+                );
                 if !allowed {
                     WRITING_BODY_READS.with(|c| assert_eq!(c.get(), 0));
                     assert_eq!(read_document(&host, None), "原文🙂");
@@ -7887,6 +8136,7 @@ mod windows_exports {
                     focus: unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetFocus() },
                     root: Default::default(),
                     process: 0,
+                    root_owner: WindowOwner::default(),
                     invalid,
                     used: Cell::new(false),
                     polish_guard: None,
@@ -7951,6 +8201,7 @@ mod windows_exports {
                     focus: unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetFocus() },
                     root: Default::default(),
                     process: 0,
+                    root_owner: WindowOwner::default(),
                     invalid,
                     used: Cell::new(false),
                     polish_guard: None,
@@ -8533,6 +8784,8 @@ mod windows_exports {
         impl ITfEditSession_Impl for CompatScopeSession_Impl {
             fn DoEditSession(&self, cookie: u32) -> Result<()> {
                 assert!(native_edit_scope(&self.context));
+                assert_eq!(writing_scope(&self.context, cookie, true), self.expected);
+                assert!(writing_scope(&self.context, cookie, false).is_err());
                 assert_eq!(
                     check_scope(&self.context, cookie, ScopePolicy::Ai),
                     self.expected
@@ -11545,7 +11798,7 @@ mod windows_exports {
         }
 
         #[test]
-        fn native_settings_worker_delay_coalesce_cancel_and_ai_off() {
+        fn native_settings_worker_delay_coalesce_refocus_and_ai_off() {
             unsafe {
                 CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap();
             }
@@ -11563,26 +11816,20 @@ mod windows_exports {
                 active.settings.ai_correction_enabled = false;
                 (active.token, active.owner_thread)
             };
-            for cancel in [false, true] {
+            for refocus in [false, true] {
                 let (release, blocked) = std::sync::mpsc::channel();
                 let (entered, started) = std::sync::mpsc::channel();
                 let started_at = Instant::now();
-                queue_settings_check(
-                    shared.borrow_mut().as_mut().unwrap(),
-                    context_key(&host.context),
-                    move || {
-                        entered.send(()).unwrap();
-                        blocked.recv_timeout(Duration::from_secs(2)).unwrap();
-                        Ok(std::path::PathBuf::from("fixture-never-executed.exe"))
-                    },
-                )
+                queue_settings_check(shared.borrow_mut().as_mut().unwrap(), move || {
+                    entered.send(()).unwrap();
+                    blocked.recv_timeout(Duration::from_secs(2)).unwrap();
+                    Ok(())
+                })
                 .unwrap();
                 started.recv_timeout(Duration::from_secs(2)).unwrap();
-                queue_settings_check(
-                    shared.borrow_mut().as_mut().unwrap(),
-                    context_key(&host.context),
-                    || panic!("duplicate click must coalesce"),
-                )
+                queue_settings_check(shared.borrow_mut().as_mut().unwrap(), || {
+                    panic!("duplicate click must coalesce")
+                })
                 .unwrap();
                 assert!(poll_settings_result(&shared, token, owner).is_none());
                 println!(
@@ -11590,7 +11837,7 @@ mod windows_exports {
                     started_at.elapsed()
                 );
                 assert!(started_at.elapsed() < Duration::from_millis(500));
-                if cancel {
+                if refocus {
                     shared.borrow_mut().as_mut().unwrap().focus_epoch += 1;
                 }
                 release.send(()).unwrap();
@@ -11601,11 +11848,11 @@ mod windows_exports {
                     assert!(Instant::now() < deadline);
                     std::thread::yield_now();
                 }
-                assert_eq!(result.is_some(), !cancel);
+                assert_eq!(result, Some(Ok(())));
                 assert!(shared.borrow().as_ref().unwrap().ai.is_none());
             }
             // Real 50ms popup timer, AI disabled, with a fake owner publisher.
-            // No fixture path is ever passed to Command::spawn.
+            // Use a simulated launch, without executing an external program.
             let published = Rc::new(RefCell::new(Vec::new()));
             let mut popup = CandidatePopupWindow::new().unwrap();
             let weak = Rc::downgrade(&shared);
@@ -11613,26 +11860,22 @@ mod windows_exports {
             popup
                 .set_idle_sink(Some(Rc::new(move || {
                     if let Some(shared) = weak.upgrade() {
-                        settings_idle_with(&shared, token, owner, |result| {
+                        if let Some(result) = poll_settings_result(&shared, token, owner) {
                             results.borrow_mut().push(result);
-                        });
+                        }
                     }
                 })))
                 .unwrap();
             for fail in [false, true] {
                 let before = Instant::now();
-                queue_settings_check(
-                    shared.borrow_mut().as_mut().unwrap(),
-                    context_key(&host.context),
-                    move || {
-                        std::thread::sleep(Duration::from_millis(120));
-                        if fail {
-                            Err(AiStatus::UnsafeDirectory)
-                        } else {
-                            Ok(std::path::PathBuf::from("fixture-never-executed.exe"))
-                        }
-                    },
-                )
+                queue_settings_check(shared.borrow_mut().as_mut().unwrap(), move || {
+                    std::thread::sleep(Duration::from_millis(120));
+                    if fail {
+                        Err(AiStatus::UnsafeDirectory)
+                    } else {
+                        Ok(())
+                    }
+                })
                 .unwrap();
                 println!(
                     "settings fixture queue (120ms validator): {:?}",
@@ -11665,16 +11908,12 @@ mod windows_exports {
             let (entered, started) = std::sync::mpsc::channel();
             let (release, blocked) = std::sync::mpsc::channel();
             let (finished, done) = std::sync::mpsc::channel();
-            queue_settings_check(
-                shared.borrow_mut().as_mut().unwrap(),
-                context_key(&host.context),
-                move || {
-                    entered.send(()).unwrap();
-                    blocked.recv_timeout(Duration::from_secs(2)).unwrap();
-                    finished.send(()).unwrap();
-                    Err(AiStatus::UnsafeDirectory)
-                },
-            )
+            queue_settings_check(shared.borrow_mut().as_mut().unwrap(), move || {
+                entered.send(()).unwrap();
+                blocked.recv_timeout(Duration::from_secs(2)).unwrap();
+                finished.send(()).unwrap();
+                Err(AiStatus::UnsafeDirectory)
+            })
             .unwrap();
             started.recv_timeout(Duration::from_secs(2)).unwrap();
             let releaser = std::thread::spawn(move || {

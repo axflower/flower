@@ -187,6 +187,7 @@ mod windows_impl {
     const CORNER_DIAMETER: i32 = 10;
     const BOTTOM_MARGIN: i32 = 4;
     const WM_FLOWER_DISPATCH_ACTION: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 1;
+    #[cfg(test)]
     const WM_FLOWER_SETTINGS: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 2;
     const AI_IDLE_TIMER: usize = 0x4641;
 
@@ -513,6 +514,8 @@ mod windows_impl {
         candidates: CandidatePopupLayout,
     }
 
+    type AppearanceSource = fn() -> Option<(Theme, Skin)>;
+
     struct PopupState {
         presented: Option<PresentedCandidates>,
         scroll_offset: Option<i32>,
@@ -521,12 +524,11 @@ mod windows_impl {
         last_caret: Option<PopupRect>,
         dpi: u32,
         appearance: Appearance,
-        appearance_source: Option<fn() -> Option<(Theme, Skin)>>,
+        appearance_source: Option<AppearanceSource>,
         appearance_ticks: u8,
         pending_actions: VecDeque<CandidatePopupAction>,
         action_sink: Option<PopupActionSink>,
         settings_sink: Option<Rc<dyn Fn()>>,
-        pending_settings: Option<(PopupPoint, CandidatePopupSnapshot)>,
         idle_sink: Option<Rc<dyn Fn()>>,
     }
 
@@ -698,7 +700,6 @@ mod windows_impl {
                 pending_actions: VecDeque::new(),
                 action_sink: None,
                 settings_sink: None,
-                pending_settings: None,
                 idle_sink: None,
             }));
             let hwnd = Self::create_hwnd(instance, &state, HWND::default())?;
@@ -824,7 +825,6 @@ mod windows_impl {
                 .try_borrow_mut()
                 .map_err(|_| state_busy_error())?;
             state.settings_sink = sink;
-            state.pending_settings = None;
             Ok(())
         }
 
@@ -846,7 +846,6 @@ mod windows_impl {
             state.action_sink = sink;
             if state.action_sink.is_none() {
                 state.pending_actions.clear();
-                state.pending_settings = None;
             }
             Ok(())
         }
@@ -858,7 +857,6 @@ mod windows_impl {
             };
             if let Ok(mut state) = state.try_borrow_mut() {
                 state.pending_actions.clear();
-                state.pending_settings = None;
             }
         }
 
@@ -1006,7 +1004,6 @@ mod windows_impl {
             state.snapshot = Some(snapshot.clone());
             state.presented = None;
             state.pending_actions.clear();
-            state.pending_settings = None;
             Ok(())
         }
 
@@ -1262,7 +1259,6 @@ mod windows_impl {
                     .try_borrow_mut()
                     .map_err(|_| state_busy_error())?;
                 state.pending_actions.clear();
-                state.pending_settings = None;
                 state.presented = None;
             }
             let native_caret = RECT {
@@ -1437,7 +1433,6 @@ mod windows_impl {
             };
             if let Ok(mut state) = state.try_borrow_mut() {
                 state.pending_actions.clear();
-                state.pending_settings = None;
                 state.presented = None;
             }
             if self.window_is_owned() {
@@ -1750,49 +1745,16 @@ mod windows_impl {
             WM_LBUTTONUP => {
                 let point = point_from_lparam(lparam);
                 if settings_at(hwnd, point) {
-                    let queued = unsafe { popup_state_pointer(hwnd).as_ref() }
-                        .and_then(|s| s.try_borrow_mut().ok())
-                        .map(|mut s| {
-                            s.pending_settings =
-                                s.snapshot.clone().map(|snapshot| (point, snapshot));
-                        })
-                        .is_some();
-                    if queued
-                        && unsafe {
-                            PostMessageW(
-                                hwnd,
-                                WM_FLOWER_SETTINGS,
-                                WPARAM::default(),
-                                LPARAM::default(),
-                            )
-                        }
-                        .is_err()
-                    {
-                        if let Some(s) = unsafe { popup_state_pointer(hwnd).as_ref() } {
-                            if let Ok(mut s) = s.try_borrow_mut() {
-                                s.pending_settings = None;
-                            }
-                        }
+                    // The painted hit is authoritative. A TSF refresh can discard
+                    // the frame before a posted message is delivered by WPS.
+                    let sink = unsafe { popup_state_pointer(hwnd).as_ref() }
+                        .and_then(|s| s.try_borrow().ok())
+                        .and_then(|s| s.settings_sink.clone());
+                    if let Some(sink) = sink {
+                        sink(); // No popup borrow across reentrant host calls.
                     }
                 } else if let Some(action) = popup_action_at(hwnd, point) {
                     let _ = queue_popup_action(hwnd, action);
-                }
-                LRESULT(0)
-            }
-            WM_FLOWER_SETTINGS => {
-                let pending = unsafe { popup_state_pointer(hwnd).as_ref() }
-                    .and_then(|s| s.try_borrow_mut().ok())
-                    .and_then(|mut s| s.pending_settings.take());
-                if let Some((point, snapshot)) = pending {
-                    if settings_at(hwnd, point) {
-                        let sink = unsafe { popup_state_pointer(hwnd).as_ref() }
-                            .and_then(|s| s.try_borrow().ok())
-                            .filter(|s| s.snapshot.as_ref() == Some(&snapshot))
-                            .and_then(|s| s.settings_sink.clone());
-                        if let Some(sink) = sink {
-                            sink();
-                        }
-                    }
                 }
                 LRESULT(0)
             }
@@ -1903,7 +1865,6 @@ mod windows_impl {
                 if let Some(state) = unsafe { popup_state_pointer(hwnd).as_ref() } {
                     if let Ok(mut state) = state.try_borrow_mut() {
                         state.pending_actions.clear();
-                        state.pending_settings = None;
                         state.presented = None;
                         // Callback ownership follows the Rust popup, not this
                         // HWND. A host closing its owned windows may destroy
@@ -2347,7 +2308,6 @@ mod windows_impl {
         if let Some(state) = unsafe { popup_state_pointer(hwnd).as_ref() } {
             if let Ok(mut state) = state.try_borrow_mut() {
                 state.presented = None;
-                state.pending_settings = None;
             }
         }
     }
@@ -3439,7 +3399,7 @@ mod windows_impl {
         }
 
         #[test]
-        fn settings_button_native_deferred_callback_and_stale_frames() {
+        fn settings_button_native_immediate_callback_and_stale_frames() {
             use std::cell::Cell;
             use windows::Win32::UI::WindowsAndMessaging::SendMessageW;
             let mut popup = CandidatePopupWindow::new().unwrap();
@@ -3447,8 +3407,14 @@ mod windows_impl {
             popup.update(&snapshot).unwrap();
             let calls = Rc::new(Cell::new(0));
             let seen = calls.clone();
+            let hwnd = popup.hwnd;
             popup
-                .set_settings_action_sink(Some(Rc::new(move || seen.set(seen.get() + 1))))
+                .set_settings_action_sink(Some(Rc::new(move || {
+                    assert!(unsafe { &*popup_state_pointer(hwnd) }
+                        .try_borrow_mut()
+                        .is_ok());
+                    seen.set(seen.get() + 1);
+                })))
                 .unwrap();
             let actions = Rc::new(Cell::new(0));
             let seen = actions.clone();
@@ -3498,7 +3464,7 @@ mod windows_impl {
             unsafe {
                 SendMessageW(popup.hwnd, WM_LBUTTONUP, WPARAM(0), position);
             }
-            assert_eq!(calls.get(), 0);
+            assert_eq!(calls.get(), 1);
             unsafe {
                 SendMessageW(popup.hwnd, WM_FLOWER_SETTINGS, WPARAM(0), LPARAM(0));
             }
@@ -3540,12 +3506,13 @@ mod windows_impl {
             unsafe {
                 SendMessageW(popup.hwnd, WM_LBUTTONUP, WPARAM(0), position);
             }
+            assert_eq!(calls.get(), 2);
             popup.hide();
             assert!(!settings_at(popup.hwnd, point));
             unsafe {
                 SendMessageW(popup.hwnd, WM_FLOWER_SETTINGS, WPARAM(0), LPARAM(0));
             }
-            assert_eq!(calls.get(), 1);
+            assert_eq!(calls.get(), 2);
             assert_eq!(actions.get(), 0);
         }
 

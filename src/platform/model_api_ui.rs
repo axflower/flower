@@ -345,7 +345,12 @@ fn notice(hwnd: HWND, text: &str) {
     }
     let text = wide(text);
     unsafe {
-        MessageBoxW(hwnd, PCWSTR(text.as_ptr()), w!("模型 API 设置"), MB_OK);
+        MessageBoxW(
+            hwnd,
+            PCWSTR(text.as_ptr()),
+            w!("模型与连接 · Flower"),
+            MB_OK,
+        );
     }
 }
 
@@ -403,7 +408,7 @@ fn show_model_api_settings_impl(
             services: Arc::new(NativeServices),
             catalog: None,
             retired: Vec::new(),
-            background: CreateSolidBrush(COLORREF(0x00f8f7f4)),
+            background: CreateSolidBrush(COLORREF(0x00ebe8e0)),
             card: CreateSolidBrush(COLORREF(0x00ffffff)),
             extra_fonts: Vec::new(),
             owner,
@@ -426,12 +431,12 @@ fn show_model_api_settings_impl(
         let created = CreateWindowExW(
             WS_EX_CONTROLPARENT,
             CLASS,
-            w!("模型 API 设置"),
+            w!("模型与连接 · Flower"),
             WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_THICKFRAME | WS_VSCROLL | WS_CLIPCHILDREN,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
-            820,
-            900,
+            752,
+            870,
             owner,
             HMENU::default(),
             instance,
@@ -689,7 +694,7 @@ fn layout_at_dpi(hwnd: HWND, state: &mut State, dpi: u32) {
     unsafe {
         let scale = |n: i32| ((n as i64 * dpi as i64 + 48) / 96) as i32;
         let font = CreateFontW(
-            -scale(14),
+            -scale(15),
             0,
             0,
             0,
@@ -704,13 +709,13 @@ fn layout_at_dpi(hwnd: HWND, state: &mut State, dpi: u32) {
             DEFAULT_PITCH.0 as u32,
             w!("Microsoft YaHei UI"),
         );
-        let tier_font = |size| {
+        let tier_font = |size: i32| {
             CreateFontW(
                 -scale(size),
                 0,
                 0,
                 0,
-                FW_NORMAL.0 as i32,
+                if size > 18 { 600 } else { FW_NORMAL.0 as i32 },
                 0,
                 0,
                 0,
@@ -722,8 +727,8 @@ fn layout_at_dpi(hwnd: HWND, state: &mut State, dpi: u32) {
                 w!("Microsoft YaHei UI"),
             )
         };
-        let title_font = tier_font(20);
-        let hint_font = tier_font(12);
+        let title_font = tier_font(22);
+        let hint_font = tier_font(13);
         #[cfg(test)]
         {
             state.font_creations += 3;
@@ -750,7 +755,7 @@ fn layout_at_dpi(hwnd: HWND, state: &mut State, dpi: u32) {
                 row_extra = 0;
                 last_y = *y;
             }
-            let cw = w * width / 598;
+            let cw = w * (width - width / 32) / 598;
             let id = GetDlgCtrlID(*control);
             let mut height = scale(*h);
             if id >= 200 || !matches!(id, PROFILE | PROTOCOL | NAME | URL | MODEL | MANUAL | KEY) {
@@ -780,7 +785,15 @@ fn layout_at_dpi(hwnd: HWND, state: &mut State, dpi: u32) {
                 height = height.max(measured.bottom + scale(4));
                 row_extra = row_extra.max(height - scale(*h));
             }
-            rows.push((*control, [x * width / 598, scale(*y) + shift, cw, height]));
+            rows.push((
+                *control,
+                [
+                    width / 64 + x * (width - width / 32) / 598,
+                    scale(*y) + shift,
+                    cw,
+                    height,
+                ],
+            ));
             boundaries.push((*y, scale(*y) + shift, height));
         }
         if !old_font.is_invalid() {
@@ -804,8 +817,8 @@ fn layout_at_dpi(hwnd: HWND, state: &mut State, dpi: u32) {
                     .max()
                     .unwrap_or(scale(bottom) + offset);
                 RECT {
-                    left: width * 12 / 598,
-                    right: width * 586 / 598,
+                    left: width * 32 / 598,
+                    right: width * 566 / 598,
                     top: scale(top) + offset,
                     bottom: end.max(scale(bottom) + offset),
                 }
@@ -887,24 +900,11 @@ unsafe fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     }
     let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut State;
     match msg {
-        WM_DRAWITEM if !ptr.is_null() && wp.0 == SAVE as usize => unsafe {
-            let item = &*(lp.0 as *const windows::Win32::UI::Controls::DRAWITEMSTRUCT);
-            let brush = CreateSolidBrush(COLORREF(0x00696b0f));
-            FillRect(item.hDC, &item.rcItem, brush);
-            let _ = DeleteObject(brush);
-            SetBkMode(item.hDC, TRANSPARENT);
-            SetTextColor(item.hDC, COLORREF(0x00ffffff));
-            let mut b = wide("保存并使用");
-            let mut r = item.rcItem;
-            DrawTextW(
-                item.hDC,
-                &mut b[..5],
-                &mut r,
-                DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+        WM_DRAWITEM if !ptr.is_null() && lp.0 != 0 => unsafe {
+            super::writing_ui::paint_action(
+                wp.0 == SAVE as usize,
+                &*(lp.0 as *const windows::Win32::UI::Controls::DRAWITEMSTRUCT),
             );
-            if item.itemState.0 & 0x10 != 0 {
-                let _ = DrawFocusRect(item.hDC, &item.rcItem);
-            }
             return LRESULT(1);
         },
         WM_TIMER if !ptr.is_null() => {
@@ -917,20 +917,32 @@ unsafe fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
         }
         WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX if !ptr.is_null() => unsafe {
             let dc = HDC(wp.0 as *mut _);
-            SetTextColor(dc, COLORREF(0x003a2b17));
+            SetTextColor(
+                dc,
+                COLORREF(
+                    if matches!(
+                        GetDlgCtrlID(HWND(lp.0 as *mut _)),
+                        205 | 215 | CATALOG_STATUS
+                    ) {
+                        0x007b7161
+                    } else {
+                        0x00332b1c
+                    },
+                ),
+            );
             SetBkColor(dc, COLORREF(0x00ffffff));
             return LRESULT((*ptr).card.0 as isize);
         },
         WM_ERASEBKGND if !ptr.is_null() => unsafe {
             let mut r = RECT::default();
             let _ = GetClientRect(hwnd, &mut r);
-            FillRect(HDC(wp.0 as *mut _), &r, (*ptr).background);
-            // White cards follow the same scroll coordinate system as children.
+            FillRect(HDC(wp.0 as *mut _), &r, (*ptr).card);
+            // Draw separators in the same scroll coordinates as the controls.
             for bounds in &(*ptr).cards {
                 let mut card = *bounds;
                 card.top -= (*ptr).scroll;
-                card.bottom -= (*ptr).scroll;
-                FillRect(HDC(wp.0 as *mut _), &card, (*ptr).card);
+                card.bottom = card.top + 1;
+                FillRect(HDC(wp.0 as *mut _), &card, (*ptr).background);
             }
             return LRESULT(1);
         },
@@ -1236,24 +1248,24 @@ fn initialize(
     instance: HINSTANCE,
 ) -> Result<(), String> {
     let specs=[
-    (200,"STATIC","模型服务设置",0,[24,10,550,28]),
-    (201,"STATIC","服务连接",0,[24,54,550,24]),
+    (200,"STATIC","模型与连接",0,[24,12,550,30]),
+    (201,"STATIC","已保存的连接",0,[24,54,550,24]),
     (PROFILE,"COMBOBOX","",CBS_DROPDOWNLIST as u32|WS_VSCROLL.0,[24,84,330,160]),
     (NEW,"BUTTON","新建",0,[366,84,88,32]),(DELETE,"BUTTON","删除连接…",0,[464,84,110,32]),
     (202,"STATIC","连接名称",0,[24,124,550,22]),(NAME,"EDIT","",ES_AUTOHSCROLL as u32|WS_BORDER.0,[24,150,550,30]),
-    (203,"STATIC","HTTPS API 基址（不自动补 /v1）",0,[24,188,550,22]),(URL,"EDIT","",ES_AUTOHSCROLL as u32|WS_BORDER.0,[24,214,550,30]),
-    (204,"STATIC","新密钥（留空沿用此目标已保存的密钥）",0,[24,252,550,22]),
+    (203,"STATIC","服务地址（HTTPS，请包含所需的 /v1）",0,[24,188,550,22]),(URL,"EDIT","",ES_AUTOHSCROLL as u32|WS_BORDER.0,[24,214,550,30]),
+    (204,"STATIC","API 密钥（留空沿用当前连接的密钥）",0,[24,252,550,22]),
     (KEY,"EDIT","",ES_PASSWORD as u32|ES_AUTOHSCROLL as u32|WS_BORDER.0,[24,278,550,30]),
     (205,"STATIC","密钥仅存本机凭据管理器，不读取或显示旧值。",0,[24,316,550,24]),
     (209,"STATIC","选择模型",0,[24,370,330,24]),
     (FETCH,"BUTTON","获取模型列表",0,[410,366,164,34]),
     (MODEL,"COMBOBOX","",CBS_DROPDOWNLIST as u32|WS_VSCROLL.0,[24,414,550,180]),
     (CATALOG_STATUS,"STATIC","请主动获取模型列表，不会自动选择付费模型。",0,[24,458,550,60]),
-    (210,"STATIC","实际应用",0,[24,562,550,24]),
+    (210,"STATIC","当前使用的模型",0,[24,562,550,24]),
     (STATUS,"STATIC","未调用验证",0,[24,594,550,64]),
-    (SAVE,"BUTTON","保存并使用",BS_OWNERDRAW as u32,[24,704,200,40]),
-    (CLOSE,"BUTTON","关闭",0,[446,704,128,40]),
-    (ADVANCED,"BUTTON","高级设置 ▸ 默认 Chat Completions（推荐输入法）",0,[24,756,550,36]),
+    (SAVE,"BUTTON","保存并使用",BS_OWNERDRAW as u32,[404,704,170,40]),
+    (CLOSE,"BUTTON","关闭",0,[266,704,124,40]),
+    (ADVANCED,"BUTTON","高级设置 ▸ 默认 Chat Completions（推荐输入法）",0,[24,756,550,38]),
     (212,"STATIC","协议（旧 Responses 不会自动迁移，需明确改选）",0,[24,808,550,24]),
     (PROTOCOL,"COMBOBOX","",CBS_DROPDOWNLIST as u32|WS_VSCROLL.0,[24,838,550,120]),
     (213,"STATIC","仅目录不可用时：手动模型 ID（填写即优先使用）",0,[24,880,550,24]),
@@ -1274,7 +1286,7 @@ fn initialize(
                         | WS_VISIBLE.0
                         | if id < 200 { WS_TABSTOP.0 } else { 0 }
                         | extra
-                        | if button { BS_MULTILINE as u32 } else { 0 },
+                        | if button { BS_OWNERDRAW as u32 } else { 0 },
                 ),
                 0,
                 0,

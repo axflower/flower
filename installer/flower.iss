@@ -44,7 +44,7 @@ DirExistsWarning=no
 UninstallFilesDir={app}
 AllowUNCPath=no
 DisableProgramGroupPage=yes
-UsePreviousAppDir=no
+UsePreviousAppDir=yes
 PrivilegesRequired=admin
 ArchitecturesAllowed=x64os
 ArchitecturesInstallIn64BitMode=x64os
@@ -76,7 +76,7 @@ Name: "zh"; MessagesFile: "compiler:Default.isl,zh-CN.isl"
 Source: "{#PackageDir}\flower-register.exe"; DestName: "flower-path-check.exe"; Flags: dontcopy
 #include FilesInclude
 Source: "notice.zh-CN.txt"; DestDir: "{app}\versions\{#BuildId}"; DestName: "INSTALLER-README.txt"; Flags: ignoreversion uninsrestartdelete
-Source: "{#EngineLicense}"; DestDir: "{app}\versions\{#BuildId}\licenses\installer"; DestName: "INNO-SETUP.txt"; Flags: ignoreversion uninsrestartdelete
+Source: "{#EngineLicense}"; DestDir: "{app}\versions\{#BuildId}\licenses\installer"; DestName: "INNO-SETUP.txt"; AfterInstall: SwitchUpgrade; Flags: ignoreversion uninsrestartdelete
 
 #ifdef ExpectedWowHash
 [Registry]
@@ -96,12 +96,15 @@ Name: "{commonprograms}\Flower\关闭开机自启动"; Filename: "{app}\versions
 Name: "{commonprograms}\Flower\Flower 安装说明"; Filename: "{app}\versions\{#BuildId}\INSTALLER-README.txt"
 
 [Run]
-Filename: "{app}\versions\{#BuildId}\flower-settings.exe"; Parameters: "--start-input-method"; Description: "启动 Flower"; Flags: postinstall nowait skipifsilent runasoriginaluser; Check: CanStartFlower
+Filename: "{app}\versions\{#BuildId}\flower-settings.exe"; Parameters: "--start-input-method"; Description: "启动 Flower"; Flags: postinstall skipifsilent runasoriginaluser; Check: CanStartFlower
 Filename: "{app}\versions\{#BuildId}\flower-settings.exe"; Parameters: "--enable-startup"; Description: "开机自启动"; Flags: postinstall unchecked skipifsilent runasoriginaluser; Check: CanStartFlower
+Filename: "{app}\versions\{#BuildId}\flower-settings.exe"; Parameters: "--set-default"; Description: "设置 Flower 为默认输入法"; Flags: postinstall skipifsilent runasoriginaluser; Check: CanStartFlower
 
 [Code]
 const
   FlowerClass = '{3D5B7CB1-96CB-4F44-A792-64304F6E7426}';
+  ServerKey = 'Software\Classes\CLSID\{3D5B7CB1-96CB-4F44-A792-64304F6E7426}\InprocServer32';
+  ProtocolKey = 'Software\Classes\flower-settings-3d5b7cb1\shell\open\command';
   ClassKey = 'Software\Classes\CLSID\{3D5B7CB1-96CB-4F44-A792-64304F6E7426}';
   TipKey = 'Software\Microsoft\CTF\TIP\{3D5B7CB1-96CB-4F44-A792-64304F6E7426}';
   KeyboardCategory = '{34745C63-B2F0-4784-8B67-5E12C8701A31}';
@@ -111,6 +114,8 @@ const
 var
   RegistrationFailed: Boolean;
   PathCheckerReady: Boolean;
+  PreviousDir, OldNative, OldWow, NewNative, NewWow: String;
+  SwitchPending: Boolean;
 
 function CreateFileW(Name: String; Access, Share: LongWord; Security: LongWord;
   Creation, Attributes: LongWord; Template: THandle): THandle;
@@ -291,6 +296,96 @@ begin
     RegKeyExists(HKLM64, TipKey + '\Category\Category\' + ImmersiveCategory + '\' + FlowerClass);
 end;
 
+function MatchesValue(View: Integer; Key, Name, Expected: String): Boolean;
+var
+  Actual: String;
+begin
+  Result := RegQueryStringValue(View, Key, Name, Actual) and
+    (CompareStringOrdinal(Actual, -1, Expected, -1, True) = 2);
+end;
+
+function OwnedServer(View: Integer; Expected: String): Boolean;
+var
+  Names: TArrayOfString;
+begin
+  Result := (Expected <> '') and MatchesValue(View, ClassKey, '', 'Flower') and
+    MatchesValue(View, ServerKey, '', Expected) and
+    MatchesValue(View, ServerKey, 'ThreadingModel', 'Apartment') and
+    RegGetValueNames(View, ClassKey, Names) and (GetArrayLength(Names) = 1) and
+    RegGetSubkeyNames(View, ClassKey, Names) and (GetArrayLength(Names) = 1) and
+    RegGetValueNames(View, ServerKey, Names) and (GetArrayLength(Names) = 2) and
+    RegGetSubkeyNames(View, ServerKey, Names) and (GetArrayLength(Names) = 0);
+end;
+
+function PreviousInstallation(Root: String): String;
+#ifdef ExpectedWowHash
+var
+  Ver, Registered, Dir, Build: String;
+  I: Integer;
+  OldVersion, NewVersion: Int64;
+#endif
+begin
+  Result := '';
+#ifdef ExpectedWowHash
+  if not MatchesValue(HKLM64, InstallerKey, 'Inno Setup: App Path', Root) or
+     not MatchesValue(HKLM64, InstallerKey, 'UninstallString', '"' + Root + '\unins000.exe"') or
+     not RegQueryStringValue(HKLM64, InstallerKey, 'DisplayVersion', Ver) or
+     not RegQueryStringValue(HKLM64, ServerKey, '', Registered) then Exit;
+  if not StrToVersion(Ver, OldVersion) or not StrToVersion('{#AppVersion}', NewVersion) or
+     (ComparePackedVersion(OldVersion, NewVersion) >= 0) then Exit;
+  Build := ExtractFileName(ExtractFileDir(Registered));
+  if (Length(Build) <> Length(Ver) + 13) or (Copy(Build, 1, Length(Ver)+1) <> Ver + '-') then Exit;
+  for I := Length(Ver)+2 to Length(Build) do
+    if Pos(Build[I], '0123456789abcdef') = 0 then Exit;
+  Dir := Root + '\versions\' + Build;
+  if not SafeInstallPath(Root) or not SafeInstallPath(Dir) or
+     not FileExists(Root + '\unins000.exe') or not FileExists(Root + '\unins000.dat') or
+     not FileExists(Dir + '\flower-register.exe') or not FileExists(Dir + '\flower-settings.exe') or
+     not MatchesValue(HKLM64, ProtocolKey, '', '"' + Dir + '\flower-settings.exe"') or
+     not OwnedServer(HKLM64, CanonicalFile(Dir + '\flower.dll')) or
+     not OwnedServer(HKLM32, CanonicalFile(Dir + '\flower32.dll')) then Exit;
+  if not MatchesValue(HKLM64, TipKey + '\LanguageProfile\0x00000804\{6C7782F4-5F59-42CF-8C29-F9A8D46F1B72}', 'Description', 'Flower') or
+     not RegKeyExists(HKLM64, TipKey + '\Category\Category\' + KeyboardCategory + '\' + FlowerClass) or
+     not RegKeyExists(HKLM64, TipKey + '\Category\Category\' + UIElementCategory + '\' + FlowerClass) or
+     not RegKeyExists(HKLM64, TipKey + '\Category\Category\' + ImmersiveCategory + '\' + FlowerClass) then Exit;
+  Result := Dir;
+#endif
+end;
+
+procedure RestoreValue(View: Integer; Key, Written, Original: String);
+begin
+  if MatchesValue(View, Key, '', Written) then
+    if not RegWriteStringValue(View, Key, '', Original) then
+      MsgBox('无法恢复旧版本注册，请保留安装日志并修复安装。', mbError, MB_OK);
+end;
+
+procedure DeinitializeSetup;
+begin
+  if not SwitchPending then Exit;
+  RestoreValue(HKLM32, ServerKey, NewWow, OldWow);
+  RestoreValue(HKLM64, ServerKey, NewNative, OldNative);
+  RestoreValue(HKLM64, ProtocolKey, '"' + PayloadDir + '\flower-settings.exe"', '"' + PreviousDir + '\flower-settings.exe"');
+end;
+
+{ Last file callback, before Inno commits. Never unregister a live profile or run old code. }
+procedure SwitchUpgrade;
+begin
+  if PreviousDir = '' then Exit;
+  if (PreviousInstallation(ExpandConstant('{app}')) <> PreviousDir) or
+     not SafeInstallPath(PayloadDir) or not TrustedPayload or
+     (CompareText(GetSHA256OfFile(PayloadDir + '\flower-settings.exe'), '{#ExpectedSettingsHash}') <> 0) then
+    RaiseException('升级载荷或已有安装复检失败。');
+  OldNative := CanonicalFile(PreviousDir + '\flower.dll');
+  OldWow := CanonicalFile(PreviousDir + '\flower32.dll');
+  NewNative := CanonicalFile(PayloadDir + '\flower.dll');
+  NewWow := CanonicalFile(PayloadDir + '\flower32.dll');
+  if (NewNative = '') or (NewWow = '') then RaiseException('无法定位升级文件。');
+  SwitchPending := True;
+  if not OwnedServer(HKLM64, OldNative) or not RegWriteStringValue(HKLM64, ServerKey, '', NewNative) or
+     not OwnedServer(HKLM32, OldWow) or not RegWriteStringValue(HKLM32, ServerKey, '', NewWow) or
+     not OwnedRegistrationComplete then RaiseException('无法切换 Flower 双架构注册。');
+end;
+
 function CanStartFlower: Boolean;
 begin
   Result := False;
@@ -320,9 +415,9 @@ begin
   if not Result then
     MsgBox('此目录不能作为 Flower 安装位置：必须是本地固定磁盘上的普通目录，不能是盘符根目录、Windows 系统目录、符号链接/联接或 SUBST/网络映射路径，且需为新目录或空目录，例如 D:\Software\Flower。安装器不会修改已有目录权限。',
       mbError, MB_OK)
-  else if not InstallRootAvailable(WizardDirValue) then begin
+  else if not InstallRootAvailable(WizardDirValue) and (PreviousInstallation(WizardDirValue) = '') then begin
     Result := False;
-    MsgBox('请选择新目录或空目录作为 Flower 的专用安装位置。', mbError, MB_OK);
+    MsgBox('请选择完整的较旧 Flower 安装目录，或为首次安装选择新目录或空目录。', mbError, MB_OK);
   end;
 end;
 
@@ -344,6 +439,11 @@ var
 begin
   Result := '';
   Root := ExpandConstant('{app}');
+  ExtractPathChecker;
+  PreviousDir := PreviousInstallation(Root);
+  if PreviousDir <> '' then begin
+    if DirExists(PayloadDir) or FileExists(PayloadDir) then Result := '新版本目录已存在，无法安全升级。';
+  end else begin
 #ifdef ExpectedWowHash
   if RegKeyExists(HKLM64, 'Software\Classes\flower-settings-3d5b7cb1') then begin
     Result := '已发现 Flower 设置协议，请先卸载旧版本。';
@@ -351,16 +451,17 @@ begin
   end;
 #endif
   if HasFlowerRegistration or RegKeyExists(HKLM64, InstallerKey) then
-    Result := '已发现 Flower 注册或安装记录。请先由各用户停用 Flower、退出旧宿主，再使用旧安装工具注销或卸载；本安装器不会覆盖旧安装。'
+    Result := '请使用原安装目录升级。版本相同、降级或注册不完整时，请先停用并卸载旧版本。'
   else if not InstallRootAvailable(Root) then
-    Result := '目标位置已被占用。请为 Flower 选择新目录或空目录。'
-  else if not HasNativeRuntime then
+    Result := '目标位置已被占用。请为 Flower 选择新目录或空目录。';
+  end;
+  if not HasNativeRuntime then
     Result := '请先安装 Microsoft Visual C++ v14 x64 运行库。本离线安装器不会下载它。';
   if Result <> '' then Exit;
   ExtractPathChecker;
   if not PrepareInstallPath(Root) then
     Result := '无法创建安装目录。请确认所选路径可写且未被其他程序占用；安装器不会修改已有目录权限。'
-  else if not SafeInstallPath(Root) then
+  else if not SafeInstallPath(Root) or not SafeInstallPath(PayloadDir) then
     Result := '安装目录复检未通过：路径结构不受支持或实际无法访问。请返回目录页重新选择；安装器不会修改已有目录权限。';
 end;
 
@@ -371,7 +472,17 @@ begin
   if CurStep <> ssPostInstall then Exit;
   RegistrationFailed := True;
   if SafeInstallPath(ExpandConstant('{app}')) and TrustedPayload then begin
-    if Exec(PayloadDir + '\flower-register.exe',
+    if PreviousDir <> '' then begin
+      RegistrationFailed := not SwitchPending or not OwnedRegistrationComplete or
+        not MatchesValue(HKLM64, ProtocolKey, '', '"' + PayloadDir + '\flower-settings.exe"');
+      if not RegistrationFailed and CanStartFlower then begin
+        SwitchPending := False;
+        if not ExecAsOriginalUser(PayloadDir + '\flower-settings.exe',
+          '--migrate-startup "' + PreviousDir + '\flower-settings.exe"', PayloadDir,
+          SW_HIDE, ewWaitUntilTerminated, ExitCode) or (ExitCode <> 0) then
+          MsgBox('当前用户的开机自启动未能迁移，请检查启动项。', mbInformation, MB_OK);
+      end else RegistrationFailed := True;
+    end else if Exec(PayloadDir + '\flower-register.exe',
       'register --dll "' + PayloadDir + '\flower.dll"', PayloadDir,
       SW_HIDE, ewWaitUntilTerminated, ExitCode) then begin
       Log('Flower register exit code: ' + IntToStr(ExitCode));
@@ -385,7 +496,7 @@ begin
     SuppressibleMsgBox(WizardForm.FinishedLabel.Caption, mbError, MB_OK, IDOK);
   end else
     WizardForm.FinishedLabel.Caption :=
-      'Flower 机器级注册已完成。“启动 Flower”仅为原始普通用户启用后退出；“开机自启动”独立设置该用户登录时静默启用，不打开设置或更改默认输入法。请按 Win+Space 手动选择 Flower。本测试版尚未通过实际输入验收。';
+      '安装完成。设为默认会为当前用户启用 Flower，并让不同应用共用输入法。升级后请重新打开应用，必要时注销后重新登录。';
 end;
 
 procedure CurPageChanged(CurPageID: Integer);

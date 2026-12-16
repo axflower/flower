@@ -10,6 +10,10 @@ use flower::user_dictionary::{DictionaryStore, WordAction};
 #[path = "../startup.rs"]
 mod startup;
 
+#[cfg(windows)]
+#[path = "flower-settings/maintenance.rs"]
+mod maintenance;
+
 #[cfg(target_os = "windows")]
 #[path = "../ai/inference.rs"]
 mod ai_inference;
@@ -21,6 +25,8 @@ const USAGE: &str = "Flower 设置程序
   flower-settings --help
   flower-settings --writing
   flower-settings --start-input-method
+  flower-settings --set-default
+  flower-settings --check-update
   flower-settings --startup-input-method
   flower-settings --enable-startup
   flower-settings --disable-startup
@@ -37,7 +43,7 @@ const USAGE: &str = "Flower 设置程序
 
 无参数打开设置窗口。词典管理仅操作当前用户本地数据，不提权。
 --writing 打开在线帮写面板，需在模型 API 设置中配置地址、协议、模型 ID 和密钥。
-先在设置 → AI功能勾选“启用在线AI功能”（默认关闭），保存开关立即生效，无需重切Flower。
+先在设置 → AI 功能勾选“在线写作”（默认关闭），保存开关立即生效，无需重切Flower。
 更换模型仍需重新切换Flower读取新模型快照。
 润色还须子开关开启；选中文字按 Ctrl+Shift+2 查看候选浮层，可在设置关闭。
 扩写：选中1–500字按 Ctrl+Shift+3，选择约100–2000字，生成预览后明确替换原选区。
@@ -53,6 +59,9 @@ enum Command {
     Gui,
     Writing,
     StartInputMethod,
+    SetDefault,
+    CheckUpdate,
+    MigrateStartup(PathBuf),
     StartupInputMethod,
     EnableStartup,
     DisableStartup,
@@ -120,6 +129,11 @@ fn parse(args: &[OsString]) -> Result<Command, String> {
         [] => Ok(Command::Gui),
         [arg] if arg == "--writing" => Ok(Command::Writing),
         [arg] if arg == "--start-input-method" => Ok(Command::StartInputMethod),
+        [arg] if arg == "--set-default" => Ok(Command::SetDefault),
+        [arg] if arg == "--check-update" => Ok(Command::CheckUpdate),
+        [arg, old] if arg == "--migrate-startup" && PathBuf::from(old).is_absolute() => {
+            Ok(Command::MigrateStartup(old.into()))
+        }
         [arg] if arg == "--startup-input-method" => Ok(Command::StartupInputMethod),
         [arg] if arg == "--enable-startup" => Ok(Command::EnableStartup),
         [arg] if arg == "--disable-startup" => Ok(Command::DisableStartup),
@@ -218,6 +232,26 @@ fn start_input_method() -> Result<(), String> {
 
 fn execute(command: Command) -> Result<(), String> {
     match command {
+        Command::MigrateStartup(previous) => {
+            #[cfg(windows)]
+            {
+                require_non_elevated()?;
+                let current =
+                    flower::platform::registration::validate_current_settings_installation()?;
+                return startup::migrate_previous(&previous, &current);
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = previous;
+                return Err("仅支持 Windows".into());
+            }
+        }
+        Command::SetDefault | Command::CheckUpdate => {
+            #[cfg(windows)]
+            return maintenance::run(command == Command::SetDefault);
+            #[cfg(not(windows))]
+            return Err("此操作仅支持 Windows。".into());
+        }
         Command::StartupInputMethod | Command::EnableStartup | Command::DisableStartup => {
             #[cfg(windows)]
             {
@@ -353,6 +387,9 @@ fn wants_cli_console(command: &Result<Command, String>, silent: bool) -> bool {
                 | Command::Writing
                 | Command::AiServer
                 | Command::StartInputMethod
+                | Command::SetDefault
+                | Command::CheckUpdate
+                | Command::MigrateStartup(_)
                 | Command::StartupInputMethod
                 | Command::EnableStartup
                 | Command::DisableStartup)
@@ -428,6 +465,9 @@ mod tests {
             Command::Writing,
             Command::AiServer,
             Command::StartInputMethod,
+            Command::SetDefault,
+            Command::CheckUpdate,
+            Command::MigrateStartup(PathBuf::new()),
             Command::StartupInputMethod,
             Command::EnableStartup,
             Command::DisableStartup,
@@ -461,6 +501,14 @@ mod tests {
             Command::StartInputMethod
         );
         assert!(command(&["--start-input-method", "extra"]).is_err());
+        for (flag, mode) in [
+            ("--set-default", Command::SetDefault),
+            ("--check-update", Command::CheckUpdate),
+        ] {
+            assert_eq!(command(&[flag]).unwrap(), mode);
+            assert!(command(&[flag, "extra"]).is_err());
+        }
+        assert!(command(&["--migrate-startup", "relative"]).is_err());
         assert!(command(&["--start-input-method", "--help"]).is_err());
         assert_eq!(command(&["--ai-server"]).unwrap(), Command::AiServer);
         assert!(command(&["--ai-server", "extra"]).is_err());

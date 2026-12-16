@@ -93,16 +93,19 @@ impl Drop for InitialDictionaryLoad {
 const WINDOW_CLASS_NAME: PCWSTR = windows::core::w!("Flower.SettingsWindow");
 const FONT_FACE: PCWSTR = windows::core::w!("Microsoft YaHei UI");
 const BASE_DPI: u32 = 96;
-const CLIENT_WIDTH: i32 = 760;
-const CLIENT_HEIGHT: i32 = 480;
-const BACKGROUND: COLORREF = COLORREF(0x00f8f7f4);
+const CLIENT_WIDTH: i32 = 868;
+const CLIENT_HEIGHT: i32 = 536;
+const BACKGROUND: COLORREF = COLORREF(0x00f7f6f2);
 const WHITE: COLORREF = COLORREF(0x00ffffff);
-const TEXT: COLORREF = COLORREF(0x003a2b17);
-const MUTED: COLORREF = COLORREF(0x00756652);
-const ACCENT: COLORREF = COLORREF(0x00696b0f);
-const BORDER: COLORREF = COLORREF(0x00e9e5dc);
+const TEXT: COLORREF = COLORREF(0x00332b1c);
+const MUTED: COLORREF = COLORREF(0x007b7161);
+const ACCENT: COLORREF = COLORREF(0x00695d13);
+const BORDER: COLORREF = COLORREF(0x00ebe8e0);
 const DANGER: COLORREF = COLORREF(0x003636a6);
-const CARDS: [[i32; 4]; 1] = [[28, 72, 704, 304]];
+const CONTENT_LEFT: i32 = 184;
+const SET_DEFAULT_ID: i32 = 431;
+const UPDATE_ID: i32 = 432;
+const MAINTENANCE: [(&str, i32); 2] = [("设为默认输入法", SET_DEFAULT_ID), ("检查更新", UPDATE_ID)];
 const CATEGORY_ID: i32 = 400;
 const DRAFT_SHORTCUT_ID: i32 = 410;
 const RESET_SHORTCUTS_ID: i32 = 412;
@@ -163,6 +166,7 @@ fn category_controls(c: SettingsControls) -> [Vec<HWND>; 4] {
             c.restore_send_confirmation,
         ],
         vec![
+            c.shortcut_title,
             c.shortcut_labels[0],
             c.shortcut_labels[1],
             c.shortcut_labels[2],
@@ -201,7 +205,7 @@ fn show_category(state: &RefCell<SettingsUiState>, category: usize) {
         }
     }
     // Selection is painted separately; keep accessible captions stable.
-    for (index, caption) in ["常规", "AI功能", "快捷键", "词库与学习"]
+    for (index, caption) in ["常规", "AI 功能", "快捷键", "词库与学习"]
         .into_iter()
         .enumerate()
     {
@@ -246,25 +250,33 @@ fn paint_canvas(hwnd: HWND, dc: HDC, rect: &RECT) {
         let brush = GetStockObject(DC_BRUSH);
         SelectObject(dc, brush);
         SelectObject(dc, GetStockObject(DC_PEN));
-        SetDCBrushColor(dc, BACKGROUND);
-        FillRect(dc, rect, windows::Win32::Graphics::Gdi::HBRUSH(brush.0));
         SetDCBrushColor(dc, WHITE);
+        FillRect(dc, rect, windows::Win32::Graphics::Gdi::HBRUSH(brush.0));
+        SetDCBrushColor(dc, BACKGROUND);
         SetDCPenColor(dc, BORDER);
         let dpi = GetDpiForWindow(hwnd).max(BASE_DPI);
         if let Some(state) = settings_state_pointer(hwnd).as_ref() {
             let c = state.borrow().controls;
-            let _ = SetViewportOrgEx(dc, -c.scroll_x, -c.scroll_y, None);
+            // Themed child controls request their parent's background with
+            // an existing viewport translation. Preserve it when scrolling.
+            let _ = OffsetViewportOrgEx(dc, -c.scroll_x, -c.scroll_y, None);
         }
-        for [x, y, width, height] in CARDS {
-            let _ = RoundRect(
-                dc,
-                scaled(x, dpi),
-                scaled(y, dpi),
-                scaled(x + width, dpi),
-                scaled(y + height, dpi),
-                scaled(22, dpi),
-                scaled(22, dpi),
-            );
+        let panel = RECT {
+            left: 0,
+            top: 0,
+            right: scaled(CONTENT_LEFT, dpi),
+            bottom: rect.bottom + scaled(CLIENT_HEIGHT, dpi),
+        };
+        FillRect(dc, &panel, HBRUSH(brush.0));
+        SetDCBrushColor(dc, BORDER);
+        for y in [76, 454] {
+            let line = RECT {
+                left: scaled(216, dpi),
+                top: scaled(y, dpi),
+                right: scaled(836, dpi),
+                bottom: scaled(y, dpi) + 1,
+            };
+            FillRect(dc, &line, HBRUSH(brush.0));
         }
         let _ = RestoreDC(dc, saved);
     }
@@ -289,11 +301,16 @@ fn paint_button(item: &windows::Win32::UI::Controls::DRAWITEMSTRUCT) {
         } else {
             false
         };
-        let primary = item.CtlID == SAVE_BUTTON_ID as u32 || active_category;
+        let nav = (400..=403).contains(&item.CtlID);
+        let primary = item.CtlID == SAVE_BUTTON_ID as u32;
         let disabled = item.itemState.0 & ODS_DISABLED.0 != 0;
         let pressed = item.itemState.0 & ODS_SELECTED.0 != 0;
         let fill = if disabled {
             BORDER
+        } else if active_category {
+            COLORREF(0x00e7ede0)
+        } else if nav && !pressed {
+            BACKGROUND
         } else if primary {
             if pressed {
                 COLORREF(0x0050520b)
@@ -301,10 +318,14 @@ fn paint_button(item: &windows::Win32::UI::Controls::DRAWITEMSTRUCT) {
                 ACCENT
             }
         } else {
-            COLORREF(0x00f2f4f4)
+            if pressed {
+                BORDER
+            } else {
+                WHITE
+            }
         };
         SetDCBrushColor(item.hDC, fill);
-        SetDCPenColor(item.hDC, if primary { fill } else { BORDER });
+        SetDCPenColor(item.hDC, if primary || nav { fill } else { BORDER });
         let r = item.rcItem;
         let dpi = GetDpiForWindow(item.hwndItem).max(BASE_DPI);
         let _ = RoundRect(
@@ -323,6 +344,8 @@ fn paint_button(item: &windows::Win32::UI::Controls::DRAWITEMSTRUCT) {
                 MUTED
             } else if primary {
                 WHITE
+            } else if active_category {
+                ACCENT
             } else if item.CtlID == CLEAR_LEARNING_ID as u32 {
                 DANGER
             } else {
@@ -341,6 +364,9 @@ fn paint_button(item: &windows::Win32::UI::Controls::DRAWITEMSTRUCT) {
         let mut text = [0u16; 128];
         let length = GetWindowTextW(item.hwndItem, &mut text) as usize;
         let mut text_rect = r;
+        if nav {
+            text_rect.left += scaled(18, dpi);
+        }
         if pressed {
             text_rect.top += 1;
         }
@@ -348,7 +374,7 @@ fn paint_button(item: &windows::Win32::UI::Controls::DRAWITEMSTRUCT) {
             item.hDC,
             &mut text[..length],
             &mut text_rect,
-            DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+            (if nav { DT_LEFT } else { DT_CENTER }) | DT_VCENTER | DT_SINGLELINE,
         );
         if item.itemState.0 & ODS_FOCUS.0 != 0 {
             let inset = scaled(4, dpi);
@@ -848,6 +874,8 @@ struct SettingsControls {
     scroll_x: i32,
     scroll_y: i32,
     categories: [HWND; 4],
+    maintenance: [HWND; 2],
+    shortcut_title: HWND,
     shortcuts: [HWND; 3],
     shortcut_labels: [HWND; 3],
     reset_shortcuts: HWND,
@@ -952,7 +980,26 @@ unsafe fn handle_settings_message(
         WM_COMMAND => {
             let control_id = (wparam.0 & 0xffff) as i32;
             let notification = ((wparam.0 >> 16) & 0xffff) as u32;
-            if (CATEGORY_ID..CATEGORY_ID + 4).contains(&control_id) && notification == BN_CLICKED {
+            if matches!(control_id, SET_DEFAULT_ID | UPDATE_ID) && notification == BN_CLICKED {
+                let arg = if control_id == SET_DEFAULT_ID {
+                    if message_box(hwnd,"为当前用户启用 Flower，并设为默认输入法？\n\nWindows 将在各应用间共用输入法，不再按窗口分别记忆。", "设为默认输入法",MB_YESNO)!=IDYES {return LRESULT(0);}
+                    "--set-default"
+                } else {
+                    "--check-update"
+                };
+                let launch = std::env::current_exe()
+                    .and_then(|exe| std::process::Command::new(exe).arg(arg).spawn());
+                if launch.is_err() {
+                    message_box(
+                        hwnd,
+                        "操作无法启动，请重新打开设置。",
+                        "Flower",
+                        MB_OK | MB_ICONERROR,
+                    );
+                }
+            } else if (CATEGORY_ID..CATEGORY_ID + 4).contains(&control_id)
+                && notification == BN_CLICKED
+            {
                 if let Some(state) = unsafe { settings_state_pointer(hwnd).as_ref() } {
                     show_category(state, (control_id - CATEGORY_ID) as usize);
                 }
@@ -996,7 +1043,7 @@ unsafe fn handle_settings_message(
                         Ok(Some(saved)) => state.borrow_mut().settings.online_polish = saved,
                         Ok(None) => {}
                         Err(error) => {
-                            message_box(hwnd, &error, "在线 AI 设置", MB_OK | MB_ICONERROR);
+                            message_box(hwnd, &error, "写作偏好", MB_OK | MB_ICONERROR);
                         }
                     }
                 }
@@ -1101,7 +1148,7 @@ unsafe fn handle_settings_message(
         WM_CTLCOLORSTATIC | windows::Win32::UI::WindowsAndMessaging::WM_CTLCOLORBTN => {
             let hdc = HDC(wparam.0 as *mut c_void);
             let id = unsafe { GetDlgCtrlID(HWND(lparam.0 as *mut c_void)) };
-            let background = if matches!(id, NOTICE_ID | 200 | 201 | 400..=403) {
+            let background = if matches!(id, 200 | 201 | 400..=403) {
                 BACKGROUND
             } else {
                 WHITE
@@ -1200,7 +1247,7 @@ fn initialize_controls(hwnd: HWND, state: &RefCell<SettingsUiState>) -> Result<(
         hwnd,
         instance,
         windows::core::w!("BUTTON"),
-        windows::core::w!("在线 AI 设置"),
+        windows::core::w!("写作偏好"),
         WS_CHILD.0
             | WS_VISIBLE.0
             | WS_TABSTOP.0
@@ -1212,7 +1259,7 @@ fn initialize_controls(hwnd: HWND, state: &RefCell<SettingsUiState>) -> Result<(
         hwnd,
         instance,
         windows::core::w!("BUTTON"),
-        windows::core::w!("模型 API…"),
+        windows::core::w!("模型与连接"),
         WS_CHILD.0
             | WS_VISIBLE.0
             | WS_TABSTOP.0
@@ -1228,7 +1275,7 @@ fn initialize_controls(hwnd: HWND, state: &RefCell<SettingsUiState>) -> Result<(
         WS_CHILD.0
             | WS_VISIBLE.0
             | WS_TABSTOP.0
-            | windows::Win32::UI::WindowsAndMessaging::BS_PUSHBUTTON as u32,
+            | windows::Win32::UI::WindowsAndMessaging::BS_OWNERDRAW as u32,
         391,
     )?;
     update_controls(state, |controls| {
@@ -1240,19 +1287,16 @@ fn initialize_controls(hwnd: HWND, state: &RefCell<SettingsUiState>) -> Result<(
         .map_err(|_| "设置窗口状态正忙，无法初始化".to_owned())?;
 
     for (index, caption) in [
-        String::new(),
-        String::new(),
-        "常规".to_owned(),
-        "AI功能".to_owned(),
+        "Flower".to_owned(),
+        format!("版本  {}", env!("CARGO_PKG_VERSION")),
+        "输入与外观".to_owned(),
+        "AI 功能".to_owned(),
         "词库与学习".to_owned(),
         "专业词库".to_owned(),
     ]
     .iter()
     .enumerate()
     {
-        if index < 2 {
-            continue;
-        }
         let text = wide_null(caption);
         let control = create_control(
             hwnd,
@@ -1440,7 +1484,7 @@ fn initialize_controls(hwnd: HWND, state: &RefCell<SettingsUiState>) -> Result<(
         hwnd,
         instance,
         windows::core::w!("BUTTON"),
-        windows::core::w!("启用在线AI功能"),
+        windows::core::w!("在线写作"),
         WS_CHILD.0
             | WS_VISIBLE.0
             | WS_TABSTOP.0
@@ -1453,7 +1497,7 @@ fn initialize_controls(hwnd: HWND, state: &RefCell<SettingsUiState>) -> Result<(
         hwnd,
         instance,
         windows::core::w!("STATIC"),
-        windows::core::w!("仅控制在线帮写和润色，不影响离线纠错。\n使用时会向所选模型服务外发文本，可能产生费用。"),
+        windows::core::w!("帮写、润色与扩写将发送内容至所选模型服务，可能产生费用。"),
         WS_CHILD.0 | WS_VISIBLE.0,
         424,
     )?;
@@ -1494,7 +1538,7 @@ fn initialize_controls(hwnd: HWND, state: &RefCell<SettingsUiState>) -> Result<(
         instance,
         windows::core::w!("STATIC"),
         windows::core::w!(
-            "离线检查，首次加载最多5秒。\n普通排序学习与AI共用兼容，不读取正文。\n自定义私密框未声明时可能无法识别。\n可关闭兼容恢复严格限制。\n保存后切换生效，AI建议须手动选择。"
+            "纠错在本机完成，建议需手动选择。首次加载最多 5 秒。\n兼容模式也用于排序学习和文档写作。应用未标明的私密框可能无法识别。"
         ),
         WS_CHILD.0 | WS_VISIBLE.0,
         AI_CORRECTION_HINT_ID,
@@ -1513,7 +1557,7 @@ fn initialize_controls(hwnd: HWND, state: &RefCell<SettingsUiState>) -> Result<(
         hwnd,
         instance,
         windows::core::w!("STATIC"),
-        windows::core::w!("在线AI开关保存后立即生效；其他设置需重新切换 Flower。"),
+        windows::core::w!("保存后重新切换 Flower 生效。在线开关即时生效。"),
         WS_CHILD.0 | WS_VISIBLE.0,
         NOTICE_ID,
     )?;
@@ -1549,7 +1593,7 @@ fn initialize_controls(hwnd: HWND, state: &RefCell<SettingsUiState>) -> Result<(
         hwnd,
         instance,
         windows::core::w!("STATIC"),
-        windows::core::w!("拼音和词（xiao yu 小宇）"),
+        windows::core::w!("个人词条   例如   xiao yu 小宇"),
         WS_CHILD.0 | WS_VISIBLE.0,
         WORD_LABEL_ID,
     )?;
@@ -1578,7 +1622,10 @@ fn initialize_controls(hwnd: HWND, state: &RefCell<SettingsUiState>) -> Result<(
         instance,
         windows::core::w!("BUTTON"),
         windows::core::w!("应用"),
-        WS_CHILD.0 | WS_VISIBLE.0 | WS_TABSTOP.0,
+        WS_CHILD.0
+            | WS_VISIBLE.0
+            | WS_TABSTOP.0
+            | windows::Win32::UI::WindowsAndMessaging::BS_OWNERDRAW as u32,
         WORD_APPLY_ID,
     )?;
     update_controls(state, |c| {
@@ -1713,7 +1760,7 @@ fn initialize_controls(hwnd: HWND, state: &RefCell<SettingsUiState>) -> Result<(
         }
     }
 
-    for (index, caption) in ["常规", "AI功能", "快捷键", "词库与学习"]
+    for (index, caption) in ["常规", "AI 功能", "快捷键", "词库与学习"]
         .into_iter()
         .enumerate()
     {
@@ -1731,7 +1778,31 @@ fn initialize_controls(hwnd: HWND, state: &RefCell<SettingsUiState>) -> Result<(
         )?;
         state.borrow_mut().controls.categories[index] = control;
     }
-    for (index, caption) in ["AI帮写", "AI润色", "AI扩写"].into_iter().enumerate() {
+    for (index, (label, id)) in MAINTENANCE.into_iter().enumerate() {
+        let text = wide_null(label);
+        let control = create_control(
+            hwnd,
+            instance,
+            windows::core::w!("BUTTON"),
+            PCWSTR(text.as_ptr()),
+            WS_CHILD.0
+                | WS_VISIBLE.0
+                | WS_TABSTOP.0
+                | windows::Win32::UI::WindowsAndMessaging::BS_OWNERDRAW as u32,
+            id,
+        )?;
+        state.borrow_mut().controls.maintenance[index] = control;
+    }
+    let title = create_control(
+        hwnd,
+        instance,
+        windows::core::w!("STATIC"),
+        windows::core::w!("写作快捷键"),
+        WS_CHILD.0 | WS_VISIBLE.0,
+        433,
+    )?;
+    state.borrow_mut().controls.shortcut_title = title;
+    for (index, caption) in ["AI 帮写", "AI 润色", "AI 扩写"].into_iter().enumerate() {
         let text = wide_null(caption);
         let label = create_control(
             hwnd,
@@ -1746,7 +1817,10 @@ fn initialize_controls(hwnd: HWND, state: &RefCell<SettingsUiState>) -> Result<(
             instance,
             windows::core::w!("BUTTON"),
             PCWSTR::null(),
-            WS_CHILD.0 | WS_VISIBLE.0 | WS_TABSTOP.0,
+            WS_CHILD.0
+                | WS_VISIBLE.0
+                | WS_TABSTOP.0
+                | windows::Win32::UI::WindowsAndMessaging::BS_OWNERDRAW as u32,
             SHORTCUT_IDS[index],
         )?;
         state.borrow_mut().controls.shortcuts[index] = combo;
@@ -1765,7 +1839,7 @@ fn initialize_controls(hwnd: HWND, state: &RefCell<SettingsUiState>) -> Result<(
     )?;
     state.borrow_mut().controls.reset_shortcuts = reset;
     let hint = create_control(hwnd, instance, windows::core::w!("STATIC"),
-        windows::core::w!("仅在有效 Flower 输入上下文中使用，不是全局热键。\n点击按钮或按 Enter 录制；Esc、Enter、Tab 取消，不保存。\n系统可能截获 Win 组合或 Ctrl+Space，无法保证可录制或生效。\n单独 Ctrl 组合由应用处理。简繁切换可在常规页关闭。恢复默认仍需保存，重新切换 Flower 生效。"),
+        windows::core::w!("点击右侧按键录制组合，按 Esc 取消。恢复默认后也需保存。\n\n快捷键仅在使用 Flower 时有效。单独的 Ctrl 组合留给当前应用。\nWindows 可能会优先处理 Win 组合或 Ctrl+Space。"),
         WS_CHILD.0 | WS_VISIBLE.0, 422)?;
     state.borrow_mut().controls.shortcut_hint = hint;
     select_shortcuts(state.borrow().controls, settings.writing_shortcuts);
@@ -1991,63 +2065,62 @@ fn scroll_settings(hwnd: HWND, state: &RefCell<SettingsUiState>, message: u32, w
 
 fn control_layout(c: SettingsControls) -> Vec<(HWND, [i32; 4])> {
     vec![
-        (c.categories[0], [28, 104, 176, 32]),
-        (c.categories[1], [212, 104, 152, 32]),
-        (c.categories[2], [392, 104, 152, 32]),
-        (c.categories[3], [556, 104, 176, 32]),
-        (c.shortcut_labels[0], [48, 176, 100, 28]),
-        (c.shortcut_labels[1], [48, 224, 100, 28]),
-        (c.shortcuts[0], [164, 172, 280, 36]),
-        (c.shortcuts[1], [164, 220, 280, 36]),
-        (c.shortcut_labels[2], [48, 272, 100, 28]),
-        (c.shortcuts[2], [164, 268, 280, 36]),
-        (c.reset_shortcuts, [480, 268, 224, 36]),
-        (c.shortcut_hint, [48, 320, 656, 112]),
-        (c.online_settings, [364, 264, 300, 40]),
-        (c.model_api_settings, [48, 264, 280, 40]),
-        (c.headings[2], [48, 172, 292, 28]),
-        (c.headings[3], [48, 172, 300, 28]),
-        (c.headings[4], [48, 172, 300, 28]),
-        (c.headings[5], [412, 172, 300, 28]),
-        (c.skin_label, [412, 212, 280, 24]),
-        (c.skin_combo, [412, 240, 280, 176]),
-        (c.enter_literal, [48, 352, 250, 28]),
-        (c.arrows_edit, [302, 352, 188, 28]),
-        (c.script_shortcut, [496, 352, 220, 28]),
-        (c.skin_preview, [48, 394, 664, 42]),
-        (c.labels[0], [48, 212, 292, 24]),
-        (c.page_edit, [48, 240, 80, 32]),
-        (c.labels[1], [140, 237, 244, 40]),
-        (c.labels[2], [48, 280, 280, 24]),
-        (c.theme_combo, [48, 308, 280, 130]),
-        (c.labels[3], [412, 280, 280, 24]),
-        (c.script_combo, [412, 308, 280, 130]),
-        (c.online_ai, [48, 216, 280, 28]),
-        (c.online_ai_hint, [348, 212, 356, 44]),
-        (c.ai_correction, [48, 324, 300, 28]),
-        (c.ai_scope_compatibility, [48, 360, 300, 28]),
-        (c.ai_correction_hint, [364, 324, 348, 72]),
-        (c.restore_send_confirmation, [364, 404, 300, 40]),
-        (c.learning, [48, 216, 320, 28]),
-        (c.learning_hint, [48, 260, 320, 80]),
-        (c.clear_learning, [48, 348, 224, 36]),
-        (c.domain_combo, [412, 216, 300, 144]),
-        (c.domain_enabled, [412, 260, 300, 28]),
-        (c.dictionary_status, [412, 298, 300, 98]),
-        (c.word_label, [48, 412, 190, 28]),
-        (c.word_edit, [240, 408, 228, 34]),
-        (c.word_action, [480, 408, 144, 144]),
-        (c.word_apply, [636, 406, 76, 36]),
-        (c.notice, [28, 480, 456, 56]),
-        (c.cancel_button, [508, 480, 104, 40]),
-        (c.save_button, [628, 480, 104, 40]),
+        (c.headings[0], [36, 28, 136, 36]),
+        (c.headings[1], [36, 464, 136, 26]),
+        (c.categories[0], [28, 94, 132, 42]),
+        (c.categories[1], [28, 146, 132, 42]),
+        (c.categories[2], [28, 198, 132, 42]),
+        (c.categories[3], [28, 250, 132, 42]),
+        (c.maintenance[0], [28, 352, 132, 38]),
+        (c.maintenance[1], [28, 404, 132, 38]),
+        (c.shortcut_title, [216, 30, 440, 34]),
+        (c.headings[2], [216, 30, 440, 34]),
+        (c.headings[3], [216, 30, 440, 34]),
+        (c.headings[4], [216, 30, 440, 34]),
+        (c.shortcut_labels[0], [218, 110, 150, 30]),
+        (c.shortcut_labels[1], [218, 170, 150, 30]),
+        (c.shortcut_labels[2], [218, 230, 150, 30]),
+        (c.shortcuts[0], [402, 102, 428, 40]),
+        (c.shortcuts[1], [402, 162, 428, 40]),
+        (c.shortcuts[2], [402, 222, 428, 40]),
+        (c.reset_shortcuts, [630, 288, 200, 38]),
+        (c.shortcut_hint, [218, 340, 612, 108]),
+        (c.online_ai, [216, 98, 220, 28]),
+        (c.online_ai_hint, [216, 138, 610, 44]),
+        (c.model_api_settings, [216, 190, 164, 38]),
+        (c.online_settings, [394, 190, 164, 38]),
+        (c.restore_send_confirmation, [580, 190, 248, 38]),
+        (c.ai_correction, [216, 270, 250, 30]),
+        (c.ai_scope_compatibility, [512, 270, 310, 30]),
+        (c.ai_correction_hint, [216, 320, 606, 110]),
+        (c.labels[0], [216, 102, 242, 24]),
+        (c.page_edit, [216, 134, 70, 32]),
+        (c.labels[1], [300, 132, 198, 48]),
+        (c.skin_label, [544, 102, 250, 24]),
+        (c.skin_combo, [544, 134, 286, 176]),
+        (c.labels[2], [216, 190, 270, 24]),
+        (c.theme_combo, [216, 222, 282, 130]),
+        (c.labels[3], [544, 190, 270, 24]),
+        (c.script_combo, [544, 222, 286, 130]),
+        (c.enter_literal, [216, 280, 296, 28]),
+        (c.arrows_edit, [544, 280, 280, 28]),
+        (c.script_shortcut, [216, 322, 400, 28]),
+        (c.skin_preview, [216, 378, 614, 48]),
+        (c.learning, [216, 98, 294, 30]),
+        (c.learning_hint, [216, 146, 288, 108]),
+        (c.clear_learning, [216, 278, 182, 36]),
+        (c.headings[5], [536, 98, 290, 30]),
+        (c.domain_combo, [536, 146, 292, 144]),
+        (c.domain_enabled, [536, 192, 292, 28]),
+        (c.dictionary_status, [536, 232, 292, 102]),
+        (c.word_label, [216, 346, 606, 28]),
+        (c.word_edit, [216, 386, 304, 36]),
+        (c.word_action, [536, 386, 182, 144]),
+        (c.word_apply, [734, 384, 94, 38]),
+        (c.notice, [216, 478, 378, 50]),
+        (c.cancel_button, [612, 474, 100, 38]),
+        (c.save_button, [728, 474, 100, 38]),
     ]
-    .into_iter()
-    .map(|(hwnd, mut rect)| {
-        rect[1] -= 80;
-        (hwnd, rect)
-    })
-    .collect()
 }
 
 fn replace_font(state: &RefCell<SettingsUiState>, dpi: u32) -> Result<(), WindowsError> {
@@ -2071,6 +2144,8 @@ fn replace_font(state: &RefCell<SettingsUiState>, dpi: u32) -> Result<(), Window
         }
     };
     for control in [
+        controls.maintenance[0],
+        controls.maintenance[1],
         controls.categories[0],
         controls.categories[1],
         controls.categories[2],
@@ -2128,7 +2203,12 @@ fn replace_font(state: &RefCell<SettingsUiState>, dpi: u32) -> Result<(), Window
             }
         }
     }
-    for (index, control) in controls.headings.into_iter().enumerate() {
+    for (index, control) in controls
+        .headings
+        .into_iter()
+        .chain([controls.shortcut_title])
+        .enumerate()
+    {
         let heading = create_sized_font(
             dpi,
             if index == 0 {
@@ -2136,7 +2216,11 @@ fn replace_font(state: &RefCell<SettingsUiState>, dpi: u32) -> Result<(), Window
             } else if index == 1 {
                 13
             } else {
-                18
+                if index == 5 {
+                    18
+                } else {
+                    21
+                }
             },
         )?;
         if let Ok(mut current) = state.try_borrow_mut() {
@@ -2189,7 +2273,7 @@ fn replace_font(state: &RefCell<SettingsUiState>, dpi: u32) -> Result<(), Window
 }
 
 fn create_ui_font(dpi: u32) -> Result<HFONT, WindowsError> {
-    create_sized_font(dpi, 14)
+    create_sized_font(dpi, 15)
 }
 
 fn create_sized_font(dpi: u32, size: i32) -> Result<HFONT, WindowsError> {
@@ -2200,7 +2284,7 @@ fn create_sized_font(dpi: u32, size: i32) -> Result<HFONT, WindowsError> {
             0,
             0,
             0,
-            FW_NORMAL.0 as i32,
+            if size >= 18 { 600 } else { FW_NORMAL.0 as i32 },
             0,
             0,
             0,
@@ -2463,9 +2547,20 @@ fn render_dictionary(hwnd: HWND, state: &RefCell<SettingsUiState>, result: Dicti
                 );
             }
             let status = format!(
-                "手工 {} · 自动词 {} · 排序 {} · 词库 {}\n选中词库：{}。立即保存，切换输入法生效。\n清空删除自动词，保留手工/专业词条。",
-                data.entries.len(), data.auto_phrases.len(), data.rankings.len(), data.domains.len(),
-                data.domains.get(selected_index).map(|item| if item.enabled { "已启用" } else { "已停用" }).unwrap_or("无"));
+                "手工 {} · 自动词 {} · 排序 {} · 词库 {}\n选中词库：{}。立即保存，切换输入法生效。",
+                data.entries.len(),
+                data.auto_phrases.len(),
+                data.rankings.len(),
+                data.domains.len(),
+                data.domains
+                    .get(selected_index)
+                    .map(|item| if item.enabled {
+                        "已启用"
+                    } else {
+                        "已停用"
+                    })
+                    .unwrap_or("无")
+            );
             let _ = set_control_text(hwnd, DICTIONARY_STATUS_ID, &status);
         }
         Err(error) => {
@@ -3174,21 +3269,25 @@ mod tests {
                 assert!(scaled(x + width, dpi) <= scaled(CLIENT_WIDTH, dpi));
                 assert!(scaled(y + height, dpi) <= scaled(CLIENT_HEIGHT, dpi));
             }
-            for [x, y, width, height] in CARDS {
-                assert!(scaled(x + width, dpi) <= scaled(CLIENT_WIDTH - 28, dpi));
-                assert!(scaled(y + height, dpi) <= scaled(600, dpi));
-            }
         }
     }
 
     #[test]
-    fn settings_categories_have_consistent_card_and_spacing() {
-        assert_eq!(CARDS, [[28, 72, 704, 304]]);
-        // control_layout translates its authored y coordinates by -80.
-        // Keep the online description inside the card and a clear footer gap.
-        let card_bottom = CARDS[0][1] + CARDS[0][3];
-        assert!(404 - 80 + 40 <= card_bottom - 12);
-        assert!(card_bottom + 24 <= 480 - 80);
+    fn settings_navigation_and_footer_are_separate() {
+        let c = SettingsControls::default();
+        let layout = control_layout(c);
+        for (_, r) in &layout[..8] {
+            assert!(r[0] + r[2] < CONTENT_LEFT);
+        }
+        for (_, r) in &layout[8..] {
+            assert!(r[0] >= CONTENT_LEFT + 32);
+        }
+        for (_, r) in &layout[8..layout.len() - 3] {
+            assert!(r[1] + r[3].min(32) < 454);
+        }
+        for (_, r) in &layout[layout.len() - 3..] {
+            assert!(r[1] > 454);
+        }
         assert_eq!(scaled(24, 144), 36);
         assert_eq!(scaled(24, 0), 24);
         assert_eq!(scaled(24, 960), 120);
@@ -3607,7 +3706,7 @@ mod tests {
             for (index, controls) in category_controls(c).iter().enumerate() {
                 assert_eq!(
                     read_control_text(c.categories[index]).unwrap(),
-                    ["常规", "AI功能", "快捷键", "词库与学习"][index]
+                    ["常规", "AI 功能", "快捷键", "词库与学习"][index]
                 );
                 for control in controls {
                     assert_eq!(
@@ -4140,9 +4239,9 @@ mod tests {
         }
         let c = state.borrow().controls;
         let mut visited = Vec::new();
-        for category in 0..4 {
+        for (category, button) in c.categories.iter().enumerate() {
             show_category(state, category);
-            let _ = unsafe { SetFocus(c.categories[category]) };
+            let _ = unsafe { SetFocus(*button) };
             for backwards in [false, true] {
                 keys[VK_SHIFT.0 as usize] = if backwards { 0x80 } else { 0 };
                 unsafe { SetKeyboardState(&keys).unwrap() };

@@ -111,7 +111,7 @@ fn accept_update(s: &Rc<State>, update: crate::writing::worker::Update) {
         Phase::Waiting { attempt, seconds } => {
             format!("等待重试（第 {attempt} 次，{seconds} 秒），原文保持不变…")
         }
-        Phase::Complete => "已完成；点击“使用”替换原选区。".to_owned(),
+        Phase::Complete => "请核对结果，确认后再替换原文。".to_owned(),
         Phase::Failed(e) => e.to_string(),
     };
     set_text(s.status.get(), &status);
@@ -265,45 +265,13 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         }
         WM_DRAWITEM => {
             let item = &*(lp.0 as *const windows::Win32::UI::Controls::DRAWITEMSTRUCT);
-            let disabled = item.itemState.0 & windows::Win32::UI::Controls::ODS_DISABLED.0 != 0;
-            let primary = item.CtlID as usize == APPLY;
-            let saved = SaveDC(item.hDC);
-            let fill = if disabled {
-                0xe9e5dc
-            } else if primary {
-                0x696b0f
-            } else {
-                0xffffff
-            };
-            SetDCBrushColor(item.hDC, windows::Win32::Foundation::COLORREF(fill));
-            FillRect(item.hDC, &item.rcItem, HBRUSH(GetStockObject(DC_BRUSH).0));
-            SetBkMode(item.hDC, TRANSPARENT);
-            SetTextColor(
-                item.hDC,
-                windows::Win32::Foundation::COLORREF(if primary && !disabled {
-                    0xffffff
-                } else {
-                    0x34302e
-                }),
-            );
-            SelectObject(item.hDC, s.font.get());
-            let mut label: Vec<u16> = if primary { "使用" } else { "取消" }
-                .encode_utf16()
-                .collect();
-            let mut rect = item.rcItem;
-            DrawTextW(
-                item.hDC,
-                &mut label,
-                &mut rect,
-                DT_CENTER | DT_VCENTER | DT_SINGLELINE,
-            );
-            let _ = RestoreDC(item.hDC, saved);
+            super::writing_ui::paint_action(item.CtlID as usize == APPLY, item);
             LRESULT(1)
         }
         WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT => {
             let dc = HDC(wp.0 as *mut _);
             SetBkColor(dc, windows::Win32::Foundation::COLORREF(0xffffff));
-            SetTextColor(dc, windows::Win32::Foundation::COLORREF(0x34302e));
+            SetTextColor(dc, windows::Win32::Foundation::COLORREF(0x00332b1c));
             LRESULT(GetStockObject(WHITE_BRUSH).0 as isize)
         }
         WM_NCDESTROY => {
@@ -378,7 +346,7 @@ fn create_popup(
     }
     unsafe {
         let instance = HINSTANCE(GetModuleHandleW(None).map_err(|_| "无法创建浮层。")?.0);
-        let background = CreateSolidBrush(windows::Win32::Foundation::COLORREF(0x00f8f7f4));
+        let background = CreateSolidBrush(windows::Win32::Foundation::COLORREF(0x00ffffff));
         let class = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
             lpfnWndProc: Some(procedure),
@@ -387,7 +355,7 @@ fn create_popup(
             hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
             // A registered class outlives individual windows. Never retain the
             // per-window brush here after State::drop has deleted it.
-            hbrBackground: GetSysColorBrush(COLOR_BTNFACE),
+            hbrBackground: HBRUSH(GetStockObject(WHITE_BRUSH).0),
             ..Default::default()
         };
         RegisterClassExW(&class);
@@ -425,7 +393,7 @@ fn create_popup(
         {
             return Err("无法确定原文所在工作区。".into());
         }
-        let (x, y, width, height) = placement(anchor, info.rcWork, scale(480), scale(260));
+        let (x, y, width, height) = placement(anchor, info.rcWork, scale(532), scale(308));
         let hwnd = CreateWindowExW(
             WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
             CLASS,
@@ -442,7 +410,7 @@ fn create_popup(
         )
         .map_err(|_| "无法创建润色浮层。")?;
         let font = CreateFontW(
-            -scale(14),
+            -scale(15),
             0,
             0,
             0,
@@ -489,13 +457,14 @@ fn create_popup(
             }
             Ok(child)
         };
-        let pad = scale(16);
+        let pad = scale(22);
+        let action = ((width - 2 * pad - scale(12)) / 2).clamp(1, scale(116));
         let inner = (width - 2 * pad).max(1);
         add(
             w!("STATIC"),
-            "AI 润色 · 在线模型",
+            "润色预览",
             pad,
-            scale(12),
+            scale(18),
             inner,
             scale(24),
             0,
@@ -505,9 +474,9 @@ fn create_popup(
             w!("EDIT"),
             "正在生成，原文不会改变…",
             pad,
-            scale(42),
+            scale(52),
             inner,
-            (height - scale(132)).max(1),
+            (height - scale(160)).max(1),
             WS_BORDER.0
                 | WS_VSCROLL.0
                 | ES_READONLY as u32
@@ -519,7 +488,7 @@ fn create_popup(
             w!("STATIC"),
             "正在连接…",
             pad,
-            height - scale(82),
+            height - scale(98),
             inner,
             scale(36),
             0,
@@ -527,21 +496,21 @@ fn create_popup(
         )?);
         state.button.set(add(
             w!("BUTTON"),
-            "使用",
-            pad,
-            height - scale(40),
-            scale(100),
-            scale(28),
+            "替换选区",
+            width - pad - action,
+            height - scale(54),
+            action,
+            scale(36),
             BS_OWNERDRAW as u32,
             APPLY,
         )?);
         add(
             w!("BUTTON"),
             "取消",
-            pad + scale(112),
-            height - scale(40),
-            scale(100),
-            scale(28),
+            width - pad - 2 * action - scale(12),
+            height - scale(54),
+            action,
+            scale(36),
             BS_OWNERDRAW as u32,
             CANCEL,
         )?;
@@ -788,6 +757,12 @@ mod tests {
             assert_eq!(calls.get(), 0, "waiting is not a usable result");
             accept_update(&popup.state, update(Phase::Complete));
             assert!(IsWindowEnabled(popup.state.button.get()).as_bool());
+            if let Some(dir) = std::env::var_os("FLOWER_SETTINGS_PREVIEW_DIR") {
+                super::super::writing_ui::tests::write_client_bitmap(
+                    hwnd,
+                    &std::path::PathBuf::from(dir).join("polish.bmp"),
+                );
+            }
             let button = popup.state.button.get();
             SendMessageW(button, WM_LBUTTONDOWN, WPARAM(0), LPARAM(0));
             SendMessageW(button, WM_LBUTTONUP, WPARAM(0), LPARAM(0));

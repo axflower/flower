@@ -3,7 +3,7 @@ use windows::{
     core::w,
     Win32::{
         Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM},
-        Graphics::Gdi::{GetStockObject, GetSysColorBrush, COLOR_BTNFACE, DEFAULT_GUI_FONT},
+        Graphics::Gdi::*,
         System::LibraryLoader::GetModuleHandleW,
         UI::{
             Input::KeyboardAndMouse::{
@@ -56,6 +56,20 @@ pub(super) fn apply_decision_for(
 
 unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
+        WM_DRAWITEM if lp.0 != 0 => {
+            super::writing_ui::paint_action(
+                wp.0 == 1,
+                &*(lp.0 as *const windows::Win32::UI::Controls::DRAWITEMSTRUCT),
+            );
+            LRESULT(1)
+        }
+        WM_CTLCOLORSTATIC | WM_CTLCOLORBTN => {
+            use windows::Win32::Foundation::COLORREF;
+            let dc = HDC(wp.0 as *mut _);
+            SetBkColor(dc, COLORREF(0xffffff));
+            SetTextColor(dc, COLORREF(0x00332b1c));
+            LRESULT(GetStockObject(WHITE_BRUSH).0 as isize)
+        }
         WM_CLOSE => {
             // The loop owns destruction and restoration of the owner.
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 1);
@@ -107,7 +121,7 @@ pub(super) fn confirm_with_for(
         crate::writing::config::ApiProtocol::Responses => "Responses",
     };
     let disclosure: Vec<u16> = format!(
-        "本次文本将发送至：{}\n模型：{} · 协议：{}\n可能消耗账号额度或产生费用。数据留存、训练及地域处理受服务商隐私政策与条款约束，Flower 不保证零留存或不训练。\n取消无法撤回已发送文本。是否同意发送？",
+        "服务地址　{}\r\n模型　　　{} · {}\r\n\r\n发送可能消耗账号额度或产生费用。服务商的隐私政策及条款决定数据留存、训练和处理地区，Flower 无法保证零留存或不用于训练。已发送的内容无法撤回。",
         profile.base_url, profile.model, protocol
     ).encode_utf16().chain(Some(0)).collect();
     unsafe {
@@ -119,7 +133,7 @@ pub(super) fn confirm_with_for(
             hInstance: HINSTANCE(module.0),
             lpszClassName: class,
             hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
-            hbrBackground: GetSysColorBrush(COLOR_BTNFACE),
+            hbrBackground: HBRUSH(GetStockObject(WHITE_BRUSH).0),
             ..Default::default()
         });
         let hwnd = CreateWindowExW(
@@ -129,8 +143,8 @@ pub(super) fn confirm_with_for(
             WS_CAPTION | WS_SYSMENU,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
-            660,
-            310,
+            656,
+            364,
             owner,
             None,
             module,
@@ -140,6 +154,20 @@ pub(super) fn confirm_with_for(
         let controls = (|| -> windows::core::Result<(HWND, HWND)> {
             CreateWindowExW(
                 WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                w!("将文本发送给在线模型？"),
+                WS_CHILD | WS_VISIBLE,
+                28,
+                20,
+                576,
+                34,
+                hwnd,
+                HMENU(4 as *mut _),
+                module,
+                None,
+            )?;
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
                 w!("EDIT"),
                 windows::core::PCWSTR(disclosure.as_ptr()),
                 WS_CHILD
@@ -147,22 +175,22 @@ pub(super) fn confirm_with_for(
                     | WS_VSCROLL
                     | WS_TABSTOP
                     | WINDOW_STYLE((ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL) as u32),
-                20,
-                20,
-                605,
-                150,
+                28,
+                68,
+                584,
+                138,
                 hwnd,
-                None,
+                HMENU(5 as *mut _),
                 module,
                 None,
             )?;
             let check = CreateWindowExW(
                 WINDOW_EX_STYLE(0),
                 w!("BUTTON"),
-                w!("不再提示"),
+                w!("此连接和模型不再提示"),
                 WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX as u32),
-                20,
-                180,
+                28,
+                216,
                 260,
                 30,
                 hwnd,
@@ -174,11 +202,11 @@ pub(super) fn confirm_with_for(
                 WINDOW_EX_STYLE(0),
                 w!("BUTTON"),
                 w!("发送"),
-                WS_CHILD | WS_VISIBLE | WS_TABSTOP,
-                390,
-                220,
-                100,
-                30,
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_OWNERDRAW as u32),
+                500,
+                262,
+                112,
+                38,
                 hwnd,
                 HMENU(1 as *mut _),
                 module,
@@ -188,11 +216,11 @@ pub(super) fn confirm_with_for(
                 WINDOW_EX_STYLE(0),
                 w!("BUTTON"),
                 w!("取消"),
-                WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_DEFPUSHBUTTON as u32),
-                510,
-                220,
-                100,
-                30,
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_OWNERDRAW as u32),
+                376,
+                262,
+                112,
+                38,
                 hwnd,
                 HMENU(2 as *mut _),
                 module,
@@ -207,9 +235,28 @@ pub(super) fn confirm_with_for(
                 return Err("无法创建发送确认。".into());
             }
         };
-        let font = GetStockObject(DEFAULT_GUI_FONT);
+        let face = |size: i32, weight| {
+            CreateFontW(
+                -size,
+                0,
+                0,
+                0,
+                weight,
+                0,
+                0,
+                0,
+                DEFAULT_CHARSET.0 as u32,
+                0,
+                0,
+                CLEARTYPE_QUALITY.0 as u32,
+                0,
+                w!("Microsoft YaHei UI"),
+            )
+        };
+        let fonts = [face(15i32, 400), face(21, 600)];
         let mut child = GetWindow(hwnd, GW_CHILD).unwrap_or_default();
         while !child.is_invalid() {
+            let font = fonts[usize::from(GetDlgCtrlID(child) == 4)];
             SendMessageW(child, WM_SETFONT, WPARAM(font.0 as usize), LPARAM(1));
             child = GetWindow(child, GW_HWNDNEXT).unwrap_or_default();
         }
@@ -257,6 +304,9 @@ pub(super) fn confirm_with_for(
             let _ = EnableWindow(owner, true);
         }
         let _ = DestroyWindow(hwnd);
+        for font in fonts {
+            let _ = DeleteObject(font);
+        }
         if restore && IsWindow(owner).as_bool() {
             let _ = SetFocus(owner);
         }
@@ -286,7 +336,7 @@ mod tests {
                 model: "fixture-model".into(),
             };
             let answer = confirm_with_for(HWND::default(), &profile, |hwnd| unsafe {
-                let body = GetWindow(hwnd, GW_CHILD).unwrap();
+                let body = GetDlgItem(hwnd, 5).unwrap();
                 let mut text = vec![0u16; GetWindowTextLengthW(body) as usize + 1];
                 let count = GetWindowTextW(body, &mut text);
                 let text = String::from_utf16_lossy(&text[..count as usize]);

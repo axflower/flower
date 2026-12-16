@@ -61,7 +61,7 @@ class InstallerSourceTests(unittest.TestCase):
         source = (installer.REPO / "installer/flower.iss").read_text(encoding="utf-8-sig")
         self.assertIn("DisableDirPage=no", source)
         self.assertIn(r"DefaultDirName={commonpf64}\Flower", source)
-        self.assertIn("UsePreviousAppDir=no", source)
+        self.assertIn("UsePreviousAppDir=yes", source)
         self.assertIn(r"UninstallFilesDir={app}", source)
         self.assertIn(r"{app}\versions\{#BuildId}", source)
         self.assertNotIn("CreateInputDirPage", source)
@@ -133,8 +133,13 @@ class InstallerSourceTests(unittest.TestCase):
         run = source.split("[Run]", 1)[1].split("[Code]", 1)[0]
         self.assertIn('Parameters: "--start-input-method"', run)
         self.assertIn('Description: "启动 Flower"', run)
-        self.assertIn("postinstall nowait skipifsilent runasoriginaluser", run)
-        immediate, startup = run.strip().splitlines()
+        immediate, startup, default = run.strip().splitlines()
+        self.assertIn('Parameters: "--set-default"', default)
+        self.assertIn('Description: "设置 Flower 为默认输入法"', default)
+        for action in (immediate, default):
+            self.assertIn("postinstall skipifsilent runasoriginaluser; Check: CanStartFlower", action)
+            self.assertNotIn("unchecked", action)
+            self.assertNotIn("nowait", action)
         self.assertNotIn("unchecked", immediate)
         self.assertIn('Parameters: "--enable-startup"', startup)
         self.assertIn('Description: "开机自启动"', startup)
@@ -191,7 +196,8 @@ class InstallerSourceTests(unittest.TestCase):
         post = source.split("procedure CurStepChanged", 1)[1].split("procedure CurPageChanged", 1)[0]
         self.assertLess(post.index("SafeInstallPath"), post.index("if Exec(PayloadDir"))
         self.assertNotIn("PrepareInstallPath(", post)
-        self.assertNotIn("ExecAsOriginalUser", source)
+        self.assertLess(post.index("CanStartFlower"), post.index("ExecAsOriginalUser"))
+        self.assertIn('--migrate-startup', post)
         self.assertNotIn("install-user-files", source)
         self.assertLess(post.index("TrustedPayload"), post.index("if Exec(PayloadDir"))
         self.assertNotIn("UserFilesFailed", source)
@@ -200,6 +206,21 @@ class InstallerSourceTests(unittest.TestCase):
         self.assertLess(uninstall.index("SafeInstallPath"), uninstall.index("if not Exec(PathChecker"))
         self.assertLess(uninstall.index("TrustedPayload"), uninstall.index("if not Exec(PathChecker"))
         self.assertNotIn("PrepareInstallPath(", uninstall)
+
+    def test_upgrade_is_limited_to_owned_older_dual_arch_installation(self):
+        source = (installer.REPO / "installer/flower.iss").read_text(encoding="utf-8-sig")
+        ownership = source.split('function PreviousInstallation', 1)[1].split('procedure RestoreValue', 1)[0]
+        for gate in ['InstallerKey', 'UninstallString', 'ComparePackedVersion(OldVersion, NewVersion) >= 0',
+                     'SafeInstallPath(Dir)', 'ProtocolKey', 'OwnedServer(HKLM64', 'OwnedServer(HKLM32',
+                     'KeyboardCategory', 'UIElementCategory', 'ImmersiveCategory']:
+            self.assertIn(gate, ownership)
+        switch = source.split('procedure SwitchUpgrade;', 1)[1].split('function CanStartFlower', 1)[0]
+        for check in ['PreviousInstallation(', 'TrustedPayload', 'ExpectedSettingsHash', 'SwitchPending := True']:
+            self.assertLess(switch.index(check), switch.index('RegWriteStringValue('))
+        for view in ('HKLM32', 'HKLM64'):
+            self.assertIn(f'RestoreValue({view}, ServerKey', source)
+        self.assertIn('DirExists(PayloadDir) or FileExists(PayloadDir)', source)
+        self.assertNotIn('Exec(PreviousDir', source)
 
     def test_deferred_uninstall_safety_and_engine_file_contract(self):
         # Static Pascal wiring checks only: actual locked-DLL deletion needs a VM.
