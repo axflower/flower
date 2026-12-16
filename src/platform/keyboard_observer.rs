@@ -63,7 +63,13 @@ fn host_control_key(shared: &SharedActivation, context: &ITfContext, vk: usize) 
     }
     let control = [VK_CONTROL, VIRTUAL_KEY(0xa2), VIRTUAL_KEY(0xa3)]
         .into_iter().any(virtual_key_is_down);
-    if !control && !shared.try_borrow().ok().is_some_and(|s| s.as_ref().is_some_and(|a| a.writing_gesture.held & 1 != 0)) {
+    // Some hosts suppress line breaks on TestKeyDown alone. Also account for
+    // a Shift transition received before the keyboard snapshot catches up.
+    let enter = vk == 0x0d;
+    let newline = enter && [VK_SHIFT, VIRTUAL_KEY(0xa0), VIRTUAL_KEY(0xa1)]
+        .into_iter().any(virtual_key_is_down);
+    let mask = if enter { 1 | 4 } else { 1 };
+    if !control && !newline && !shared.try_borrow().ok().is_some_and(|s| s.as_ref().is_some_and(|a| a.writing_gesture.held & mask != 0 || (enter && a.shift.pressed.is_some()))) {
         return false;
     }
     // An explicit multi-modifier binding remains an IME command. Never claim
@@ -76,13 +82,13 @@ fn host_control_key(shared: &SharedActivation, context: &ITfContext, vk: usize) 
         return false;
     }
     let key = context_key(context).ok();
-    let Ok(mut state) = shared.try_borrow_mut() else { return control };
-    let Some(active) = state.as_mut() else { return control };
+    let Ok(mut state) = shared.try_borrow_mut() else { return control || newline };
+    let Some(active) = state.as_mut() else { return control || newline };
     let gesture = &mut active.writing_gesture;
-    let held = gesture.held & 1 != 0 && gesture.binding.is_some_and(|(ctx, epoch, generation, token)| {
+    let held = gesture.held & mask != 0 && gesture.binding.is_some_and(|(ctx, epoch, generation, token)| {
         Some(ctx) == key && epoch == active.focus_epoch && generation == active.context_generation.get() && token == active.token
     });
-    if !control && !held {
+    if !(control || held || newline || (enter && active.shift.pressed.is_some())) {
         return false;
     }
     // No actual callback is guaranteed after FALSE. Disarm a pending modifier

@@ -295,6 +295,30 @@ impl Drop for Download {
         }
     }
 }
+fn update_parameters(build: &str, installed: &str) -> Result<String, String> {
+    if !build.split_once('-').is_some_and(|(v, hash)| {
+        version(v).is_some()
+            && v == installed
+            && hash.len() == 12
+            && hash.bytes().all(|b| b.is_ascii_hexdigit())
+    }) {
+        return Err("无法确认当前版本目录，请使用正式安装包更新。".into());
+    }
+    Ok(format!(
+        "/SILENT /SUPPRESSMSGBOXES /NORESTART /FLOWERUPDATE={build}"
+    ))
+}
+
+fn update_exit(code: u32) -> Result<(), String> {
+    match code {
+        0 => Ok(()),
+        16 => Err("已更新，但当前用户的开机自启动未能迁移，请检查启动项。".into()),
+        _ => Err(format!(
+            "更新未完成（安装器退出码 {code}），请保留原目录并检查安装日志。"
+        )),
+    }
+}
+
 fn check_update() -> Result<(), String> {
     let mut info = Vec::new();
     fetch(None, 2 * 1024 * 1024, &mut info)?;
@@ -310,9 +334,16 @@ fn check_update() -> Result<(), String> {
         );
         return Ok(());
     };
+    let current = flower::platform::registration::validate_current_settings_installation()?;
+    let build = current
+        .parent()
+        .and_then(|p| p.file_name())
+        .and_then(|s| s.to_str())
+        .ok_or("无法识别安装目录。")?;
+    let args = update_parameters(build, installed)?;
     if message(
         &format!(
-            "发现 Flower {}（{:.1} MiB）\n\n从 GitHub 在后台下载完整安装器？校验完成后会再次询问。",
+            "发现 Flower {}（{:.1} MiB）\n\n现在从 GitHub 下载、校验并在原目录更新？将保留设置和词典。请先保存工作。安装器未签名，Windows 会要求管理员确认。",
             u.version,
             u.asset.size as f64 / 1048576.
         ),
@@ -342,29 +373,68 @@ fn check_update() -> Result<(), String> {
     if !verify(&locked, &u) {
         return Err("安装包大小或 SHA-256 不符，已取消安装。".into());
     }
-    if message(&format!("Flower {} 已通过 GitHub SHA-256 校验。\n\n安装包未签名。请先保存工作，启动安装向导并确认 Windows 提权提示。现在继续吗？",u.version),MB_YESNO|MB_DEFBUTTON2)!=IDYES{return Ok(());}
+    if flower::platform::registration::validate_current_settings_installation()? != current {
+        return Err("安装已变化，请重新检查更新。".into());
+    }
     use windows::Win32::UI::Shell::*;
+    let parameters: Vec<_> = args.encode_utf16().chain(Some(0)).collect();
     let name: Vec<_> = file.0.as_os_str().encode_wide().chain(Some(0)).collect();
     let mut exec = SHELLEXECUTEINFOW {
         cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
         fMask: SEE_MASK_NOCLOSEPROCESS,
         lpFile: PCWSTR(name.as_ptr()),
+        lpParameters: PCWSTR(parameters.as_ptr()),
         nShow: SW_SHOWNORMAL.0,
         ..Default::default()
     };
     unsafe {
-        ShellExecuteExW(&mut exec).map_err(|_| "未启动安装向导，原版本保持不变。")?;
-        if !exec.hProcess.is_invalid() {
-            use windows::Win32::System::Threading::*;
-            WaitForSingleObject(exec.hProcess, INFINITE);
-            let _ = windows::Win32::Foundation::CloseHandle(exec.hProcess);
+        use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+        use windows::Win32::System::Threading::*;
+        ShellExecuteExW(&mut exec).map_err(|_| "已取消提权或无法启动更新。")?;
+        if exec.hProcess.is_invalid() {
+            return Err("无法跟踪更新进程，请检查安装日志。".into());
         }
+        let mut code = 0;
+        let finished = WaitForSingleObject(exec.hProcess, INFINITE) == WAIT_OBJECT_0
+            && GetExitCodeProcess(exec.hProcess, &mut code).is_ok();
+        let _ = CloseHandle(exec.hProcess);
+        if !finished {
+            return Err("无法确认更新结果，请检查安装日志。".into());
+        }
+        update_exit(code)?;
     }
+    flower::platform::registration::verify_updated_installation(&current, &u.version)?;
+    message(
+        &format!(
+            "已更新到 Flower {}。请重新打开设置和使用输入法的应用，必要时注销后重新登录。",
+            u.version
+        ),
+        MB_OK | MB_ICONINFORMATION,
+    );
     Ok(())
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn upgrade_binds_only_the_installed_build_and_reports_partial_failure() {
+        assert_eq!(
+            update_parameters("1.2.3-0123abcdef45", "1.2.3").unwrap(),
+            "/SILENT /SUPPRESSMSGBOXES /NORESTART /FLOWERUPDATE=1.2.3-0123abcdef45"
+        );
+        for bad in [
+            "",
+            "1.2.2-0123abcdef45",
+            "1.2.3-0123abcdef45 /DIR=x",
+            "1.2.3-fffffffffffz",
+        ] {
+            assert!(update_parameters(bad, "1.2.3").is_err());
+        }
+        assert!(update_exit(0).is_ok());
+        for code in [1, 2, 5, 15, 16, 259] {
+            assert!(update_exit(code).is_err());
+        }
+    }
     #[test]
     #[ignore = "reads public GitHub release metadata and a checksum only, never launches setup"]
     fn github_public_update_probe() {

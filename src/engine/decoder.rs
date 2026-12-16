@@ -21,6 +21,178 @@ const RANKED_ABBREVIATION_COST: i64 = 512;
 const SPOKEN_BOUNDARY_COST: i64 = 2 * super::spoken_ranking::MAX_BONUS as i64;
 const SPOKEN_ABBREVIATION_COST: i64 = 384;
 
+// A verb may be far below the per-syllable beam. Match both words before
+// pruning, using only full readings backed by the active dictionary.
+type Word = (&'static str, &'static str);
+const OBJECTS: &[(Word, &[Word])] = &[
+    (
+        ("jian", "捡"),
+        &[
+            ("qiu", "球"),
+            ("wang'qiu", "网球"),
+            ("lan'qiu", "篮球"),
+            ("zu'qiu", "足球"),
+            ("ping'pang'qiu", "乒乓球"),
+            ("yu'mao'qiu", "羽毛球"),
+            ("pai'qiu", "排球"),
+            ("pi'qiu", "皮球"),
+            ("bang'qiu", "棒球"),
+            ("qiu'pai", "球拍"),
+            ("wang'qiu'pai", "网球拍"),
+            ("gang'bi", "钢笔"),
+            ("qian'bi", "铅笔"),
+            ("xiang'pi", "橡皮"),
+            ("ying'bi", "硬币"),
+            ("er'ji", "耳机"),
+            ("wan'ju", "玩具"),
+            ("kou'hong", "口红"),
+            ("kou'zhao", "口罩"),
+            ("zhi'pian", "纸片"),
+            ("yao'shi", "钥匙"),
+            ("qian'bao", "钱包"),
+            ("ping'zi", "瓶子"),
+            ("shi'tou", "石头"),
+            ("la'ji", "垃圾"),
+            ("shou'ji", "手机"),
+            ("dong'xi", "东西"),
+            ("shu'ye", "树叶"),
+            ("zhi'xie", "纸屑"),
+            ("bei'ke", "贝壳"),
+        ],
+    ),
+    (
+        ("jian", "剪"),
+        &[
+            ("tou'fa", "头发"),
+            ("zhi'jia", "指甲"),
+            ("liu'hai", "刘海"),
+            ("shu'zhi", "树枝"),
+            ("hua'zhi", "花枝"),
+            ("zhi'pian", "纸片"),
+            ("shi'pin", "视频"),
+        ],
+    ),
+    (
+        ("jian", "见"),
+        &[
+            ("ke'hu", "客户"),
+            ("peng'you", "朋友"),
+            ("jia'zhang", "家长"),
+            ("tong'shi", "同事"),
+        ],
+    ),
+    (
+        ("jian", "建"),
+        &[
+            ("wang'zhan", "网站"),
+            ("fang'zi", "房子"),
+            ("shu'ju'ku", "数据库"),
+            ("biao'ge", "表格"),
+            ("wang'qiu'chang", "网球场"),
+            ("lan'qiu'chang", "篮球场"),
+            ("zu'qiu'chang", "足球场"),
+            ("you'yong'chi", "游泳池"),
+        ],
+    ),
+    (
+        ("dai", "戴"),
+        &[
+            ("mao'zi", "帽子"),
+            ("yan'jing", "眼镜"),
+            ("shou'biao", "手表"),
+            ("kou'zhao", "口罩"),
+            ("er'ji", "耳机"),
+            ("tou'kui", "头盔"),
+            ("shou'tao", "手套"),
+            ("er'shi", "耳饰"),
+        ],
+    ),
+    (
+        ("dai", "带"),
+        &[
+            ("yu'san", "雨伞"),
+            ("yao'shi", "钥匙"),
+            ("hai'zi", "孩子"),
+            ("xing'li", "行李"),
+        ],
+    ),
+    (
+        ("qu", "去"),
+        &[
+            ("gong'si", "公司"),
+            ("xue'xiao", "学校"),
+            ("tu'shu'guan", "图书馆"),
+            ("shi'chang", "市场"),
+        ],
+    ),
+    (
+        ("qu", "取"),
+        &[
+            ("kuai'di", "快递"),
+            ("bao'guo", "包裹"),
+            ("xing'li", "行李"),
+            ("wai'mai", "外卖"),
+        ],
+    ),
+    (
+        ("chuan", "穿"),
+        &[
+            ("yi'fu", "衣服"),
+            ("xie'zi", "鞋子"),
+            ("wa'zi", "袜子"),
+            ("wai'tao", "外套"),
+        ],
+    ),
+];
+
+fn object_edges(raw: &str, mut emit: impl FnMut(Word, Word, usize)) {
+    for &(verb, objects) in OBJECTS {
+        let Some(rest) = raw.strip_prefix(verb.0) else {
+            continue;
+        };
+        let rest = rest.strip_prefix('\'').unwrap_or(rest);
+        for &object in objects {
+            let mut tail = rest;
+            if object.0.split('\'').all(|part| {
+                let Some(after) = tail.strip_prefix(part) else {
+                    return false;
+                };
+                tail = after.strip_prefix('\'').unwrap_or(after);
+                true
+            }) {
+                emit(verb, object, raw.len() - tail.len());
+            }
+        }
+    }
+}
+
+fn add_object_edges(lexicon: &Lexicon, raw: &str, start: usize, edges: &mut Vec<Choice>) {
+    object_edges(raw, |verb, object, consumed| {
+        // Motion verbs also link cities. Inside a sentence keep the previous
+        // word boundary (先去 | 学校) and let the normal context model decide.
+        if start != 0 && verb.1 == "去" {
+            return;
+        }
+        let (Some(mut left), Some(mut right)) = (
+            lexicon.exact_word(verb.0, verb.1),
+            lexicon.exact_word(object.0, object.1),
+        ) else {
+            return;
+        };
+        left.apply_ranked_base_score(true);
+        right.apply_ranked_base_score(true);
+        // A recognized pair pays one lexical cost. Context and learning
+        // still see both events and are applied by the ordinary graph path.
+        left.score += right.score + RANKED_WORD_COST;
+        left.candidate.text.push_str(object.1);
+        left.candidate.comment.push('\'');
+        left.candidate.comment.push_str(object.0);
+        left.events.extend(right.events);
+        left.consumed = consumed;
+        edges.push(left);
+    });
+}
+
 pub(crate) fn lexical_score(weight: u32, characters: usize) -> i64 {
     let logarithm = 31 - weight.leading_zeros();
     let bucket = 1u64 << logarithm;
@@ -349,6 +521,21 @@ fn decode_ranked_lanes(
         rank_choices(&mut output, ranking);
         return output;
     }
+    // Unranked clients also need a complete direct match. Leave exact words
+    // and their learning identities in front of composed alternatives.
+    if spoken && ranking.is_none() {
+        let mut pairs = Vec::new();
+        add_object_edges(lexicon, raw, 0, &mut pairs);
+        for pair in pairs {
+            if pair.consumed == raw.len()
+                && !output
+                    .iter()
+                    .any(|c| c.candidate.text == pair.candidate.text)
+            {
+                output.push(pair);
+            }
+        }
+    }
     let mut whole_mixed = Vec::new();
     let mut graph: Vec<Vec<Path>> = vec![Vec::new(); raw.len() + 1];
     graph[0].push(Path {
@@ -369,7 +556,14 @@ fn decode_ranked_lanes(
         if previous.raw.len() + 1 == raw.len()
             && raw.starts_with(&previous.raw)
             && ranking.map(|(_, prefix)| prefix) == previous.prefix.as_deref()
-            && !(0..previous.start).any(|start| lexicon.may_end_edge(&raw[start..]))
+            && !(0..previous.start).any(|start| {
+                let tail = &raw[start..];
+                let mut new_pair = false;
+                if spoken && ranking.is_some() {
+                    object_edges(tail, |_, _, len| new_pair |= len == tail.len());
+                }
+                new_pair || lexicon.may_end_edge(tail)
+            })
         {
             resume = previous.start;
             *expanded = previous.expanded;
@@ -429,6 +623,9 @@ fn decode_ranked_lanes(
         if let Some((snapshot, prefix)) = ranking {
             for edge in &mut edges {
                 edge.apply_ranked_base_score(spoken);
+            }
+            if spoken {
+                add_object_edges(lexicon, &raw[start..], start, &mut edges);
             }
             // Evaluate every enumerated edge against surviving path contexts
             // before the bounded per-end cap, not only after Top-K decoding.
@@ -532,7 +729,7 @@ fn decode_ranked_lanes(
                         } else {
                             edge.supplemental_score
                         },
-                    words: path.words + 1,
+                    words: path.words + edge.events.len().max(1),
                     abbreviated: path.abbreviated + edge.abbreviated,
                 });
             }
@@ -738,6 +935,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn object_pairs_are_attested_and_require_full_syllables() {
+        let lexicon = Lexicon::builtin().unwrap();
+        let mut seen = HashSet::new();
+        let mut missing = Vec::new();
+        for &(verb, objects) in OBJECTS {
+            assert!(lexicon.contains_exact_pair(verb.0, verb.1));
+            for &object in objects {
+                assert!(seen.insert((verb, object)));
+                if !lexicon.contains_exact_pair(object.0, object.1) {
+                    missing.push(object);
+                }
+            }
+        }
+        assert!(missing.is_empty(), "{missing:?}");
+        assert!(decode(&lexicon, "jianwangqiu")
+            .iter()
+            .any(|c| c.candidate.text == "捡网球" && c.events.len() == 2));
+        for raw in ["jianwq", "ji'anwangqiu", "jianwan'gqiu", "jwangqiu"] {
+            object_edges(raw, |_, _, _| panic!("invalid pair for {raw}"));
+        }
+    }
+
+    #[test]
     fn incremental_frontier_matches_fresh_beams_and_learning_events() {
         let lexicon = Lexicon::builtin().unwrap();
         let mut snapshot = RankingSnapshot::default();
@@ -753,6 +973,8 @@ mod tests {
             "womzdtkoujianba",
             "yihuirjian",
             "chongqingshizhangjiang",
+            "bangwojianwangqiu",
+            "jianyumaoqiule",
             "xi'anren",
             "nihaonihaonihao",
         ] {

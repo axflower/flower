@@ -324,6 +324,10 @@ fn paint_button(item: &windows::Win32::UI::Controls::DRAWITEMSTRUCT) {
                 WHITE
             }
         };
+        // RoundRect leaves the four corners untouched on an owner-drawn DC.
+        let sidebar = nav || matches!(item.CtlID as i32, SET_DEFAULT_ID | UPDATE_ID);
+        SetDCBrushColor(item.hDC, if sidebar { BACKGROUND } else { WHITE });
+        FillRect(item.hDC, &item.rcItem, HBRUSH(GetStockObject(DC_BRUSH).0));
         SetDCBrushColor(item.hDC, fill);
         SetDCPenColor(item.hDC, if primary || nav { fill } else { BORDER });
         let r = item.rcItem;
@@ -465,7 +469,24 @@ pub fn run_settings_app() -> Result<(), String> {
     let cursor = unsafe { LoadCursorW(HINSTANCE::default(), IDC_ARROW) }
         .map_err(|error| format!("无法加载窗口光标：{error}"))?;
     let background = unsafe { GetSysColorBrush(COLOR_BTNFACE) };
+    // Shared module resources live for the lifetime of the settings process.
+    let icon = |metric| unsafe {
+        use windows::Win32::UI::WindowsAndMessaging::*;
+        let size = GetSystemMetrics(metric);
+        LoadImageW(
+            instance,
+            PCWSTR(crate::registration::FLOWER_ICON_RESOURCE_ID as usize as *const u16),
+            IMAGE_ICON,
+            size,
+            size,
+            LR_SHARED,
+        )
+        .map(|handle| HICON(handle.0))
+        .unwrap_or_default()
+    };
     let window_class = WNDCLASSEXW {
+        hIcon: icon(windows::Win32::UI::WindowsAndMessaging::SM_CXICON),
+        hIconSm: icon(windows::Win32::UI::WindowsAndMessaging::SM_CXSMICON),
         cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
         style: CS_HREDRAW | CS_VREDRAW,
         lpfnWndProc: Some(settings_window_proc),
@@ -4366,6 +4387,22 @@ mod tests {
             let bitmap = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut bits, None, 0).unwrap();
             let old = SelectObject(dc, HGDIOBJ::from(bitmap));
             let rendered = PrintWindow(hwnd.0, dc.0, 1); // PW_CLIENTONLY
+            if path.file_name().is_some_and(|name| name == "settings.bmp") {
+                let dpi = GetDpiForWindow(hwnd).max(BASE_DPI);
+                for top in [352, 404] {
+                    let left = scaled(28, dpi);
+                    let y = scaled(top, dpi);
+                    for x in [left, left + scaled(132, dpi) - 1] {
+                        for corner in [y, y + scaled(38, dpi) - 1] {
+                            assert_eq!(GetPixel(dc, x, corner), BACKGROUND);
+                        }
+                    }
+                    assert_eq!(
+                        GetPixel(dc, left + scaled(6, dpi), y + scaled(12, dpi)),
+                        WHITE
+                    );
+                }
+            }
             let byte_count = (width * height * 4) as usize;
             let mut bytes = Vec::with_capacity(54 + byte_count);
             bytes.extend_from_slice(b"BM");

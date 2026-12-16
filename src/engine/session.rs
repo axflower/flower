@@ -1140,6 +1140,15 @@ impl PinyinSession {
                     .then_with(|| a.candidate.text.cmp(&b.candidate.text))
             });
         }
+        // A standalone syllable remains unambiguous even with a city-biased
+        // host prefix. Explicit separators, longer phrases and pins win as usual.
+        if self.raw == "xian" && self.lexicon.uses_spoken_ranking() {
+            if let Some(i) = self.choices.iter().position(|c| {
+                c.consumed == 4 && c.candidate.comment == "xian" && c.candidate.text == "先"
+            }) {
+                self.choices[..=i].rotate_right(1);
+            }
+        }
         use super::CandidatePreference::{Hide, Lower, Pin};
         if let Some(snapshot) = self
             .ranking_snapshot
@@ -1843,6 +1852,30 @@ mod candidate_contract_tests {
             s.next_page().unwrap();
         }
         panic!("missing {text}");
+    }
+
+    #[test]
+    fn xian_respects_manual_city_pin_and_hidden_syllable() {
+        use crate::engine::{CandidatePreference, RankingSnapshot};
+        for (text, reading, preference) in [
+            ("西安", "xi'an", CandidatePreference::Pin),
+            ("先", "xian", CandidatePreference::Hide),
+        ] {
+            let mut s = PinyinSession::new().unwrap();
+            let mut snapshot = RankingSnapshot::default();
+            snapshot
+                .preferences
+                .entry(text.into())
+                .or_default()
+                .insert(reading.into(), preference);
+            s.set_ranking_snapshot(Arc::new(snapshot));
+            type_text(&mut s, "xian");
+            if preference == CandidatePreference::Pin {
+                assert_eq!(s.current_page()[0].text, "西安");
+            } else {
+                assert!(s.candidates().iter().all(|c| c.text != "先"));
+            }
+        }
     }
 
     #[test]

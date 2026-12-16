@@ -212,8 +212,57 @@ fn unsplit_syllables_and_explicit_boundaries() {
 }
 
 #[test]
+fn shift_enter_leaves_the_host_in_charge_even_during_composition() {
+    let newline = KeyEvent::new(Key::Enter, Modifiers::SHIFT);
+    assert!(flower::engine::map_windows_virtual_key(13, Modifiers::SHIFT).is_none());
+    for raw in ["", "nihao"] {
+        let mut router = type_raw(raw, 7);
+        assert!(!router.test_key(newline).unwrap());
+        let result = router.process_key(newline).unwrap();
+        assert!(!result.handled && result.commit.is_none());
+        if !raw.is_empty() {
+            assert!(router.is_composing());
+            assert_eq!(
+                router
+                    .process_key(KeyEvent::plain(Key::Space))
+                    .unwrap()
+                    .commit
+                    .as_deref(),
+                Some("你好")
+            );
+        }
+    }
+}
+
+#[test]
 fn action_sequences_and_travel_keep_their_readings_and_commit() {
     for (prefix, raw, expected) in [
+        ("我在", "xian", "先"),
+        ("今天", "xian", "先"),
+        ("去", "xian", "先"),
+        ("", "jianwangqiu", "捡网球"),
+        ("", "jian'wang'qiu", "捡网球"),
+        ("", "bangwojianwangqiu", "帮我捡网球"),
+        ("", "jianyumaoqiu", "捡羽毛球"),
+        ("", "jianpingpangqiu", "捡乒乓球"),
+        ("", "jianlanqiu", "捡篮球"),
+        ("", "jianzuqiu", "捡足球"),
+        ("", "jianyaoshi", "捡钥匙"),
+        ("", "jianyingbi", "捡硬币"),
+        ("", "jianwangqiupai", "捡网球拍"),
+        ("", "jianwangqiuchang", "建网球场"),
+        ("", "jianzuqiuchang", "建足球场"),
+        ("", "qugongsi", "去公司"),
+        ("", "quxuexiao", "去学校"),
+        ("", "xianquxuexiao", "先去学校"),
+        ("", "xianqugongsi", "先去公司"),
+        ("", "qujianwangqiu", "去捡网球"),
+        ("", "qukuaidi", "取快递"),
+        ("", "quzhengfu", "区政府"),
+        ("", "jiankehu", "见客户"),
+        ("", "jiantoufa", "剪头发"),
+        ("", "jianwangzhan", "建网站"),
+        ("", "daiyanjing", "戴眼镜"),
         ("", "xianquchifanba", "先去吃饭吧"),
         ("现在", "xianquchifanba", "先去吃饭吧"),
         ("我们", "xianquchifanba", "先去吃饭吧"),
@@ -255,6 +304,16 @@ fn action_sequences_and_travel_keep_their_readings_and_commit() {
         let update = router.process_key(KeyEvent::plain(Key::Space)).unwrap();
         assert_eq!(update.commit.as_deref(), Some(expected));
         assert!(!router.is_composing());
+        if expected == "捡网球" {
+            assert_eq!(
+                router
+                    .pending_learning()
+                    .iter()
+                    .map(|e| (e.pinyin.as_str(), e.text.as_str()))
+                    .collect::<Vec<_>>(),
+                [("jian", "捡"), ("wang'qiu", "网球")]
+            );
+        }
         if raw == "xianquchifanba" {
             let words: Vec<_> = router
                 .pending_learning()

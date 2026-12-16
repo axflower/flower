@@ -125,6 +125,7 @@ impl KeyEvent {
 
     /// Command shortcuts remain host-owned except the exact script toggle.
     pub const fn is_passthrough(self) -> bool {
-        self.modifiers.is_command() && !self.is_script_toggle()
+        (matches!(self.key, Key::Enter) && self.modifiers.shift)
+            || (self.modifiers.is_command() && !self.is_script_toggle())
     }
 }

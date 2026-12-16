@@ -203,6 +203,38 @@ fn native_trace_shift_uppercase_and_caps_restore_base_mode() {
 }
 
 #[test]
+fn native_tsf_shift_enter_never_claims_a_line_break_or_toggles_english() {
+    unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.ok().unwrap();
+    let _apartment = Apartment;
+    let host = NativeDocument::new().unwrap();
+    let (service, shared) = basic_service(&host);
+    let keys = RoutedKeys::new(&host, &service, &shared);
+    for composing in [false, true] {
+        if composing { assert!(keys.down(&host.context, 0x4e, Modifiers::NONE, false)); }
+        let before = read_document(&host, None);
+        assert!(!keys.down(&host.context, 0xa0, Modifiers::SHIFT, false));
+        assert!(!keys.down(&host.context, 13, Modifiers::SHIFT, false));
+        keys.up(&host.context, 13, Modifiers::SHIFT, false);
+        keys.up(&host.context, 0xa0, Modifiers::NONE, false);
+        {
+            let _keyboard = RoutedKeys::keyboard(Modifiers::SHIFT, false);
+            let sink = &keys.sink;
+            unsafe {
+                assert!(!sink.OnKeyDown(&host.context, WPARAM(0xa0), LPARAM(0x2a0001)).unwrap().as_bool());
+                for lp in [LPARAM(1), LPARAM(1 << 30)] {
+                    assert!(!sink.OnTestKeyDown(&host.context, WPARAM(13), lp).unwrap().as_bool());
+                    assert!(!sink.OnKeyDown(&host.context, WPARAM(13), lp).unwrap().as_bool());
+                }
+            }
+        }
+        let _keyboard = RoutedKeys::keyboard(Modifiers::NONE, false);
+        assert!(!unsafe { keys.sink.OnKeyUp(&host.context, WPARAM(0xa0), LPARAM(0x2a0001)) }.unwrap().as_bool());
+        assert!(!shared.borrow().as_ref().unwrap().english);
+        assert_eq!(read_document(&host, None), before);
+    }
+}
+
+#[test]
 fn native_tsf_clipboard_is_never_claimed_even_with_late_keyboard_state() {
     unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.ok().unwrap();
     let _apartment = Apartment;

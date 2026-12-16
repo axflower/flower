@@ -37,11 +37,17 @@ class InstallerSourceTests(unittest.TestCase):
         source = (installer.REPO / "installer/flower.iss").read_text(encoding="utf-8-sig")
         icons = source.split("[Icons]", 1)[1].split("[Run]", 1)[0]
         self.assertIn(r'Name: "{commonprograms}\Flower\启动 Flower";', icons)
-        self.assertIn(r'Name: "{commonprograms}\Flower\停用 Flower";', icons)
+        self.assertIn(r'Name: "{commonprograms}\Flower\Flower 设置";', icons)
+        self.assertEqual(len([line for line in icons.splitlines() if line.strip()]), 2)
+        cleanup = source.split('[InstallDelete]', 1)[1].split('[Icons]', 1)[0]
+        self.assertEqual(set(cleanup.strip().splitlines()), {
+            rf'Type: files; Name: "{{commonprograms}}\Flower\{name}.lnk"'
+            for name in ['停用 Flower', '关闭 Flower', '关闭开机自启动', 'Flower 安装说明']
+        })
         self.assertNotIn("当前用户", icons)
         self.assertNotIn("(", icons)
         self.assertIn('Parameters: "enable"', icons)
-        self.assertIn('Parameters: "disable"', icons)
+        self.assertNotIn('Parameters: "disable"', icons)
         self.assertNotIn("runas", icons)
 
     def test_non_elevated_copy_and_handle_only_rollback_contract(self):
@@ -165,12 +171,13 @@ class InstallerSourceTests(unittest.TestCase):
     def test_startup_is_user_owned_silent_and_never_cleaned_by_uninstaller(self):
         source = (installer.REPO / "installer/flower.iss").read_text(encoding="utf-8-sig")
         icons = source.split("[Icons]", 1)[1].split("[Run]", 1)[0]
-        self.assertIn(r'\关闭开机自启动";', icons)
-        self.assertIn('Parameters: "--disable-startup"', icons)
+        self.assertNotIn('关闭开机自启动', icons)
+        self.assertNotIn('Parameters: "--disable-startup"', icons)
         self.assertNotIn("runas", icons)
         self.assertNotIn("启用并打开设置", source)
         uninstall = source.split("function InitializeUninstall", 1)[1]
-        self.assertIn("先运行“关闭开机自启动”再“停用 Flower”", uninstall)
+        self.assertIn("flower-settings.exe --disable-startup", uninstall)
+        self.assertIn("flower-register.exe disable", uninstall)
         for forbidden in ["HKEY_USERS", "HKU", "RegLoadKey", "RegDeleteValue",
                           "allusersstartup", "schtasks", "[UninstallRun]"]:
             self.assertNotIn(forbidden, source)
@@ -221,6 +228,21 @@ class InstallerSourceTests(unittest.TestCase):
             self.assertIn(f'RestoreValue({view}, ServerKey', source)
         self.assertIn('DirExists(PayloadDir) or FileExists(PayloadDir)', source)
         self.assertNotIn('Exec(PreviousDir', source)
+
+    def test_ota_cannot_fall_through_to_first_install_or_reapply_user_choices(self):
+        source = (installer.REPO / 'installer/flower.iss').read_text(encoding='utf-8-sig')
+        self.assertIn('UsePreviousAppDir=yes', source)
+        self.assertIn('PrivilegesRequired=admin', source)
+        self.assertIn("WizardSilent = (UpdateFrom <> '')", source)
+        self.assertIn("{param:FLOWERUPDATE|}", source)
+        prepare = source.split('function PrepareToInstall', 1)[1].split('procedure CurStepChanged', 1)[0]
+        check = prepare.index("WizardSilent and ((PreviousDir = '') or (ExtractFileName(PreviousDir) <> UpdateFrom))")
+        self.assertLess(prepare.index('PreviousDir := PreviousInstallation(Root)'), check)
+        self.assertLess(prepare.index('Exit;', check), prepare.index('InstallRootAvailable(Root)'))
+        self.assertIn("Result := (PreviousDir = '') and CanStartFlowerPayload", source)
+        self.assertIn('if StartupMigrationFailed then Result := 16', source)
+        self.assertIn('if RegistrationFailed then Result := 15', source)
+        self.assertIn('if UninstallSilent then', source)
 
     def test_deferred_uninstall_safety_and_engine_file_contract(self):
         # Static Pascal wiring checks only: actual locked-DLL deletion needs a VM.

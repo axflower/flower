@@ -1253,6 +1253,28 @@ pub fn unregister() -> Result<OperationOutcome, OperationError> {
     execute_unregistration(&mut backend)
 }
 
+/// Check that both registered servers moved to the requested build under the
+/// same installation root. The settings process itself still runs from the old one.
+pub fn verify_updated_installation(previous: &Path, version: &str) -> Result<(), String> {
+    let _apartment = ComApartment::initialize()?;
+    let error = "更新后未检测到预期的双架构注册，请检查安装日志。";
+    let dll = inspect_com(KEY_WOW64_64KEY, None)?.dll_path.ok_or(error)?;
+    let dir = super::install_path::normalize_runtime_directory(dll.parent().ok_or(error)?)?;
+    let build = dir.file_name().and_then(|n| n.to_str()).ok_or(error)?;
+    if dir.parent() != previous.parent().and_then(Path::parent)
+        || !build.split_once('-').is_some_and(|(v, hash)| {
+            v == version && hash.len() == 12 && hash.bytes().all(|b| b.is_ascii_hexdigit())
+        })
+        || !dir.join("flower-settings.exe").is_file()
+        || !WindowsRegistrationBackend
+            .inspect_registration(Some(&dll))?
+            .is_complete()
+    {
+        return Err(error.into());
+    }
+    Ok(())
+}
+
 /// Read-only ownership gate for the current installed settings executable.
 /// Does not register, enable, or write current-user configuration.
 pub fn validate_current_settings_installation() -> Result<PathBuf, String> {

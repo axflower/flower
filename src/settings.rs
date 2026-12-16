@@ -83,7 +83,14 @@ impl WritingShortcut {
         }
         !matches!(
             (self.key, self.modifiers),
-            (0x46, 5) | (0x1b, 1) | (0x1b, 5) | (0x09, 2) | (0x73, 2) | (0x4c, 8) | (0x09, 8)
+            (0x0d, SHORTCUT_SHIFT)
+                | (0x46, 5)
+                | (0x1b, 1)
+                | (0x1b, 5)
+                | (0x09, 2)
+                | (0x73, 2)
+                | (0x4c, 8)
+                | (0x09, 8)
         ) && !(self.key == 0x2e && self.modifiers & 3 == 3)
     }
 
@@ -235,6 +242,24 @@ impl<'de> Deserialize<'de> for WritingShortcuts {
             value.expand = defaults
                 .expand
                 .filter(|s| *s != value.draft && *s != value.polish);
+        }
+        // Older releases allowed a writing binding to steal the host newline.
+        let newline = WritingShortcut::new(0x0d, SHORTCUT_SHIFT);
+        if value.expand == Some(newline) {
+            value.expand = None;
+        }
+        for binding in [value.draft, value.polish] {
+            if binding == newline {
+                let replacement = (0x31..=0x39)
+                    .map(|key| WritingShortcut::new(key, SHORTCUT_CTRL | SHORTCUT_SHIFT))
+                    .find(|&s| s != value.draft && s != value.polish && Some(s) != value.expand)
+                    .unwrap();
+                if value.draft == newline {
+                    value.draft = replacement;
+                } else {
+                    value.polish = replacement;
+                }
+            }
         }
         Ok(value)
     }
@@ -835,6 +860,13 @@ mod tests {
 
     #[test]
     fn writing_shortcuts_migrate_to_custom_chords_and_round_trip() {
+        let migrated: WritingShortcuts = serde_json::from_str(
+            r#"{"version":2,"draft":{"key":49,"modifiers":5},"polish":{"key":13,"modifiers":4}}"#,
+        )
+        .unwrap();
+        assert!(migrated.is_valid());
+        assert_eq!(migrated.draft, WritingShortcuts::default().draft);
+        assert!(!WritingShortcut::new(13, SHORTCUT_SHIFT).is_supported());
         let old: Settings = serde_json::from_str("{}").unwrap();
         assert_eq!(old.writing_shortcuts, WritingShortcuts::default());
         assert_eq!(old.writing_shortcuts.draft.label(), "Ctrl+Shift+1");

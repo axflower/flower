@@ -88,12 +88,15 @@ Root: HKLM64; Subkey: "Software\Classes\flower-settings-3d5b7cb1\shell\open"; Fl
 Root: HKLM64; Subkey: "Software\Classes\flower-settings-3d5b7cb1\shell\open\command"; ValueType: string; ValueData: """{app}\versions\{#BuildId}\flower-settings.exe"""; Flags: uninsdeletevalue uninsdeletekeyifempty
 #endif
 
+[InstallDelete]
+Type: files; Name: "{commonprograms}\Flower\停用 Flower.lnk"
+Type: files; Name: "{commonprograms}\Flower\关闭 Flower.lnk"
+Type: files; Name: "{commonprograms}\Flower\关闭开机自启动.lnk"
+Type: files; Name: "{commonprograms}\Flower\Flower 安装说明.lnk"
+
 [Icons]
 Name: "{commonprograms}\Flower\启动 Flower"; Filename: "{app}\versions\{#BuildId}\flower-register.exe"; Parameters: "enable"; IconFilename: "{app}\versions\{#BuildId}\flower-settings.exe"
-Name: "{commonprograms}\Flower\停用 Flower"; Filename: "{app}\versions\{#BuildId}\flower-register.exe"; Parameters: "disable"; IconFilename: "{app}\versions\{#BuildId}\flower-settings.exe"
 Name: "{commonprograms}\Flower\Flower 设置"; Filename: "{app}\versions\{#BuildId}\flower-settings.exe"
-Name: "{commonprograms}\Flower\关闭开机自启动"; Filename: "{app}\versions\{#BuildId}\flower-settings.exe"; Parameters: "--disable-startup"
-Name: "{commonprograms}\Flower\Flower 安装说明"; Filename: "{app}\versions\{#BuildId}\INSTALLER-README.txt"
 
 [Run]
 Filename: "{app}\versions\{#BuildId}\flower-settings.exe"; Parameters: "--start-input-method"; Description: "启动 Flower"; Flags: postinstall skipifsilent runasoriginaluser; Check: CanStartFlower
@@ -116,6 +119,8 @@ var
   PathCheckerReady: Boolean;
   PreviousDir, OldNative, OldWow, NewNative, NewWow: String;
   SwitchPending: Boolean;
+  UpdateFrom: String;
+  StartupMigrationFailed: Boolean;
 
 function CreateFileW(Name: String; Access, Share: LongWord; Security: LongWord;
   Creation, Attributes: LongWord; Template: THandle): THandle;
@@ -386,7 +391,7 @@ begin
      not OwnedRegistrationComplete then RaiseException('无法切换 Flower 双架构注册。');
 end;
 
-function CanStartFlower: Boolean;
+function CanStartFlowerPayload: Boolean;
 begin
   Result := False;
   if RegistrationFailed then Exit;
@@ -398,12 +403,30 @@ begin
     '{#ExpectedSettingsHash}') = 0;
 end;
 
+function CanStartFlower: Boolean;
+begin
+  Result := (PreviousDir = '') and CanStartFlowerPayload;
+end;
+
 function InitializeSetup: Boolean;
 begin
   RegistrationFailed := True;
-  Result := not WizardSilent;
+  UpdateFrom := ExpandConstant('{param:FLOWERUPDATE|}');
+  Result := WizardSilent = (UpdateFrom <> '');
   if not Result then
-    SuppressibleMsgBox('此测试版安装器仅支持交互安装。', mbError, MB_OK, IDOK);
+    SuppressibleMsgBox('首次安装请使用交互向导，自动更新请从 Flower 设置启动。', mbError, MB_OK, IDOK);
+end;
+
+function ShouldSkipPage(PageID: Integer): Boolean;
+begin
+  Result := False;
+  { Older clients launch without arguments. Keep the Ready confirmation. }
+  if WizardSilent or not RegKeyExists(HKLM64, InstallerKey) then Exit;
+  if (PageID = wpWelcome) or (PageID = wpLicense) or (PageID = wpInfoBefore) or
+     (PageID = wpSelectDir) then begin
+    ExtractPathChecker;
+    Result := PreviousInstallation(WizardDirValue) <> '';
+  end;
 end;
 
 function NextButtonClick(CurPageID: Integer): Boolean;
@@ -441,6 +464,10 @@ begin
   Root := ExpandConstant('{app}');
   ExtractPathChecker;
   PreviousDir := PreviousInstallation(Root);
+  if WizardSilent and ((PreviousDir = '') or (ExtractFileName(PreviousDir) <> UpdateFrom)) then begin
+    Result := '原安装目录、版本或注册已变化，已取消自动更新。';
+    Exit;
+  end;
   if PreviousDir <> '' then begin
     if DirExists(PayloadDir) or FileExists(PayloadDir) then Result := '新版本目录已存在，无法安全升级。';
   end else begin
@@ -475,12 +502,14 @@ begin
     if PreviousDir <> '' then begin
       RegistrationFailed := not SwitchPending or not OwnedRegistrationComplete or
         not MatchesValue(HKLM64, ProtocolKey, '', '"' + PayloadDir + '\flower-settings.exe"');
-      if not RegistrationFailed and CanStartFlower then begin
+      if not RegistrationFailed and CanStartFlowerPayload then begin
         SwitchPending := False;
         if not ExecAsOriginalUser(PayloadDir + '\flower-settings.exe',
           '--migrate-startup "' + PreviousDir + '\flower-settings.exe"', PayloadDir,
-          SW_HIDE, ewWaitUntilTerminated, ExitCode) or (ExitCode <> 0) then
-          MsgBox('当前用户的开机自启动未能迁移，请检查启动项。', mbInformation, MB_OK);
+          SW_HIDE, ewWaitUntilTerminated, ExitCode) or (ExitCode <> 0) then begin
+          StartupMigrationFailed := True;
+          SuppressibleMsgBox('当前用户的开机自启动未能迁移，请检查启动项。', mbInformation, MB_OK, IDOK);
+        end;
       end else RegistrationFailed := True;
     end else if Exec(PayloadDir + '\flower-register.exe',
       'register --dll "' + PayloadDir + '\flower.dll"', PayloadDir,
@@ -494,8 +523,9 @@ begin
     WizardForm.FinishedLabel.Caption :=
       'Flower 注册失败。文件和卸载入口已保留，不能将本次安装视为成功。请查看安装日志并修复或卸载后重试。';
     SuppressibleMsgBox(WizardForm.FinishedLabel.Caption, mbError, MB_OK, IDOK);
-  end else
-    WizardForm.FinishedLabel.Caption :=
+  end else if PreviousDir <> '' then
+    WizardForm.FinishedLabel.Caption := 'Flower 已更新，保留原有设置和词典。请重新打开应用，必要时注销后重新登录。'
+  else WizardForm.FinishedLabel.Caption :=
       '安装完成。设为默认会为当前用户启用 Flower，并让不同应用共用输入法。升级后请重新打开应用，必要时注销后重新登录。';
 end;
 
@@ -509,6 +539,7 @@ end;
 function GetCustomSetupExitCode: Integer;
 begin
   Result := 0;
+  if StartupMigrationFailed then Result := 16;
   if RegistrationFailed then Result := 15;
 end;
 
@@ -523,7 +554,7 @@ begin
     Exit;
   end;
   if SuppressibleMsgBox(
-    '请确认每个用户已先运行“关闭开机自启动”再“停用 Flower”，并保存工作。可正常关闭应用以减少占用；未退出的宿主不阻止注销和延后文件清理，占用文件可能需要稍后重启才能删除。卸载不会自动强制结束应用或重启，也不会替任何账户清理自启动或停用；未关闭的自启动项可能成为失效引用。用户词典和设置均保留。是否继续？',
+    '请确认各用户已切换到其他输入法，并在“Flower 设置”快捷方式的目标目录以普通权限依次运行 flower-settings.exe --disable-startup 和 flower-register.exe disable，并保存工作。可正常关闭应用以减少占用；未退出的宿主不阻止注销和延后文件清理，占用文件可能需要稍后重启才能删除。卸载不会自动强制结束应用或重启，也不会替任何账户清理自启动或停用；未关闭的自启动项可能成为失效引用。用户词典和设置均保留。是否继续？',
     mbConfirmation, MB_YESNO, IDNO) <> IDYES then Exit;
   { Never execute a helper directly out of a tree whose contents may have
     changed. Copy to Inno's private temporary directory, verify, then inspect. }

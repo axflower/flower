@@ -28,6 +28,7 @@ const CLASS: PCWSTR = w!("Flower.PolishPopup.050");
 const APPLY: usize = 101;
 const CANCEL: usize = 102;
 const TIMER: usize = 0x4650;
+type PendingSend = Box<dyn FnOnce() -> Result<Option<WritingJob>, String>>;
 struct State {
     hwnd: Cell<HWND>,
     output: Cell<HWND>,
@@ -38,6 +39,7 @@ struct State {
     validate: Rc<dyn Fn() -> bool>,
     apply: RefCell<Option<ApplyCallback>>,
     job: RefCell<Option<WritingJob>>,
+    pending: RefCell<Option<PendingSend>>,
     id: u64,
     result: RefCell<String>,
     complete: Cell<bool>,
@@ -71,6 +73,7 @@ fn qualified(s: &Rc<State>) -> bool {
     valid && !s.invalid.get() && !s.hwnd.get().is_invalid()
 }
 fn invalidate(s: &State) {
+    s.pending.borrow_mut().take();
     s.invalid.set(true);
     s.complete.set(false);
     let job = s.job.borrow_mut().take();
@@ -120,6 +123,29 @@ fn accept_update(s: &Rc<State>, update: crate::writing::worker::Update) {
     }
 }
 fn use_result(s: &Rc<State>) {
+    let pending = s.pending.borrow_mut().take();
+    if let Some(send) = pending {
+        if !qualified(s) {
+            return;
+        }
+        unsafe {
+            let _ = EnableWindow(s.button.get(), false);
+        }
+        set_text(s.button.get(), "替换选区");
+        set_text(s.status.get(), "正在连接…");
+        set_text(s.output.get(), "正在生成，原文不会改变…");
+        if !qualified(s) {
+            return;
+        }
+        match send() {
+            Ok(job) => *s.job.borrow_mut() = job,
+            Err(error) => {
+                invalidate(s);
+                set_text(s.status.get(), &error);
+            }
+        }
+        return;
+    }
     if !s.complete.get() || !qualified(s) || s.used.replace(true) {
         return;
     }
@@ -140,6 +166,7 @@ fn use_result(s: &Rc<State>) {
     }
 }
 fn close(s: &State) {
+    s.pending.borrow_mut().take();
     s.invalid.set(true);
     s.complete.set(false);
     let job = s.job.borrow_mut().take();
@@ -310,11 +337,12 @@ pub fn open_popup(
     apply: ApplyCallback,
     validate: ValidateCallback,
     store: Option<crate::settings::SettingsStore>,
+    confirm: bool,
 ) -> Result<PolishPopup, String> {
     if !crate::writing::config::online_enabled(store.as_ref()) {
         return Err(crate::writing::WritingError::OnlineDisabled.to_string());
     }
-    create_popup(request, anchor, apply, validate, |request| {
+    create_popup_with_confirmation(request, anchor, apply, validate, confirm, move |request| {
         if !crate::writing::config::online_enabled(store.as_ref()) {
             return Err(crate::writing::WritingError::OnlineDisabled.to_string());
         }
@@ -330,12 +358,24 @@ pub fn open_popup(
     })
 }
 
+#[cfg(test)]
 fn create_popup(
     request: WritingRequest,
     anchor: RECT,
     apply: ApplyCallback,
     validate: ValidateCallback,
-    start: impl FnOnce(WritingRequest) -> Result<Option<WritingJob>, String>,
+    start: impl FnOnce(WritingRequest) -> Result<Option<WritingJob>, String> + 'static,
+) -> Result<PolishPopup, String> {
+    create_popup_with_confirmation(request, anchor, apply, validate, false, start)
+}
+
+fn create_popup_with_confirmation(
+    request: WritingRequest,
+    anchor: RECT,
+    apply: ApplyCallback,
+    validate: ValidateCallback,
+    confirm: bool,
+    start: impl FnOnce(WritingRequest) -> Result<Option<WritingJob>, String> + 'static,
 ) -> Result<PolishPopup, String> {
     if !matches!(request.task, Task::Polish { .. }) {
         return Err("候选浮层仅接受润色任务。".into());
@@ -369,6 +409,7 @@ fn create_popup(
             validate: Rc::from(validate),
             apply: RefCell::new(Some(apply)),
             job: RefCell::new(None),
+            pending: RefCell::new(None),
             id: request.id,
             result: RefCell::new(String::new()),
             complete: Cell::new(false),
@@ -521,8 +562,18 @@ fn create_popup(
         if !qualified(&state) {
             return Err("原文目标已失效。".into());
         }
-        let job = start(request)?;
-        *state.job.borrow_mut() = job;
+        if confirm {
+            set_text(state.output.get(), &request.input);
+            set_text(
+                state.status.get(),
+                "请核对微信选区。仅将上方文字发给在线模型，请勿发送敏感信息。",
+            );
+            set_text(state.button.get(), "确认发送");
+            *state.pending.borrow_mut() = Some(Box::new(move || start(request)));
+            let _ = EnableWindow(state.button.get(), true);
+        } else {
+            *state.job.borrow_mut() = start(request)?;
+        }
         popup.show();
         Ok(popup)
     }
@@ -614,7 +665,8 @@ mod tests {
                 anchor,
                 Box::new(|_| panic!("must not apply")),
                 Box::new(|| panic!("disabled must not create HWND")),
-                Some(store.clone())
+                Some(store.clone()),
+                false
             )
             .err()
             .unwrap(),
@@ -696,6 +748,7 @@ mod tests {
                 true
             }),
             Some(store),
+            false,
         );
         assert!(pre_window.get());
         let state = created.borrow();
@@ -805,15 +858,56 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "owned non-activating window, synthetic selection, no model"]
+    fn native_polish_owned_confirm_before_sending_weixin_selection() {
+        for action in ["cancel", "lost", "send"] {
+            let valid = Rc::new(Cell::new(true));
+            let calls = Rc::new(Cell::new(0));
+            let count = calls.clone();
+            let bound = valid.clone();
+            let mut popup = create_popup_with_confirmation(
+                request(),
+                RECT {
+                    left: 50,
+                    top: 50,
+                    right: 120,
+                    bottom: 70,
+                },
+                Box::new(|_| panic!()),
+                Box::new(move || bound.get()),
+                true,
+                move |r| {
+                    assert_eq!(r.input, "隔離原文🙂");
+                    count.set(count.get() + 1);
+                    Ok(None)
+                },
+            )
+            .unwrap();
+            assert_eq!(calls.get(), 0);
+            if action == "cancel" {
+                popup.close();
+            }
+            if action == "lost" {
+                valid.set(false);
+            }
+            use_result(&popup.state);
+            use_result(&popup.state);
+            assert_eq!(calls.get(), usize::from(action == "send"));
+        }
+    }
+
+    #[test]
     fn invalid_source_and_wrong_task_do_not_start_worker() {
-        let starts = Cell::new(0);
+        let starts = Rc::new(Cell::new(0));
+        let first = starts.clone();
+        let second = starts.clone();
         let result = create_popup(
             request(),
             RECT::default(),
             Box::new(|_| Ok(())),
             Box::new(|| false),
-            |_| {
-                starts.set(starts.get() + 1);
+            move |_| {
+                first.set(first.get() + 1);
                 Ok(None)
             },
         );
@@ -825,8 +919,8 @@ mod tests {
             RECT::default(),
             Box::new(|_| Ok(())),
             Box::new(|| true),
-            |_| {
-                starts.set(starts.get() + 1);
+            move |_| {
+                second.set(second.get() + 1);
                 Ok(None)
             },
         );

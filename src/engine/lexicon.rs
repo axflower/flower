@@ -959,6 +959,14 @@ impl Lexicon {
         self.exact_choices_limited(raw, usize::MAX)
     }
 
+    pub(super) fn exact_word(&self, reading: &str, text: &str) -> Option<super::decoder::Choice> {
+        self.entries
+            .get(&reading.replace('\'', ""))?
+            .iter()
+            .find(|entry| entry.reading == reading && entry.text == text)
+            .map(|entry| entry.choice(reading.len()))
+    }
+
     fn exact_choices_limited(&self, raw: &str, limit: usize) -> Vec<super::decoder::Choice> {
         self.exact_matches(raw)
             .take(limit)

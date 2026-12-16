@@ -356,6 +356,8 @@ fn phrase_link_bonus(prefix: &str, text: &str) -> i64 {
         "看看" if last == '先' => 1792,
         "点饭" | "点东西" | "点儿" if last == '吃' => 1280,
         "接人" if last == '去' => 960,
+        "捡" | "捡球" | "捡垃圾" | "取" if last == '去' => 1152,
+        "去" if last == '球' => 896,
         "点水" | "水" if last == '喝' => 1152,
         _ if text.starts_with('去')
             && matches!(

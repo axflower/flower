@@ -830,6 +830,7 @@ mod windows_exports {
                 &self.context,
                 cookie,
                 self.compatible && !matches!(self.task, crate::writing::Task::Draft { .. }),
+                matches!(self.task, crate::writing::Task::Polish { .. }),
             )
             .map_err(|reason| {
                 self.failure.set(CaptureFailure::Scope(reason));
@@ -928,6 +929,7 @@ mod windows_exports {
                 cookie,
                 writing_compatibility(&shared, binding.token)
                     && !matches!(binding.task, crate::writing::Task::Draft { .. }),
+                matches!(binding.task, crate::writing::Task::Polish { .. }),
             )
             .map_err(|_| Error::from(E_UNEXPECTED))?;
             unsafe {
@@ -1460,6 +1462,7 @@ mod windows_exports {
         let apply = Box::new(move |text: &str| {
             apply_polish_binding(Rc::clone(&apply_binding), &apply_weak, text)
         });
+        let weixin = host_name() == "weixin.exe";
         let validate = Box::new(move || polish_binding_valid(&binding, &weak));
         let registration = ObjectRegistration::new();
         if !store.is_some_and(|store| crate::writing::config::polish_authorized(store, &profile)) {
@@ -1473,6 +1476,7 @@ mod windows_exports {
             apply,
             validate,
             store.cloned(),
+            weixin,
         ) {
             Ok(mut window) => {
                 if writing_activation_valid(shared, token).is_some() {
@@ -3430,16 +3434,82 @@ mod windows_exports {
         }
     }
 
+    fn weixin_surface(host: &str, root: &str, focused: &str, render: &str) -> bool {
+        // Qt 5.15.14 uses a Qt child and a sibling MMUI renderer. Reject
+        // unrelated Qt dialogs, browser views and generic custom controls.
+        host == "weixin.exe"
+            && root == "Qt51514QWindowIcon"
+            && render == "MMUIRenderSubWindowHW"
+            && (focused == root || focused == render)
+    }
+
+    fn weixin_editor(context: &ITfContext) -> bool {
+        use windows::Win32::UI::{
+            Input::KeyboardAndMouse::{GetFocus, IsWindowEnabled},
+            WindowsAndMessaging::*,
+        };
+        let host = host_name();
+        if host != "weixin.exe" {
+            return false;
+        }
+        unsafe {
+            let view = || context.GetActiveView().and_then(|v| v.GetWnd()).ok();
+            let Some(window) = view() else { return false };
+            let focus = GetFocus();
+            let root = GetAncestor(focus, GA_ROOT);
+            let Ok(render) =
+                FindWindowExW(root, None, windows::core::w!("MMUIRenderSubWindowHW"), None)
+            else {
+                return false;
+            };
+            let owner = window_owner(focus);
+            let surface = || {
+                root == GetForegroundWindow()
+                    && focus == GetFocus()
+                    && (focus == root || GetAncestor(focus, GA_PARENT) == root)
+                    && GetAncestor(render, GA_PARENT) == root
+                    && [root, focus, render].into_iter().all(|h| {
+                        window_owner(h) == owner
+                            && IsWindowVisible(h).as_bool()
+                            && IsWindowEnabled(h).as_bool()
+                    })
+                    && weixin_surface(
+                        &host,
+                        &window_class(root),
+                        &window_class(focus),
+                        &window_class(render),
+                    )
+            };
+            surface() && checked_edit_window(window, view, true) && surface()
+        }
+    }
+
+    #[test]
+    fn weixin_only_accepts_the_observed_chat_surface() {
+        let qt = "Qt51514QWindowIcon";
+        let render = "MMUIRenderSubWindowHW";
+        for focus in [qt, render] {
+            assert!(weixin_surface("weixin.exe", qt, focus, render));
+        }
+        assert!(!weixin_surface("other.exe", qt, qt, render));
+        assert!(!weixin_surface("weixin.exe", qt, "Edit", render));
+        assert!(!weixin_surface("weixin.exe", qt, qt, ""));
+        assert!(!weixin_surface("weixin.exe", "#32770", qt, render));
+    }
+
     // Explicit writing shortcuts only. Do not inherit the general custom-window
     // exception used by offline correction, even if that setting is enabled.
     fn writing_scope(
         context: &ITfContext,
         cookie: u32,
         compatible: bool,
+        polish: bool,
     ) -> std::result::Result<(), ScopeBlockReason> {
         let result = application_scope(context, cookie, ScopePolicy::Ai);
         writing_scope_decision(result, compatible, || {
-            native_edit_scope(context) || office_document_window(context)
+            native_edit_scope(context)
+                || office_document_window(context)
+                || (polish && weixin_editor(context))
         })
     }
 
@@ -8784,8 +8854,11 @@ mod windows_exports {
         impl ITfEditSession_Impl for CompatScopeSession_Impl {
             fn DoEditSession(&self, cookie: u32) -> Result<()> {
                 assert!(native_edit_scope(&self.context));
-                assert_eq!(writing_scope(&self.context, cookie, true), self.expected);
-                assert!(writing_scope(&self.context, cookie, false).is_err());
+                assert_eq!(
+                    writing_scope(&self.context, cookie, true, true),
+                    self.expected
+                );
+                assert!(writing_scope(&self.context, cookie, false, true).is_err());
                 assert_eq!(
                     check_scope(&self.context, cookie, ScopePolicy::Ai),
                     self.expected
