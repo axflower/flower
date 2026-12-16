@@ -13,6 +13,12 @@ description: 在 Flower 仓库执行 Windows x64 原生构建、ZIP 验证、COM
 
 本节取代 0.5.23 下文“只能有一条生产观察来源”的旧约定。接口回归不等于 SearchHost 实机硬件验收；键态快照仍按原规则处理，不把失败或缺证据解释成无其它按键。常驻 SearchHost 升级后需确认新模块已加载，不自动结束进程、安装注册或改用户配置。
 
+## TSF 写作与双架构升级验证
+
+- `TS_STATUS.dwDynamicFlags` 的 `TS_SD_READONLY` 与 `dwStaticFlags` 的 `TS_SS_DISJOINTSEL` 都是位 0。读原文和写回都应检查动态只读状态。多选能力与实际多选分开测试，包括支持多选但只有一个选区的文档。两槽查询的单选成功夹具只填一个返回槽，另测数量与槽内容矛盾的异常回复。未声明范围的文档兼容应核对进程、正文窗口层级、视图和焦点，不能用宿主名称覆盖敏感声明。
+- WPS 文字可能将 `_WwG → _WwB → _WwF → OpusApp` 正文嵌入另一个同路径 wps.exe 的 OpusApp 外框。只读核验逐层记录类名、PID、TID 和 GA_ROOT，勿取标题和正文。不要把外框线程当正文线程。用实际正文 HWND 设置 `FLOWER_WPS_CANVAS`，将本次安装的设置程序完整路径设为 `FLOWER_INSTALLED_SETTINGS`，在对应架构用 `--lib -- native_wps_frame_identity native_gear_resolves_current_installation_outside_loaded_module --ignored --test-threads=1` 核验此类嵌入和安装路径。HWND 随宿主重开而变。另测真实齿轮命中后刷新、切换焦点及原选区回写。仅窗口层级和路径通过不能证明宿主端到端写作可用。
+- 升级检查分开记录当前安装的只读归属、Inno 编译、真实原位升级与回退。只读核对同一 AppId 的版本和目录、HKLM 两个视图的 InprocServer32、语言配置、类别和设置协议。已安装的 DLL 路径可能是带扩展前缀的最终路径，而协议命令是带引号的普通路径。检查目录的工具递归检查文件，但入口要求目录。不要把文件路径当作目录传入。没有执行安装不能声称已通过升级或默认输入法实测。
+
 ## 默认原生测试准备
 
 运行默认 Windows 全库测试前，将 `FLOWER_TEST_SCRATCH` 设为本 Thread scratch 下已创建的独占绝对目录，并将 `FLOWER_WRITING_FIXTURE_DIR` 指向该隔离目录；部分默认 UIElement、写作和学习用例会明确要求这些前置条件。测试不得回退真实用户设置或词典，默认 ignored 也不能算通过。完整 Cargo 编译可能先生成大词库索引，长命令使用工具托管 background+足够的总 deadline，依靠原始 taskId 收终态，不用未确认成功的分离进程和缺失完成标记代替命令证据。
