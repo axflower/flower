@@ -101,6 +101,7 @@ impl IEnumTfRanges_Impl for RangeScopeEnumeration_Impl {
 #[implement(ITfReadOnlyProperty)]
 struct RangeScopeProperty {
     context: ITfContext,
+    fail_whole: bool,
     case: RangeScopeCase,
     queries: Rc<RefCell<Vec<usize>>>,
 }
@@ -169,6 +170,15 @@ impl ITfReadOnlyProperty_Impl for RangeScopeProperty_Impl {
     }
     fn GetValue(&self, cookie: u32, range: Option<&ITfRange>) -> Result<VARIANT> {
         let range = range.ok_or_else(|| Error::from(E_INVALIDARG))?;
+        if self.fail_whole {
+            let whole = fixture_scope_range(&self.context, cookie, 0, 4)?;
+            if unsafe {
+                range.CompareStart(cookie, &whole, TF_ANCHOR_START)? == 0
+                    && range.CompareEnd(cookie, &whole, TF_ANCHOR_END)? == 0
+            } {
+                return Err(windows::Win32::Foundation::E_FAIL.into());
+            }
+        }
         if matches!(self.case, RangeScopeCase::PointFallback) {
             if !unsafe { range.IsEmpty(cookie)? }.as_bool() {
                 self.queries.borrow_mut().push(0);
@@ -302,6 +312,7 @@ fn native_ranking_prefix_checks_every_real_range_segment_before_reading() {
             *slot.borrow_mut() = Some(
                 RangeScopeProperty {
                     context: host.context.clone(),
+                    fail_whole: false,
                     case,
                     queries: queries.clone(),
                 }

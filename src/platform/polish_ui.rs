@@ -337,25 +337,35 @@ pub fn open_popup(
     apply: ApplyCallback,
     validate: ValidateCallback,
     store: Option<crate::settings::SettingsStore>,
-    confirm: bool,
+    confirm: Option<ValidateCallback>,
 ) -> Result<PolishPopup, String> {
     if !crate::writing::config::online_enabled(store.as_ref()) {
         return Err(crate::writing::WritingError::OnlineDisabled.to_string());
     }
-    create_popup_with_confirmation(request, anchor, apply, validate, confirm, move |request| {
-        if !crate::writing::config::online_enabled(store.as_ref()) {
-            return Err(crate::writing::WritingError::OnlineDisabled.to_string());
-        }
-        if !store
-            .as_ref()
-            .is_some_and(|store| crate::writing::config::polish_authorized(store, &profile))
-        {
-            return Err("模型连接或润色授权已变化，本次未发送。".into());
-        }
-        WritingJob::start_with_profile(request, profile, false)
-            .map(Some)
-            .map_err(|e| e.to_string())
-    })
+    create_popup_with_confirmation(
+        request,
+        anchor,
+        apply,
+        validate,
+        confirm.is_some(),
+        move |request| {
+            if confirm.is_some_and(|before_send| !before_send()) {
+                return Err("选区已变化，请关闭后重新选择原文。".into());
+            }
+            if !crate::writing::config::online_enabled(store.as_ref()) {
+                return Err(crate::writing::WritingError::OnlineDisabled.to_string());
+            }
+            if !store
+                .as_ref()
+                .is_some_and(|store| crate::writing::config::polish_authorized(store, &profile))
+            {
+                return Err("模型连接或润色授权已变化，本次未发送。".into());
+            }
+            WritingJob::start_with_profile(request, profile, false)
+                .map(Some)
+                .map_err(|e| e.to_string())
+        },
+    )
 }
 
 #[cfg(test)]
@@ -566,7 +576,7 @@ fn create_popup_with_confirmation(
             set_text(state.output.get(), &request.input);
             set_text(
                 state.status.get(),
-                "请核对微信选区。仅将上方文字发给在线模型，请勿发送敏感信息。",
+                "请核对选区。仅将上方文字发给在线模型，请勿发送敏感信息。",
             );
             set_text(state.button.get(), "确认发送");
             *state.pending.borrow_mut() = Some(Box::new(move || start(request)));
@@ -666,7 +676,7 @@ mod tests {
                 Box::new(|_| panic!("must not apply")),
                 Box::new(|| panic!("disabled must not create HWND")),
                 Some(store.clone()),
-                false
+                None,
             )
             .err()
             .unwrap(),
@@ -748,7 +758,7 @@ mod tests {
                 true
             }),
             Some(store),
-            false,
+            None,
         );
         assert!(pre_window.get());
         let state = created.borrow();

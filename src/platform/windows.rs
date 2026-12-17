@@ -621,7 +621,10 @@ mod windows_exports {
         }
     }
 
+    include!("wps_selection.rs");
+
     struct WritingBinding {
+        wps: Option<wps_selection::Selection>,
         context: ITfContext,
         range: ITfRange,
         style: TF_SELECTIONSTYLE,
@@ -784,9 +787,12 @@ mod windows_exports {
     enum CaptureFailure {
         Session,
         Scope(ScopeBlockReason),
+        ScopeValue(HRESULT),
         Status,
         Selection,
         Empty,
+        Whitespace,
+        DraftSelection,
         Read,
         Changed,
     }
@@ -803,9 +809,19 @@ mod windows_exports {
                     return;
                 }
                 Self::Scope(reason) => reason.label(),
+                Self::ScopeValue(code) => {
+                    writing_notice(&format!(
+                        "{}（0x{:08X}）",
+                        ScopeBlockReason::Value.label(),
+                        code.0
+                    ));
+                    return;
+                }
                 Self::Status => "应用未确认正文可编辑。请检查只读状态并等待文档加载完成。",
                 Self::Selection => "无法确认唯一选区。请只选择一段连续正文。",
-                Self::Empty => "请在可编辑正文中选择 1–500 字，不能只选空白。",
+                Self::Empty => "应用只返回了光标位置，请重新选择 1–500 字正文。",
+                Self::Whitespace => "选区只有空白，请选择包含正文的内容。",
+                Self::DraftSelection => "请先取消选区，将光标放在要插入的位置。",
                 Self::Read => "所选文字超过 500 字或无法安全读取，请缩短选区。",
                 Self::Changed => "无法可靠绑定原选区，请重新选择。",
             };
@@ -816,6 +832,8 @@ mod windows_exports {
     #[implement(ITfEditSession)]
     struct WritingCapture {
         compatible: bool,
+        // Revalidation must not read a newly selected TSF range.
+        require_wps_caret: bool,
         context: ITfContext,
         task: crate::writing::Task,
         result: Rc<RefCell<Option<CapturedWritingRange>>>,
@@ -826,27 +844,35 @@ mod windows_exports {
         fn DoEditSession(&self, cookie: u32) -> Result<()> {
             #[cfg(test)]
             WRITING_CAPTURE_CALLS.with(|calls| calls.set(calls.get() + 1));
-            writing_scope(
-                &self.context,
-                cookie,
-                self.compatible && !matches!(self.task, crate::writing::Task::Draft { .. }),
-                matches!(self.task, crate::writing::Task::Polish { .. }),
-            )
-            .map_err(|reason| {
-                self.failure.set(CaptureFailure::Scope(reason));
-                Error::from(E_UNEXPECTED)
-            })?;
-            self.failure.set(CaptureFailure::Status);
-            let status = unsafe { self.context.GetStatus()? };
-            if !writing_writable(status) {
-                return Err(E_UNEXPECTED.into());
-            }
+            let (range, style) =
+                authorized_writing_selection(&self.context, cookie, self.compatible, &self.task)
+                    .map_err(|failure| {
+                        self.failure.set(failure);
+                        Error::from(E_UNEXPECTED)
+                    })?;
             self.failure.set(CaptureFailure::Selection);
-            let (range, style) = writing_selection(&self.context, cookie)?;
             let empty = unsafe { range.IsEmpty(cookie)? }.as_bool();
             self.failure.set(CaptureFailure::Empty);
+            // Signal a verified WPS caret to the inline caller only. Invoke
+            // automation outside the TSF lock, after RequestEditSession returns.
+            if empty
+                && self.compatible
+                && matches!(self.task, crate::writing::Task::Polish { .. })
+                && host_name() == "wps.exe"
+                && office_document_window(&self.context)
+            {
+                *self.result.borrow_mut() = Some((unsafe { range.Clone()? }, style, String::new()));
+                return Ok(());
+            }
+            if self.require_wps_caret {
+                return Err(E_UNEXPECTED.into());
+            }
             let original = match self.task {
                 crate::writing::Task::Draft { .. } if empty => String::new(),
+                crate::writing::Task::Draft { .. } => {
+                    self.failure.set(CaptureFailure::DraftSelection);
+                    return Err(E_UNEXPECTED.into());
+                }
                 crate::writing::Task::Polish { .. } | crate::writing::Task::Expand { .. }
                     if !empty =>
                 {
@@ -865,6 +891,7 @@ mod windows_exports {
             if !matches!(self.task, crate::writing::Task::Draft { .. })
                 && original.trim().is_empty()
             {
+                self.failure.set(CaptureFailure::Whitespace);
                 return Err(E_UNEXPECTED.into());
             }
             self.failure.set(CaptureFailure::Changed);
@@ -924,19 +951,14 @@ mod windows_exports {
             {
                 return Err(E_UNEXPECTED.into());
             }
-            writing_scope(
+            let (selection, style) = authorized_writing_selection(
                 &binding.context,
                 cookie,
-                writing_compatibility(&shared, binding.token)
-                    && !matches!(binding.task, crate::writing::Task::Draft { .. }),
-                matches!(binding.task, crate::writing::Task::Polish { .. }),
+                writing_compatibility(&shared, binding.token),
+                &binding.task,
             )
             .map_err(|_| Error::from(E_UNEXPECTED))?;
             unsafe {
-                if !writing_writable(binding.context.GetStatus()?) {
-                    return Err(E_UNEXPECTED.into());
-                }
-                let (selection, style) = writing_selection(&binding.context, cookie)?;
                 if selection.CompareStart(cookie, &binding.range, TF_ANCHOR_START)? != 0
                     || selection.CompareEnd(cookie, &binding.range, TF_ANCHOR_END)? != 0
                     || style.ase != binding.style.ase
@@ -1203,6 +1225,43 @@ mod windows_exports {
         })
     }
 
+    // Recheck both the TSF authorization and WPS selection before sending or
+    // committing. A TSF caret must never become the target of the replacement.
+    fn current_wps_selection(
+        binding: &WritingBinding,
+        weak: &std::rc::Weak<RefCell<Option<Activation>>>,
+    ) -> Option<wps_selection::Selection> {
+        let old = binding.wps.as_ref()?;
+        if !polish_binding_valid(binding, weak) {
+            return None;
+        }
+        let shared = weak.upgrade()?;
+        let (_, client) = writing_activation_valid(&shared, binding.token)?;
+        let result = Rc::new(RefCell::new(None));
+        let session: ITfEditSession = WritingCapture {
+            compatible: writing_compatibility(&shared, binding.token),
+            require_wps_caret: true,
+            context: binding.context.clone(),
+            task: binding.task,
+            result: Rc::clone(&result),
+            failure: Rc::new(Cell::new(CaptureFailure::Session)),
+        }
+        .into();
+        let captured = unsafe {
+            binding
+                .context
+                .RequestEditSession(client, &session, TF_ES_SYNC | TF_ES_READ)
+        };
+        if !matches!(captured, Ok(hr) if hr.is_ok())
+            || result.borrow().is_none()
+            || !polish_binding_valid(binding, weak)
+        {
+            return None;
+        }
+        let (selection, text) = wps_selection::capture(&binding.context, Some(old)).ok()?;
+        (text == binding.original && polish_binding_valid(binding, weak)).then_some(selection)
+    }
+
     fn apply_polish_binding(
         binding: Rc<WritingBinding>,
         shared: &std::rc::Weak<RefCell<Option<Activation>>>,
@@ -1210,10 +1269,22 @@ mod windows_exports {
     ) -> std::result::Result<(), String> {
         let denied = || WRITING_TARGET_ERROR.to_owned();
         if !polish_binding_valid(&binding, shared)
-            || output.trim().is_empty()
-            || output.chars().count() > 800
-            || binding.used.replace(true)
+            || binding
+                .task
+                .validate_output(&binding.original, output)
+                .is_err()
         {
+            return Err(denied());
+        }
+        if binding.wps.is_some() {
+            let selection = current_wps_selection(&binding, shared).ok_or_else(denied)?;
+            return selection
+                .replace(output, || {
+                    polish_binding_valid(&binding, shared) && !binding.used.replace(true)
+                })
+                .map_err(|_| denied());
+        }
+        if binding.used.replace(true) {
             return Err(denied());
         }
         let shared = shared.upgrade().ok_or_else(denied)?;
@@ -1393,6 +1464,7 @@ mod windows_exports {
         let failure = Rc::new(Cell::new(CaptureFailure::Session));
         let session: ITfEditSession = WritingCapture {
             compatible: writing_compatibility(shared, token),
+            require_wps_caret: false,
             context: context.clone(),
             task,
             result: Rc::clone(&result),
@@ -1402,14 +1474,31 @@ mod windows_exports {
         let captured =
             unsafe { context.RequestEditSession(client, &session, TF_ES_SYNC | TF_ES_READ) };
         let capture = result.borrow_mut().take();
-        let Some((range, style, original)) = capture.filter(|(_, _, text)| {
-            matches!(captured, Ok(hr) if hr.is_ok())
-                && !text.trim().is_empty()
-                && text.chars().count() <= 500
-        }) else {
+        let Some((range, style, mut original)) =
+            capture.filter(|_| matches!(captured, Ok(hr) if hr.is_ok()))
+        else {
             failure.get().notice(&captured);
             return;
         };
+        let wps = if original.is_empty() {
+            if invalid.get()
+                || unsafe { GetFocus() } != focus
+                || focused_context_key(&manager) != Some(key)
+            {
+                return;
+            }
+            let Ok((selection, text)) = wps_selection::capture(context, None) else {
+                writing_notice("请在可编辑的 WPS 正文中选择 1–500 字连续纯文本，关闭修订后重试。");
+                return;
+            };
+            original = text;
+            Some(selection)
+        } else {
+            None
+        };
+        if original.trim().is_empty() || original.chars().count() > 500 {
+            return;
+        }
         let mut process = 0;
         unsafe {
             GetWindowThreadProcessId(focus, Some(&mut process));
@@ -1430,6 +1519,7 @@ mod windows_exports {
             invalid,
             used: Cell::new(false),
             polish_guard: Some(guard),
+            wps,
             _observation: observation,
         });
         let weak = Rc::downgrade(shared);
@@ -1462,7 +1552,22 @@ mod windows_exports {
         let apply = Box::new(move |text: &str| {
             apply_polish_binding(Rc::clone(&apply_binding), &apply_weak, text)
         });
-        let weixin = host_name() == "weixin.exe";
+        // A native selection needs another snapshot only on explicit send,
+        // never on the popup's periodic focus checks.
+        let confirm: Option<crate::platform::polish_ui::ValidateCallback> = if binding.wps.is_some()
+        {
+            let binding = Rc::clone(&binding);
+            let weak = weak.clone();
+            Some(Box::new(move || {
+                current_wps_selection(&binding, &weak).is_some()
+            }))
+        } else if host_name() == "weixin.exe" {
+            let binding = Rc::clone(&binding);
+            let weak = weak.clone();
+            Some(Box::new(move || polish_binding_valid(&binding, &weak)))
+        } else {
+            None
+        };
         let validate = Box::new(move || polish_binding_valid(&binding, &weak));
         let registration = ObjectRegistration::new();
         if !store.is_some_and(|store| crate::writing::config::polish_authorized(store, &profile)) {
@@ -1476,7 +1581,7 @@ mod windows_exports {
             apply,
             validate,
             store.cloned(),
-            weixin,
+            confirm,
         ) {
             Ok(mut window) => {
                 if writing_activation_valid(shared, token).is_some() {
@@ -1586,6 +1691,7 @@ mod windows_exports {
         let failure = Rc::new(Cell::new(CaptureFailure::Session));
         let session: ITfEditSession = WritingCapture {
             compatible: writing_compatibility(shared, token),
+            require_wps_caret: false,
             context: context.clone(),
             task,
             result: Rc::clone(&result),
@@ -1642,6 +1748,7 @@ mod windows_exports {
                                 invalid,
                                 used: Cell::new(false),
                                 polish_guard: None,
+                                wps: None,
                                 _observation: observation,
                             });
                             #[cfg(test)]
@@ -1721,6 +1828,91 @@ mod windows_exports {
             });
         }
         Ok(())
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum SettingsRoute {
+        ProtocolOnly,
+        ProtocolFirst,
+        DesktopFirst,
+    }
+
+    #[derive(Clone, Copy)]
+    enum SettingsAttempt {
+        Click,
+        ProtocolFailed,
+        DesktopFailed,
+    }
+
+    impl SettingsRoute {
+        fn for_host(packaged: bool, host: &str) -> Self {
+            if packaged {
+                Self::ProtocolOnly
+            } else if host == "wps.exe" {
+                Self::ProtocolFirst
+            } else {
+                Self::DesktopFirst
+            }
+        }
+
+        fn launch(
+            self,
+            uri: &SettingsUriLaunch,
+            shared: &SharedActivation,
+            token: ActivationToken,
+            owner: ThreadId,
+            attempt: SettingsAttempt,
+        ) {
+            // The host is fixed for this activation. Each path is tried at most
+            // once, whether failure is synchronous or delivered by the timer.
+            let desktop = || -> bool {
+                let Ok(mut state) = shared.try_borrow_mut() else {
+                    return false;
+                };
+                let Some(active) = state
+                    .as_mut()
+                    .filter(|a| a.token == token && a.owner_thread == owner)
+                else {
+                    return false;
+                };
+                queue_settings_check(active, launch_desktop_settings).is_ok()
+            };
+            let protocol = || uri.start().is_ok();
+            if !self.try_launch(attempt, desktop, protocol) {
+                settings_launch_error(AiStatus::ClientFailed);
+            }
+        }
+
+        fn try_launch(
+            self,
+            attempt: SettingsAttempt,
+            desktop: impl FnOnce() -> bool,
+            protocol: impl FnOnce() -> bool,
+        ) -> bool {
+            match (self, attempt) {
+                (Self::ProtocolOnly, SettingsAttempt::Click) => protocol(),
+                (Self::ProtocolFirst, SettingsAttempt::Click) => protocol() || desktop(),
+                (Self::DesktopFirst, SettingsAttempt::Click) => desktop() || protocol(),
+                (Self::ProtocolFirst, SettingsAttempt::ProtocolFailed) => desktop(),
+                (Self::DesktopFirst, SettingsAttempt::DesktopFailed) => protocol(),
+                _ => false,
+            }
+        }
+    }
+
+    #[test]
+    fn wps_gear_prefers_foreground_protocol_with_one_desktop_fallback() {
+        let wps = SettingsRoute::for_host(false, "wps.exe");
+        assert!(wps.try_launch(SettingsAttempt::Click, || panic!(), || true));
+        assert!(wps.try_launch(SettingsAttempt::Click, || true, || false));
+        assert!(wps.try_launch(SettingsAttempt::ProtocolFailed, || true, || panic!()));
+        assert!(!wps.try_launch(SettingsAttempt::DesktopFailed, || panic!(), || panic!()));
+        let packaged = SettingsRoute::for_host(true, "wps.exe");
+        assert!(!packaged.try_launch(SettingsAttempt::Click, || panic!(), || false));
+        assert!(!packaged.try_launch(SettingsAttempt::ProtocolFailed, || panic!(), || panic!()));
+        let desktop = SettingsRoute::for_host(false, "winword.exe");
+        assert!(desktop.try_launch(SettingsAttempt::Click, || true, || panic!()));
+        assert!(desktop.try_launch(SettingsAttempt::DesktopFailed, || panic!(), || true));
     }
 
     fn launch_desktop_settings() -> std::result::Result<(), AiStatus> {
@@ -3499,18 +3691,146 @@ mod windows_exports {
 
     // Explicit writing shortcuts only. Do not inherit the general custom-window
     // exception used by offline correction, even if that setting is enabled.
-    fn writing_scope(
+    fn authorized_writing_selection(
         context: &ITfContext,
         cookie: u32,
         compatible: bool,
+        task: &crate::writing::Task,
+    ) -> std::result::Result<(ITfRange, TF_SELECTIONSTYLE), CaptureFailure> {
+        let status = unsafe { context.GetStatus() }.map_err(|_| CaptureFailure::Status)?;
+        if !writing_writable(status) {
+            return Err(CaptureFailure::Status);
+        }
+        let compatible = compatible && !matches!(task, crate::writing::Task::Draft { .. });
+        let selection =
+            writing_selection(context, cookie).map_err(|_| CaptureFailure::Selection)?;
+        let (range, style) = resolve_writing_selection(
+            context,
+            cookie,
+            selection,
+            status.dwStaticFlags,
+            compatible,
+            || office_document_window(context),
+        )
+        .map_err(|_| CaptureFailure::Selection)?;
+        writing_scope(
+            context,
+            cookie,
+            &range,
+            compatible,
+            matches!(task, crate::writing::Task::Polish { .. }),
+        )?;
+        Ok((range, style))
+    }
+
+    fn resolve_writing_selection(
+        context: &ITfContext,
+        cookie: u32,
+        mut selected: (ITfRange, TF_SELECTIONSTYLE),
+        static_flags: u32,
+        compatible: bool,
+        office: impl FnOnce() -> bool,
+    ) -> Result<(ITfRange, TF_SELECTIONSTYLE)> {
+        use windows::Win32::UI::TextServices::TS_SS_DISJOINTSEL;
+        let valid = |(range, style): &(ITfRange, TF_SELECTIONSTYLE)| -> Result<()> {
+            if style.fInterimChar.as_bool()
+                || context_key(&unsafe { range.GetContext()? })? != context_key(context)?
+            {
+                return Err(E_UNEXPECTED.into());
+            }
+            Ok(())
+        };
+        valid(&selected)?;
+        // Some Office stores report a caret at index zero even though the
+        // default selection is a range. Never retry partial or multi-select replies.
+        if compatible
+            && static_flags & TS_SS_DISJOINTSEL == 0
+            && unsafe { selected.0.IsEmpty(cookie)? }.as_bool()
+            && office()
+        {
+            let mut slots = [TF_SELECTION::default(), TF_SELECTION::default()];
+            let mut fetched = 0;
+            let result =
+                unsafe { context.GetSelection(cookie, u32::MAX, &mut slots[..1], &mut fetched) };
+            selected = single_writing_selection(slots, fetched, result)?;
+            valid(&selected)?;
+        }
+        Ok(selected)
+    }
+
+    fn office_scope_retry(
+        code: HRESULT,
+        compatible: bool,
+        verified: impl FnOnce() -> bool,
+    ) -> bool {
+        use windows::Win32::Foundation::{E_FAIL, E_NOTIMPL};
+        compatible && matches!(code, E_FAIL | E_INVALIDARG | E_NOTIMPL) && verified()
+    }
+
+    fn writing_scope(
+        context: &ITfContext,
+        cookie: u32,
+        range: &ITfRange,
+        compatible: bool,
         polish: bool,
-    ) -> std::result::Result<(), ScopeBlockReason> {
-        let result = application_scope(context, cookie, ScopePolicy::Ai);
-        writing_scope_decision(result, compatible, || {
-            native_edit_scope(context)
-                || office_document_window(context)
-                || (polish && weixin_editor(context))
-        })
+    ) -> std::result::Result<(), CaptureFailure> {
+        use windows::Win32::UI::TextServices::GUID_PROP_INPUTSCOPE;
+        let property = unsafe { context.GetAppProperty(&GUID_PROP_INPUTSCOPE) };
+        record_result(Stage::LearningAppProperty, &property);
+        let property = property.map_err(|_| CaptureFailure::Scope(ScopeBlockReason::Property))?;
+        let result = writing_scope_property(context, cookie, range, &property, compatible, || {
+            office_document_window(context)
+        });
+        match result {
+            Err(CaptureFailure::Scope(
+                reason @ (ScopeBlockReason::Undeclared | ScopeBlockReason::Empty),
+            )) => writing_scope_decision(Err(reason), compatible, || {
+                native_edit_scope(context)
+                    || office_document_window(context)
+                    || (polish && weixin_editor(context))
+            })
+            .map_err(CaptureFailure::Scope),
+            other => other,
+        }
+    }
+
+    fn writing_scope_property(
+        context: &ITfContext,
+        cookie: u32,
+        range: &ITfRange,
+        property: &windows::Win32::UI::TextServices::ITfReadOnlyProperty,
+        compatible: bool,
+        office: impl FnOnce() -> bool,
+    ) -> std::result::Result<(), CaptureFailure> {
+        let value = unsafe { property.GetValue(cookie, range) };
+        record_result(Stage::LearningScopeValue, &value);
+        match value {
+            Ok(value) => {
+                application_scope_value(&value, ScopePolicy::Ai).map_err(CaptureFailure::Scope)
+            }
+            Err(error) => {
+                // A failed whole-range query is never an undeclared scope. Only
+                // an unbroken chain of explicitly safe declarations can replace it.
+                if office_scope_retry(error.code(), compatible, || {
+                    unsafe { range.IsEmpty(cookie) }.is_ok_and(|empty| !empty.as_bool()) && office()
+                }) {
+                    return validate_scope_segments(
+                        context,
+                        cookie,
+                        range,
+                        ScopePolicy::Ai,
+                        property,
+                    )
+                    .map_err(|reason| match reason {
+                        ScopeBlockReason::Sensitive | ScopeBlockReason::Unsupported => {
+                            CaptureFailure::Scope(reason)
+                        }
+                        _ => CaptureFailure::ScopeValue(error.code()),
+                    });
+                }
+                Err(CaptureFailure::ScopeValue(error.code()))
+            }
+        }
     }
 
     fn writing_scope_decision(
@@ -3528,6 +3848,22 @@ mod windows_exports {
             return Ok(());
         }
         result
+    }
+
+    #[test]
+    fn office_scope_retry_excludes_lock_access_and_unverified_windows() {
+        use windows::Win32::{
+            Foundation::{E_ACCESSDENIED, E_FAIL, E_NOTIMPL},
+            UI::TextServices::TF_E_NOLOCK,
+        };
+        for code in [E_FAIL, E_INVALIDARG, E_NOTIMPL] {
+            assert!(office_scope_retry(code, true, || true));
+            assert!(!office_scope_retry(code, false, || panic!()));
+            assert!(!office_scope_retry(code, true, || false));
+        }
+        for code in [E_ACCESSDENIED, TF_E_NOLOCK, E_UNEXPECTED] {
+            assert!(!office_scope_retry(code, true, || panic!()));
+        }
     }
 
     #[test]
@@ -3840,6 +4176,19 @@ mod windows_exports {
             let property = context
                 .GetAppProperty(&GUID_PROP_INPUTSCOPE)
                 .map_err(|_| ScopeBlockReason::Property)?;
+            validate_scope_segments(context, cookie, range, policy, &property)
+        }
+    }
+
+    fn validate_scope_segments(
+        context: &ITfContext,
+        cookie: u32,
+        range: &ITfRange,
+        policy: ScopePolicy,
+        property: &windows::Win32::UI::TextServices::ITfReadOnlyProperty,
+    ) -> std::result::Result<(), ScopeBlockReason> {
+        use windows::Win32::UI::TextServices::GUID_PROP_INPUTSCOPE;
+        unsafe {
             if property.GetType().map_err(|_| ScopeBlockReason::Property)? != GUID_PROP_INPUTSCOPE {
                 return Err(ScopeBlockReason::InvalidValue);
             }
@@ -5428,7 +5777,7 @@ mod windows_exports {
             // Focusing a settings control must not start a model broker.
             let ai_unavailable = AiStatus::Waiting;
             let ai = None;
-            let packaged = in_app_container();
+            let route = SettingsRoute::for_host(in_app_container(), &host_name());
             let uri_launch = Rc::new(SettingsUriLaunch::default());
             {
                 let uri_launch = uri_launch.clone();
@@ -5436,12 +5785,26 @@ mod windows_exports {
                 let sink: Rc<dyn Fn()> = Rc::new(move || {
                     if let Some(shared) = weak.upgrade() {
                         if uri_launch.failed() {
-                            settings_launch_error(AiStatus::ClientFailed);
+                            route.launch(
+                                &uri_launch,
+                                &shared,
+                                token,
+                                owner_thread,
+                                SettingsAttempt::ProtocolFailed,
+                            );
                         }
                         if let Some(Err(reason)) =
                             poll_settings_result(&shared, token, owner_thread)
                         {
-                            if uri_launch.start().is_err() {
+                            if route == SettingsRoute::DesktopFirst {
+                                route.launch(
+                                    &uri_launch,
+                                    &shared,
+                                    token,
+                                    owner_thread,
+                                    SettingsAttempt::DesktopFailed,
+                                );
+                            } else {
                                 settings_launch_error(reason);
                             }
                         }
@@ -5475,20 +5838,22 @@ mod windows_exports {
                 }
                 // Retain the activation and UI gate at hit time. A setting
                 // request never needs a document, edit cookie or AI broker.
-                if !packaged {
-                    let queued = shared.try_borrow_mut().ok().and_then(|mut state| {
-                        let active = state
-                            .as_mut()
-                            .filter(|a| a.token == token && a.owner_thread == owner_thread)?;
-                        Some(queue_settings_check(active, launch_desktop_settings))
-                    });
-                    match queued {
-                        Some(Ok(())) | None => return,
-                        Some(Err(_)) => (),
-                    }
-                }
-                if uri_launch.start().is_err() {
-                    settings_launch_error(AiStatus::ClientFailed);
+                if uri_launch.0.borrow().is_none()
+                    && shared.try_borrow().is_ok_and(|s| {
+                        s.as_ref().is_some_and(|a| {
+                            a.token == token
+                                && a.owner_thread == owner_thread
+                                && a.settings_worker.is_none()
+                        })
+                    })
+                {
+                    route.launch(
+                        &uri_launch,
+                        &shared,
+                        token,
+                        owner_thread,
+                        SettingsAttempt::Click,
+                    );
                 }
             });
             if let Err(error) = popup.set_settings_action_sink(Some(settings_sink)) {
@@ -7474,6 +7839,7 @@ mod windows_exports {
             let failure = Rc::new(Cell::new(CaptureFailure::Session));
             let session: ITfEditSession = WritingCapture {
                 compatible: true,
+                require_wps_caret: false,
                 context: host.context.clone(),
                 task,
                 result: Rc::clone(&result),
@@ -7486,6 +7852,112 @@ mod windows_exports {
             };
             let captured = result.borrow_mut().take();
             captured
+        }
+
+        #[implement(ITfEditSession)]
+        struct OfficeSelectionProbe(ITfContext);
+
+        impl ITfEditSession_Impl for OfficeSelectionProbe_Impl {
+            fn DoEditSession(&self, cookie: u32) -> Result<()> {
+                use windows::Win32::UI::TextServices::TS_SS_DISJOINTSEL;
+                let (default, style) = writing_selection(&self.0, cookie)?;
+                for case in [
+                    RangeScopeCase::Safe,
+                    RangeScopeCase::TailSensitive(61),
+                    RangeScopeCase::Gap,
+                    RangeScopeCase::MissingTail,
+                    RangeScopeCase::NoSegments,
+                    RangeScopeCase::Undeclared,
+                    RangeScopeCase::Empty,
+                    RangeScopeCase::FailValue,
+                    RangeScopeCase::FailEnum,
+                ] {
+                    let queries = Rc::new(RefCell::new(Vec::new()));
+                    let property = RangeScopeProperty {
+                        context: self.0.clone(),
+                        case,
+                        queries: queries.clone(),
+                        fail_whole: true,
+                    }
+                    .into();
+                    let check = |compatible, verified| {
+                        writing_scope_property(
+                            &self.0,
+                            cookie,
+                            &default,
+                            &property,
+                            compatible,
+                            || verified,
+                        )
+                    };
+                    assert!(check(false, true).is_err());
+                    assert!(check(true, false).is_err());
+                    assert!(queries.borrow().is_empty());
+                    let result = check(true, true);
+                    if matches!(case, RangeScopeCase::Safe) {
+                        assert!(result.is_ok());
+                        assert_eq!(*queries.borrow(), vec![0, 1]);
+                    } else if matches!(case, RangeScopeCase::TailSensitive(_)) {
+                        assert!(matches!(
+                            result,
+                            Err(CaptureFailure::Scope(ScopeBlockReason::Sensitive))
+                        ));
+                    } else {
+                        assert!(
+                            matches!(result, Err(CaptureFailure::ScopeValue(_))),
+                            "{case:?}"
+                        );
+                    }
+                }
+                let caret = unsafe { default.Clone()? };
+                unsafe { caret.Collapse(cookie, TF_ANCHOR_END)? };
+                for (flags, compatible, office, expected) in [
+                    (0, true, true, "合成正文"),
+                    (0, false, true, ""),
+                    (0, true, false, ""),
+                    (TS_SS_DISJOINTSEL, true, true, ""),
+                ] {
+                    let (actual, _) = resolve_writing_selection(
+                        &self.0,
+                        cookie,
+                        (caret.clone(), style),
+                        flags,
+                        compatible,
+                        || office,
+                    )?;
+                    assert_eq!(writing_range_text(&actual, cookie)?, expected);
+                }
+                let mut interim = style;
+                interim.fInterimChar = TRUE;
+                assert!(resolve_writing_selection(
+                    &self.0,
+                    cookie,
+                    (caret, interim),
+                    0,
+                    true,
+                    || panic!()
+                )
+                .is_err());
+                Ok(())
+            }
+        }
+
+        #[test]
+        fn native_writing_capture_office_default_selection_after_indexed_caret() {
+            unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }
+                .ok()
+                .unwrap();
+            let _apartment = Apartment;
+            let host = NativeDocument::new().unwrap();
+            writing_fixture_edit(&host, Some("合成正文"), true);
+            let session: ITfEditSession = OfficeSelectionProbe(host.context.clone()).into();
+            unsafe {
+                host.context
+                    .RequestEditSession(host.client, &session, TF_ES_SYNC | TF_ES_READ)
+            }
+            .unwrap()
+            .ok()
+            .unwrap();
         }
 
         #[test]
@@ -7524,6 +7996,8 @@ mod windows_exports {
                 if scope != Some(0) {
                     continue;
                 }
+                writing_fixture_edit(&host, Some(" \t　\r"), true);
+                assert!(writing_fixture_capture(&host, crate::writing::Task::polish()).is_none());
                 writing_fixture_edit(&host, Some(&"🙂".repeat(500)), true);
                 assert_eq!(
                     writing_fixture_capture(&host, crate::writing::Task::polish())
@@ -8210,6 +8684,7 @@ mod windows_exports {
                     invalid,
                     used: Cell::new(false),
                     polish_guard: None,
+                    wps: None,
                     _observation: observation,
                 });
                 let output = "文".repeat(length);
@@ -8275,6 +8750,7 @@ mod windows_exports {
                     invalid,
                     used: Cell::new(false),
                     polish_guard: None,
+                    wps: None,
                     _observation: observation,
                 });
                 if mutation == 1 {
@@ -8854,11 +9330,18 @@ mod windows_exports {
         impl ITfEditSession_Impl for CompatScopeSession_Impl {
             fn DoEditSession(&self, cookie: u32) -> Result<()> {
                 assert!(native_edit_scope(&self.context));
+                let (range, _) = writing_selection(&self.context, cookie)?;
                 assert_eq!(
-                    writing_scope(&self.context, cookie, true, true),
+                    writing_scope(&self.context, cookie, &range, true, true).map_err(|failure| {
+                        match failure {
+                            CaptureFailure::Scope(reason) => reason,
+                            CaptureFailure::ScopeValue(_) => ScopeBlockReason::Value,
+                            _ => panic!("unexpected selection error"),
+                        }
+                    }),
                     self.expected
                 );
-                assert!(writing_scope(&self.context, cookie, false, true).is_err());
+                assert!(writing_scope(&self.context, cookie, &range, false, true).is_err());
                 assert_eq!(
                     check_scope(&self.context, cookie, ScopePolicy::Ai),
                     self.expected
