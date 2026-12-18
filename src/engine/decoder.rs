@@ -377,10 +377,113 @@ impl DecodeCache {
     }
 }
 
+fn is_object_pair(left: &LearningEvent, right: &LearningEvent) -> bool {
+    OBJECTS.iter().any(|&(verb, objects)| {
+        verb == (left.pinyin.as_str(), left.text.as_str())
+            && objects.contains(&(right.pinyin.as_str(), right.text.as_str()))
+    })
+}
+
+fn subject(text: &str) -> bool {
+    matches!(
+        text,
+        "我" | "你" | "他" | "她" | "我们" | "你们" | "他们" | "她们"
+    )
+}
+
+fn final_particle(text: &str) -> bool {
+    matches!(text, "吧" | "吗" | "呢" | "了" | "呀" | "啊")
+}
+
+// A frequent character on either side of a word is not evidence that the
+// two belong together. Evaluate only surviving paths, outside the cached beam.
+fn supported_boundary(
+    left: &LearningEvent,
+    right: &LearningEvent,
+    snapshot: &RankingSnapshot,
+) -> bool {
+    snapshot.has_phrase_link(&left.text, &right.pinyin, &right.text)
+        || is_object_pair(left, right)
+        // Carrying and wearing glasses are both ordinary, with different priors.
+        || (left.text == "带" && left.pinyin == "dai" && right.text == "眼镜" && right.pinyin == "yan'jing")
+}
+
+fn filter_compositions(
+    choices: &mut Vec<Choice>,
+    len: usize,
+    ranking: Option<(&RankingSnapshot, &str)>,
+) {
+    let empty = RankingSnapshot::default();
+    let snapshot = ranking.map_or(&empty, |(s, _)| s);
+    let Some(best) = choices.iter().find(|c| c.consumed == len) else {
+        return;
+    };
+    // A recognized action within a longer utterance also competes with
+    // alternate multi-word splits. Do not let two unrelated nouns bypass the
+    // single-character check by moving the boundary into the preceding verb.
+    let has_action = best
+        .events
+        .windows(2)
+        .any(|pair| is_object_pair(&pair[0], &pair[1]));
+    let whole_word = best.events.len() == 1 && best.abbreviated == 0;
+    let mut have_full = false;
+    choices.retain(|c| {
+        if c.consumed != len {
+            return true;
+        }
+        let first = !have_full;
+        have_full = true;
+        if first
+            || c.events.len() < 2
+            || c.abbreviated != 0
+            || snapshot.preference(&c.candidate).is_some()
+            || snapshot.word_bonus(&c.candidate.comment, &c.candidate.text) > 0
+        {
+            return true;
+        }
+        // Against an exact word, require evidence even for two long nouns.
+        // Preserve productive verb phrases such as 我要去 + a destination.
+        c.events
+            .iter()
+            .zip(c.events.iter().skip(1))
+            .enumerate()
+            .all(|(i, (left, right))| {
+                (!has_action
+                    && left.text.chars().nth(1).is_some()
+                    && right.text.chars().nth(1).is_some()
+                    && (!whole_word || left.text.ends_with('去')))
+                    || (subject(&left.text)
+                        && c.events
+                            .get(i + 2)
+                            .is_some_and(|object| is_object_pair(right, object)))
+                    || (i > 0
+                        && final_particle(&right.text)
+                        && is_object_pair(&c.events[i - 1], left))
+                    || supported_boundary(left, right, snapshot)
+            })
+    });
+}
+
 fn choice_bonus(choice: &Choice, snapshot: &RankingSnapshot, prefix: &str) -> i64 {
     let mut previous = prefix;
     let mut bonus = 0;
-    for event in &choice.events {
+    for (index, event) in choice.events.iter().enumerate() {
+        // Keep subject + verb + object competitive with a homophone that
+        // consumes the verb as the last syllable of a different noun.
+        if subject(previous)
+            && choice
+                .events
+                .get(index + 1)
+                .is_some_and(|object| is_object_pair(event, object))
+        {
+            bonus += SPOKEN_BOUNDARY_COST;
+        }
+        if index >= 2
+            && final_particle(&event.text)
+            && is_object_pair(&choice.events[index - 2], &choice.events[index - 1])
+        {
+            bonus += SPOKEN_BOUNDARY_COST;
+        }
         bonus += super::ranking::dialogue_bonus(&event.pinyin, &event.text)
             + snapshot.word_bonus(&event.pinyin, &event.text)
             + snapshot.link_bonus(previous, &event.pinyin, &event.text);
@@ -877,6 +980,9 @@ fn decode_ranked_lanes(
         }
     }
     rank_choices(&mut output, ranking);
+    if spoken {
+        filter_compositions(&mut output, raw.len(), ranking);
+    }
     output
 }
 
@@ -933,6 +1039,33 @@ fn rank_choices(choices: &mut [Choice], ranking: Option<(&RankingSnapshot, &str)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn speculative_paths_respect_personal_links_and_explicit_preferences() {
+        let lexicon = Lexicon::builtin().unwrap();
+        let mut snapshot = RankingSnapshot::default();
+        let raw = "jianwangqiu";
+        let present = |s: &RankingSnapshot| {
+            decode_ranked(&lexicon, raw, s, "").into_iter().any(|c| {
+                c.candidate.text == "见网球" && c.consumed == raw.len() && c.events.len() == 2
+            })
+        };
+        assert!(!present(&snapshot));
+        snapshot
+            .links
+            .insert(("见".into(), "wang'qiu".into(), "网球".into()), (1, 1));
+        assert!(present(&snapshot));
+        snapshot.links.clear();
+        snapshot
+            .preferences
+            .entry("见网球".into())
+            .or_default()
+            .insert(
+                "jian'wang'qiu".into(),
+                crate::engine::CandidatePreference::Pin,
+            );
+        assert!(present(&snapshot));
+    }
 
     #[test]
     fn object_pairs_are_attested_and_require_full_syllables() {

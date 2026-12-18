@@ -108,9 +108,21 @@ impl RankingSnapshot {
     }
 
     pub fn link_bonus(&self, prefix: &str, pinyin: &str, text: &str) -> i64 {
+        self.phrase_bonus(prefix, pinyin, text) + public_link_bonus(prefix, text)
+    }
+
+    // A word-list character pair helps ordering but does not attest a phrase.
+    pub(super) fn has_phrase_link(&self, prefix: &str, pinyin: &str, text: &str) -> bool {
+        self.phrase_bonus(prefix, pinyin, text) > 0
+            // A location can be one lexical event (在西安) or two (在 | 西安).
+            // Reuse the same city/activity evidence without changing the score.
+            || prefix.strip_prefix('在').is_some_and(|city| is_city(city) && phrase_link_bonus(city, text) > 0)
+    }
+
+    fn phrase_bonus(&self, prefix: &str, pinyin: &str, text: &str) -> i64 {
         let local = phrase_link_bonus(prefix, text);
         if self.links.is_empty() {
-            return local + public_link_bonus(prefix, text);
+            return local;
         }
         let prefix = han_suffix(prefix);
         // Confirmed words may follow an arbitrary verified host prefix. Match
@@ -145,7 +157,7 @@ impl RankingSnapshot {
                 .max()
                 .unwrap_or(0)
         };
-        personal + local + public_link_bonus(prefix, text)
+        personal + local
     }
 }
 
@@ -316,30 +328,31 @@ pub fn is_han(c: char) -> bool {
 
 // Small, bounded collocation priors. Never promote a place or a particle
 // in isolation. The previous token can itself be a compound ("我要去").
+fn is_city(s: &str) -> bool {
+    matches!(
+        s,
+        "北京"
+            | "上海"
+            | "广州"
+            | "深圳"
+            | "西安"
+            | "杭州"
+            | "南京"
+            | "成都"
+            | "武汉"
+            | "天津"
+            | "重庆"
+            | "长沙"
+            | "青岛"
+            | "苏州"
+            | "大连"
+            | "厦门"
+    )
+}
+
 fn phrase_link_bonus(prefix: &str, text: &str) -> i64 {
     let Some(last) = prefix.chars().next_back() else {
         return 0;
-    };
-    let is_city = |s: &str| {
-        matches!(
-            s,
-            "北京"
-                | "上海"
-                | "广州"
-                | "深圳"
-                | "西安"
-                | "杭州"
-                | "南京"
-                | "成都"
-                | "武汉"
-                | "天津"
-                | "重庆"
-                | "长沙"
-                | "青岛"
-                | "苏州"
-                | "大连"
-                | "厦门"
-        )
     };
     // The incoming beam may still contain the motion verb, while the final
     // learning events can split 去 | 西安. Accept either precise boundary.

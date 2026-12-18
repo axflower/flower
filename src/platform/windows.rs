@@ -1552,22 +1552,8 @@ mod windows_exports {
         let apply = Box::new(move |text: &str| {
             apply_polish_binding(Rc::clone(&apply_binding), &apply_weak, text)
         });
-        // A native selection needs another snapshot only on explicit send,
-        // never on the popup's periodic focus checks.
-        let confirm: Option<crate::platform::polish_ui::ValidateCallback> = if binding.wps.is_some()
-        {
-            let binding = Rc::clone(&binding);
-            let weak = weak.clone();
-            Some(Box::new(move || {
-                current_wps_selection(&binding, &weak).is_some()
-            }))
-        } else if host_name() == "weixin.exe" {
-            let binding = Rc::clone(&binding);
-            let weak = weak.clone();
-            Some(Box::new(move || polish_binding_valid(&binding, &weak)))
-        } else {
-            None
-        };
+        // The shortcut starts the request immediately. The bound selection is
+        // still revalidated before applying the returned result.
         let validate = Box::new(move || polish_binding_valid(&binding, &weak));
         let registration = ObjectRegistration::new();
         if !store.is_some_and(|store| crate::writing::config::polish_authorized(store, &profile)) {
@@ -1581,7 +1567,7 @@ mod windows_exports {
             apply,
             validate,
             store.cloned(),
-            confirm,
+            None,
         ) {
             Ok(mut window) => {
                 if writing_activation_valid(shared, token).is_some() {

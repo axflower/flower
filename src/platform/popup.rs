@@ -108,6 +108,11 @@ mod windows_impl {
 
     use super::{popup_palette, target_candidate_width_budget, PopupPalette};
 
+    const WAVING_CAT_BGRA: &[u8] = include_bytes!("../../assets/waving-cat.bgra");
+    const SILVER_CAT_BGRA: &[u8] = include_bytes!("../../assets/silver-cat.bgra");
+    const CAT_ART_WIDTH: i32 = 192;
+    const CAT_ART_HEIGHT: i32 = 160;
+
     #[derive(Clone, Copy, Default)]
     struct Appearance {
         theme: Theme,
@@ -169,6 +174,11 @@ mod windows_impl {
             (Skin::StarFerry, true) => [0x191e3d, 0xe3ebff, 0xb4bfff, 0x131d4d],
             (Skin::ApricotLetter, false) => [0xfff5df, 0x492c20, 0x9c4319, 0xfffbef],
             (Skin::ApricotLetter, true) => [0x38251e, 0xffebd4, 0xffbb79, 0x462418],
+            (Skin::WavingCat, false) | (Skin::SilverCat, false) => {
+                [0xf7fbff, 0x294259, 0x396f95, 0xffffff]
+            }
+            (Skin::WavingCat, true) => [0x18293b, 0xe2f1ff, 0xa3d6f5, 0x123452],
+            (Skin::SilverCat, true) => [0x272b35, 0xf2f3f5, 0xa7c7df, 0x222833],
         }
         .map(|rgb: u32| rgb.swap_bytes() >> 8);
         PopupPalette {
@@ -200,6 +210,7 @@ mod windows_impl {
 
     /// Candidate viewport and a fixed, independently owned settings column.
     struct PopupLayout {
+        cat_rise: i32,
         candidates: CandidatePopupLayout,
         size: PopupSize,
         lines: Vec<Vec<String>>,
@@ -224,13 +235,13 @@ mod windows_impl {
     }
 
     impl PopupLayout {
-        fn settings_rect(size: PopupSize, dpi: u32) -> Option<PopupRect> {
+        fn settings_rect(size: PopupSize, dpi: u32, cat_rise: i32) -> Option<PopupRect> {
             let column = scaled(32, dpi);
             let edge = scaled(28, dpi);
-            if size.width <= column || size.height < edge {
+            if size.width <= column || size.height - cat_rise < edge {
                 return None;
             }
-            let top = (size.height - edge) / 2;
+            let top = cat_rise + (size.height - cat_rise - edge) / 2;
             Some(PopupRect::new(
                 size.width - edge,
                 top,
@@ -239,13 +250,24 @@ mod windows_impl {
             ))
         }
 
+        #[cfg(test)]
         fn new(
             snapshot: &CandidatePopupSnapshot,
             dpi: u32,
             bounds: PopupSize,
             status: Option<AiStatus>,
         ) -> Self {
-            Self::for_paint_dc(snapshot, dpi, bounds, status, None)
+            Self::for_paint_dc(snapshot, dpi, bounds, status, None, Skin::FirstLight)
+        }
+
+        fn new_with_skin(
+            snapshot: &CandidatePopupSnapshot,
+            dpi: u32,
+            bounds: PopupSize,
+            status: Option<AiStatus>,
+            skin: Skin,
+        ) -> Self {
+            Self::for_paint_dc(snapshot, dpi, bounds, status, None, skin)
         }
 
         fn for_paint_dc(
@@ -254,9 +276,26 @@ mod windows_impl {
             bounds: PopupSize,
             _status: Option<AiStatus>,
             paint_dc: Option<HDC>,
+            skin: Skin,
         ) -> Self {
-            let height = bounds.height.max(1);
             let total_width = bounds.width.max(1);
+            let cat_rise = if matches!(skin, Skin::WavingCat | Skin::SilverCat)
+                && total_width >= scaled(100, dpi)
+            {
+                (bounds.height.max(1)
+                    - scaled(8, dpi)
+                    - scaled(30, dpi)
+                    - scaled(BOTTOM_MARGIN, dpi))
+                .min(scaled(60, dpi))
+            } else {
+                0
+            };
+            let cat_rise = if cat_rise >= scaled(32, dpi) {
+                cat_rise
+            } else {
+                0
+            };
+            let height = bounds.height.max(1).saturating_sub(cat_rise).max(1);
             let settings_width = scaled(32, dpi).min((total_width - 1).max(0));
             let page_width = if snapshot.page > 0
                 && snapshot.page_count > 1
@@ -351,26 +390,35 @@ mod windows_impl {
                 candidates.candidates.clear();
                 lines.clear();
             }
+            let content_height = candidates.size.height.min(height);
             let size = PopupSize::new(
                 candidates.size.width + settings_width + page_width,
-                candidates.size.height.min(height),
+                content_height.saturating_add(cat_rise),
             );
             // Never inherit the base layout's button on an undersized work area.
             candidates.settings_button = None;
             if settings_width >= scaled(32, dpi) {
-                candidates.settings_button = Self::settings_rect(size, dpi);
+                candidates.settings_button = Self::settings_rect(size, dpi, cat_rise);
             }
-            let full_rows = candidates.candidates.clone();
+            let mut full_rows = candidates.candidates.clone();
+            if cat_rise > 0 {
+                for row in &mut full_rows {
+                    row.top += cat_rise;
+                    row.bottom += cat_rise;
+                }
+                candidates.candidates = full_rows.clone();
+            }
             let viewport = PopupRect::new(
                 0,
-                padding.min(candidates.size.height),
+                (padding + cat_rise).min(size.height),
                 candidates.size.width,
-                (candidates.size.height - bottom_margin).max(padding.min(candidates.size.height)),
+                (size.height - bottom_margin).max((padding + cat_rise).min(size.height)),
             );
             let max_scroll = full_rows
                 .last()
                 .map_or(0, |r| (r.bottom - viewport.bottom).max(0));
             let mut result = Self {
+                cat_rise,
                 candidates,
                 size,
                 lines,
@@ -914,12 +962,25 @@ mod windows_impl {
                 .try_borrow()
                 .map_err(|_| state_busy_error())?
                 .ai_status;
+            let skin = self
+                .state
+                .as_deref()
+                .ok_or(PopupError::Destroyed)?
+                .try_borrow()
+                .map_err(|_| state_busy_error())?
+                .appearance
+                .skin;
             // SAFETY: The window is live. Resizing does not activate it, and a
             // null insert-after handle is ignored because SWP_NOZORDER is set.
             if !self.is_visible() {
-                let natural =
-                    PopupLayout::new(snapshot, dpi, PopupSize::new(i32::MAX, i32::MAX), status)
-                        .size;
+                let natural = PopupLayout::new_with_skin(
+                    snapshot,
+                    dpi,
+                    PopupSize::new(i32::MAX, i32::MAX),
+                    status,
+                    skin,
+                )
+                .size;
                 // Hidden creation can use the natural size. A visible refresh is
                 // resized only by show_at's work-area-bounded placement below.
                 unsafe {
@@ -1251,6 +1312,14 @@ mod windows_impl {
                 .try_borrow()
                 .map_err(|_| state_busy_error())?
                 .ai_status;
+            let skin = self
+                .state
+                .as_deref()
+                .ok_or(PopupError::Destroyed)?
+                .try_borrow()
+                .map_err(|_| state_busy_error())?
+                .appearance
+                .skin;
             {
                 let mut state = self
                     .state
@@ -1298,11 +1367,12 @@ mod windows_impl {
             // target monitor rather than an adjacent monitor at the caret edge.
             if !same_monitor {
                 self.hide();
-                let temporary_layout = PopupLayout::new(
+                let temporary_layout = PopupLayout::new_with_skin(
                     &snapshot,
                     BASE_DPI,
                     PopupSize::new(work_area.width(), work_area.height()),
                     status,
+                    skin,
                 );
                 let temporary = position_candidate_popup(caret, temporary_layout.size, work_area)
                     .ok_or_else(|| {
@@ -1325,11 +1395,12 @@ mod windows_impl {
                 .map_err(|error| PopupError::win32("target monitor move", error))?;
             }
             let dpi = unsafe { GetDpiForWindow(self.hwnd) }.max(BASE_DPI);
-            let layout = PopupLayout::new(
+            let layout = PopupLayout::new_with_skin(
                 &snapshot,
                 dpi,
                 PopupSize::new(work_area.width(), work_area.height()),
                 status,
+                skin,
             );
             let placement =
                 position_candidate_popup(caret, layout.size, work_area).ok_or_else(|| {
@@ -1710,16 +1781,23 @@ mod windows_impl {
                     let data = unsafe { popup_state_pointer(hwnd).as_ref() }
                         .and_then(|s| s.try_borrow().ok())
                         .and_then(|s| {
-                            s.snapshot
-                                .clone()
-                                .map(|snapshot| (snapshot, s.dpi, s.ai_status, s.scroll_offset))
+                            s.snapshot.clone().map(|snapshot| {
+                                (
+                                    snapshot,
+                                    s.dpi,
+                                    s.ai_status,
+                                    s.scroll_offset,
+                                    s.appearance.skin,
+                                )
+                            })
                         });
-                    if let Some((snapshot, dpi, status, offset)) = data {
-                        let mut layout = PopupLayout::new(
+                    if let Some((snapshot, dpi, status, offset, skin)) = data {
+                        let mut layout = PopupLayout::new_with_skin(
                             &snapshot,
                             dpi,
                             PopupSize::new(client.right, client.bottom),
                             status,
+                            skin,
                         );
                         if let Some(offset) = offset {
                             layout.set_scroll(offset);
@@ -1806,7 +1884,7 @@ mod windows_impl {
                             state
                                 .snapshot
                                 .clone()
-                                .map(|snapshot| (snapshot, state.ai_status))
+                                .map(|snapshot| (snapshot, state.ai_status, state.appearance.skin))
                         } else {
                             None
                         }
@@ -1817,14 +1895,15 @@ mod windows_impl {
                     // SAFETY: WM_DPICHANGED supplies a pointer to a RECT that is
                     // valid for the duration of this message.
                     let suggested = unsafe { *(lparam.0 as *const RECT) };
-                    if let Some((snapshot, status)) = snapshot.as_ref() {
+                    if let Some((snapshot, status, skin)) = snapshot.as_ref() {
                         let work_area = monitor_work_area(rect_from_windows(suggested));
                         if let Some(work_area) = work_area {
-                            let layout = PopupLayout::new(
+                            let layout = PopupLayout::new_with_skin(
                                 snapshot,
                                 new_dpi,
                                 PopupSize::new(work_area.width(), work_area.height()),
                                 *status,
+                                *skin,
                             );
                             let requested = PopupRect::new(
                                 suggested.left,
@@ -2420,6 +2499,7 @@ mod windows_impl {
             PopupSize::new(client.right - client.left, client.bottom - client.top),
             *status,
             font.as_ref().map(|_| hdc),
+            skin,
         );
         let offset = unsafe { popup_state_pointer(hwnd).as_ref() }
             .and_then(|s| s.try_borrow().ok())
@@ -2429,6 +2509,7 @@ mod windows_impl {
         layout.candidates.settings_button = PopupLayout::settings_rect(
             PopupSize::new(client.right - client.left, client.bottom - client.top),
             dpi,
+            layout.cat_rise,
         );
         if let Some(offset) = offset {
             layout.set_scroll(offset);
@@ -2436,6 +2517,7 @@ mod windows_impl {
         let presented =
             font.is_some() && paint_candidate_body(hdc, snapshot, dpi, palette, &layout);
         if presented {
+            paint_cat_art(hdc, palette, dpi, skin, &layout);
             paint_ornament(hdc, skin, palette, dpi, &layout, snapshot.highlighted);
         }
         if presented && snapshot.page > 0 && snapshot.page_count > 1 {
@@ -2507,6 +2589,9 @@ mod windows_impl {
         let Some(cell) = highlighted.and_then(|i| layout.candidates.candidates.get(i)) else {
             return;
         };
+        if matches!(skin, Skin::WavingCat | Skin::SilverCat) {
+            return;
+        }
         if cell.top != layout.viewport.top
             || cell.width() < scaled(18, dpi)
             || layout.viewport.top < scaled(8, dpi)
@@ -2555,6 +2640,7 @@ mod windows_impl {
                 "...###..###.....",
                 "....##..##......",
             ],
+            Skin::WavingCat | Skin::SilverCat => unreachable!(),
         };
         let ink = COLORREF(palette.highlight);
         let accent = COLORREF(match skin {
@@ -2586,6 +2672,76 @@ mod windows_impl {
         }
     }
 
+    fn paint_cat_art(hdc: HDC, palette: PopupPalette, dpi: u32, skin: Skin, layout: &PopupLayout) {
+        if layout.cat_rise <= 0 || !matches!(skin, Skin::WavingCat | Skin::SilverCat) {
+            return;
+        }
+        let source = match skin {
+            Skin::WavingCat => WAVING_CAT_BGRA,
+            Skin::SilverCat => SILVER_CAT_BGRA,
+            _ => return,
+        };
+        if source.len() != (CAT_ART_WIDTH * CAT_ART_HEIGHT * 4) as usize {
+            return;
+        }
+        let height = layout.cat_rise;
+        let width = (height * CAT_ART_WIDTH / CAT_ART_HEIGHT).max(1);
+        let right = layout.viewport.right - scaled(8, dpi);
+        let left = (right - width).max(layout.viewport.left);
+        let width = right.saturating_sub(left);
+        if width <= 0 || height <= 0 {
+            return;
+        }
+        let bg_b = (palette.background >> 16) & 255;
+        let bg_g = (palette.background >> 8) & 255;
+        let bg_r = palette.background & 255;
+        let mut pixels = Vec::with_capacity((width * height) as usize);
+        for y in 0..height {
+            let sy = (y * CAT_ART_HEIGHT / height).min(CAT_ART_HEIGHT - 1);
+            for x in 0..width {
+                let sx = (x * CAT_ART_WIDTH / width).min(CAT_ART_WIDTH - 1);
+                let i = ((sy * CAT_ART_WIDTH + sx) * 4) as usize;
+                let alpha = u32::from(source[i + 3]);
+                let blend = |foreground: u32, background: u32| {
+                    (foreground * alpha + background * (255 - alpha) + 127) / 255
+                };
+                pixels.push(
+                    blend(u32::from(source[i]), bg_b)
+                        | (blend(u32::from(source[i + 1]), bg_g) << 8)
+                        | (blend(u32::from(source[i + 2]), bg_r) << 16),
+                );
+            }
+        }
+        let info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: width,
+                biHeight: -height,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let _ = unsafe {
+            SetDIBitsToDevice(
+                hdc,
+                left,
+                0,
+                width as u32,
+                height as u32,
+                0,
+                0,
+                0,
+                height as u32,
+                pixels.as_ptr().cast(),
+                &info,
+                DIB_RGB_COLORS,
+            )
+        };
+    }
+
     pub(crate) fn paint_skin_preview(hdc: HDC, client: RECT, dpi: u32, theme: Theme, skin: Skin) {
         if let Some(mut frame) = FrameSurface::try_new(client) {
             paint_sample(frame.dc, client, dpi, theme, skin);
@@ -2614,13 +2770,14 @@ mod windows_impl {
             page_count: 1,
         };
         let bounds = PopupSize::new(client.right, client.bottom);
-        let layout = PopupLayout::for_paint_dc(&sample, dpi, bounds, None, Some(hdc));
+        let layout = PopupLayout::for_paint_dc(&sample, dpi, bounds, None, Some(hdc), skin);
         unsafe {
             SetBkMode(hdc, TRANSPARENT);
         }
         if paint_candidate_body(hdc, &sample, dpi, palette, &layout) {
+            paint_cat_art(hdc, palette, dpi, skin, &layout);
             paint_ornament(hdc, skin, palette, dpi, &layout, sample.highlighted);
-            if let Some(rect) = PopupLayout::settings_rect(bounds, dpi) {
+            if let Some(rect) = PopupLayout::settings_rect(bounds, dpi, layout.cat_rise) {
                 paint_settings_gear(hdc, rect, dpi, palette);
             }
         }

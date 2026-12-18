@@ -441,15 +441,19 @@ pub enum Skin {
     BambooRain,
     StarFerry,
     ApricotLetter,
+    WavingCat,
+    SilverCat,
 }
 
 impl Skin {
-    pub const CHOICES: [(Self, &'static str); 5] = [
+    pub const CHOICES: [(Self, &'static str); 7] = [
         (Self::FirstLight, "初晴"),
         (Self::BerryBunny, "莓莓兔"),
         (Self::BambooRain, "竹间雨"),
         (Self::StarFerry, "星河渡"),
         (Self::ApricotLetter, "杏花笺"),
+        (Self::WavingCat, "蓝眸小憩"),
+        (Self::SilverCat, "银绒花影"),
     ];
 }
 

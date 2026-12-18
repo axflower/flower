@@ -191,6 +191,8 @@ fn explicit_partial_highlight_finishes_the_tail_before_punctuation() {
 fn unsplit_syllables_and_explicit_boundaries() {
     for (raw, first) in [
         ("dian", "点"),
+        ("qian", "前"),
+        ("chuan", "传"),
         ("jian", "见"),
         ("jiang", "将"),
         ("liang", "两"),
@@ -230,6 +232,54 @@ fn shift_enter_leaves_the_host_in_charge_even_during_composition() {
                     .as_deref(),
                 Some("你好")
             );
+        }
+    }
+}
+
+#[test]
+fn speculative_homophones_are_removed_from_every_page_without_losing_real_choices() {
+    for (raw, keep, reject) in [
+        (
+            "jianwangqiu",
+            &["捡网球", "健忘", "见"][..],
+            &["间网球", "见网球", "剑网球", "健忘求", "健忘球", "健忘秋"][..],
+        ),
+        (
+            "jian'wang'qiu",
+            &["捡网球"],
+            &["间网球", "见网球", "健忘求"],
+        ),
+        ("jianlanqiu", &["捡篮球"], &["间篮球", "剑篮球", "剪烂求"]),
+        ("jiankehu", &["见客户"], &["剑客户", "间客户", "剑客湖"]),
+        ("jiantoufa", &["剪头发"], &["间头发", "箭头法"]),
+        ("jianzhipian", &["剪纸片", "捡纸片"], &["简直偏", "简直骗"]),
+        ("daiyanjing", &["戴眼镜", "带眼镜"], &["待眼睛", "呆眼睛"]),
+        ("chifanba", &["吃饭吧"], &["吃饭八", "吃反把"]),
+        (
+            "qujianwangqiu",
+            &["去捡网球"],
+            &["区间网球", "去见网球", "取件网球"],
+        ),
+        ("ququkuaidi", &["去取快递"], &["区区快递", "蛐蛐快递"]),
+        ("wojianwangqiu", &["我捡网球"], &["我见网球", "我见妄求"]),
+        (
+            "tajianwangqiu",
+            &["他捡网球", "她捡网球"],
+            &["塔尖网球", "他见网球"],
+        ),
+        ("jianwangqiuba", &["捡网球吧"], &["捡网球把", "捡网球八"]),
+        ("nihaoshijie", &["你好世界"], &["你好时节", "你好使节"]),
+        ("zaijiama", &["在家吗", "再加码"], &["在即阿妈", "在即阿玛"]),
+        ("woshizhongguoren", &["我是中国人"], &["卧室中国人"]),
+        ("zaixiangongzuo", &["在线工作", "在西安工作"], &["再现工作"]),
+    ] {
+        let r = type_raw(raw, 3);
+        let all = r.session().candidates();
+        for word in keep {
+            assert!(all.iter().any(|c| c.text == *word), "lost {raw}/{word}");
+        }
+        for word in reject {
+            assert!(!all.iter().any(|c| c.text == *word), "kept {raw}/{word}");
         }
     }
 }

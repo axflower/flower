@@ -2126,7 +2126,7 @@ fn control_layout(c: SettingsControls) -> Vec<(HWND, [i32; 4])> {
         (c.enter_literal, [216, 280, 296, 28]),
         (c.arrows_edit, [544, 280, 280, 28]),
         (c.script_shortcut, [216, 322, 400, 28]),
-        (c.skin_preview, [216, 378, 614, 48]),
+        (c.skin_preview, [216, 356, 614, 88]),
         (c.learning, [216, 98, 294, 30]),
         (c.learning_hint, [216, 146, 288, 108]),
         (c.clear_learning, [216, 278, 182, 36]),

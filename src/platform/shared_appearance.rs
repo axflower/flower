@@ -26,6 +26,8 @@ fn encode(theme: Theme, skin: Skin) -> u32 {
         Skin::BambooRain => 2,
         Skin::StarFerry => 3,
         Skin::ApricotLetter => 4,
+        Skin::WavingCat => 5,
+        Skin::SilverCat => 6,
     };
     brightness * 256 + artwork
 }
@@ -38,6 +40,8 @@ fn decode(value: u32) -> Option<(Theme, Skin)> {
         Skin::BambooRain,
         Skin::StarFerry,
         Skin::ApricotLetter,
+        Skin::WavingCat,
+        Skin::SilverCat,
     ]
     .get((value & 255) as usize)?;
     Some((*theme, *skin))
@@ -125,7 +129,9 @@ fn appearance_projection_roundtrips_and_rejects_invalid_settings() {
                 assert_eq!(read_at(path), Some((theme, skin)));
             }
         }
-        for invalid in [5, 0x300, u32::MAX] {
+        assert_eq!(encode(Theme::System, Skin::WavingCat), 5);
+        assert_eq!(encode(Theme::System, Skin::SilverCat), 6);
+        for invalid in [7, 0x300, u32::MAX] {
             write_at(path, invalid).unwrap();
             assert_eq!(read_at(path), None);
         }
