@@ -261,7 +261,7 @@ impl UserDictionary {
         self.selection_sequence += 1;
         let sequence = self.selection_sequence;
         let mut previous = short_suffix(prefix);
-        for event in events {
+        for (index, event) in events.iter().enumerate() {
             if let Some(word) = self
                 .learned
                 .iter_mut()
@@ -285,7 +285,18 @@ impl UserDictionary {
             if self.recent_words.len() > MAX_RECENT_WORDS {
                 self.recent_words.remove(0);
             }
-            if !previous.is_empty() {
+            // A link is scoring evidence and never releases a composition. The
+            // first pair of a commit (host prefix -> first event) is a context
+            // link, recorded under the same rule the load migration keeps
+            // (`link_supported`), so nothing is written only to be dropped
+            // later. Pairs inside a commit must be attested by the semantic
+            // tables, so a refused composition leaves no link behind.
+            let record = if index == 0 {
+                link_supported(&previous, &event.pinyin, &event.text)
+            } else {
+                crate::engine::semantic_boundary(&previous, &event.pinyin, &event.text)
+            };
+            if !previous.is_empty() && record {
                 let count = self
                     .word_links
                     .iter()
@@ -811,14 +822,64 @@ impl DictionaryStore {
             Err(error) => return Err(error.into()),
             Ok(_) => {}
         }
-        #[cfg(target_os = "windows")]
-        let _lock = NamedMutex::acquire(&path, Instant::now() + Duration::from_secs(10))?;
-        #[cfg(not(target_os = "windows"))]
+        let dictionary = {
+            #[cfg(target_os = "windows")]
+            let _lock = NamedMutex::acquire(&path, Instant::now() + Duration::from_secs(10))?;
+            #[cfg(not(target_os = "windows"))]
+            let _lock = StoreLock::acquire(&path)?;
+            // The read handle is owned and closed inside load_path/read_bounded,
+            // before this kernel-only Windows read guard is released. Updates
+            // already hold StoreLock and call load_path directly, without nesting.
+            load_path(&path)?
+        };
+        if dictionary.word_links.iter().all(supported_link) {
+            return Ok(dictionary);
+        }
+        // Saved links the current release rules no longer accept are dropped
+        // once, after backing up the original file. The read guard above is
+        // already released. A migration that cannot be written never fails the
+        // load: the unmigrated dictionary is returned and the file is untouched.
+        Ok(self.migrate_word_links().unwrap_or(dictionary))
+    }
+
+    /// Drops saved word links that the current release rules no longer allow.
+    /// The original bytes are backed up next to the dictionary before the
+    /// cleaned copy is published atomically, like any other management edit.
+    fn migrate_word_links(&self) -> Result<UserDictionary, DictionaryError> {
+        let path = checked_path(&self.path)?;
+        let parent = path.parent().ok_or(DictionaryError::UnsafePath)?;
+        let _created_directories = create_parent(parent)?;
+        let path = checked_path(&path)?;
         let _lock = StoreLock::acquire(&path)?;
-        // The read handle is owned and closed inside load_path/read_bounded,
-        // before this kernel-only Windows read guard is released. Updates
-        // already hold StoreLock and call load_path directly, without nesting.
-        load_path(&path)
+        let mut dictionary = load_path(&path)?;
+        let before = dictionary.word_links.len();
+        dictionary.word_links.retain(supported_link);
+        if dictionary.word_links.len() == before {
+            return Ok(dictionary);
+        }
+        let original = read_bounded(&path)?;
+        let backup = backup_path(&path);
+        atomic_write(&backup, &original)?;
+        let publish = (|| -> Result<(), DictionaryError> {
+            dictionary.generation = dictionary
+                .generation
+                .checked_add(1)
+                .ok_or(DictionaryError::GenerationExhausted)?;
+            dictionary.validate()?;
+            let bytes =
+                serde_json::to_vec_pretty(&dictionary).map_err(|_| DictionaryError::InvalidData)?;
+            if bytes.len() > MAX_FILE_BYTES {
+                return Err(DictionaryError::LimitExceeded);
+            }
+            atomic_write(&path, &bytes)
+        })();
+        if let Err(error) = publish {
+            // A migration that did not publish leaves no backup behind: the
+            // original file is still the authoritative copy.
+            let _ = fs::remove_file(&backup);
+            return Err(error);
+        }
+        Ok(dictionary)
     }
 
     fn update(
@@ -1145,6 +1206,30 @@ fn load_path(path: &Path) -> Result<UserDictionary, DictionaryError> {
     }
     dictionary.validate()?;
     Ok(dictionary)
+}
+
+/// A saved link is acceptable when the semantic tables attest the pair, or when
+/// its next word is not a curated verb-object object word. A link that points
+/// at an object word without attesting the pair can only have come from a
+/// composition the composition gate refuses. Context links to ordinary words
+/// are kept because they only add score. Learning records links with the same
+/// rule the load migration keeps, so nothing is written only to be dropped.
+fn link_supported(prefix: &str, pinyin: &str, text: &str) -> bool {
+    crate::engine::semantic_boundary(prefix, pinyin, text)
+        || !crate::engine::object_word(pinyin, text)
+}
+
+fn supported_link(link: &WordLink) -> bool {
+    link_supported(&link.prefix, &link.pinyin, &link.text)
+}
+
+fn backup_path(path: &Path) -> PathBuf {
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs());
+    let mut name = path.as_os_str().to_os_string();
+    name.push(format!(".bak-{stamp}"));
+    PathBuf::from(name)
 }
 
 fn read_bounded(path: &Path) -> Result<Vec<u8>, DictionaryError> {

@@ -1392,3 +1392,155 @@ mod windows_atomic_publish {
         }
     }
 }
+
+fn selection(pinyin: &str, text: &str) -> LearningEvent {
+    LearningEvent {
+        pinyin: pinyin.into(),
+        text: text.into(),
+    }
+}
+
+fn migration_backups(fixture: &Fixture) -> Vec<String> {
+    fs::read_dir(&fixture.0)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with("dictionary.json.bak-"))
+        .collect()
+}
+
+fn migration_temporaries(fixture: &Fixture) -> Vec<PathBuf> {
+    fs::read_dir(&fixture.0)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| {
+            let name = path.file_name().unwrap().to_string_lossy();
+            name.starts_with("dictionary.json.") && name.ends_with(".tmp")
+        })
+        .collect()
+}
+
+#[test]
+fn selection_records_only_supported_links() {
+    let mut data = flower::user_dictionary::UserDictionary::default();
+    // 见 + 网球 is not attested, so the composition leaves no link behind even
+    // though both words are still learned.
+    data.remember_selection(&[selection("jian", "见"), selection("wang'qiu", "网球")], "")
+        .unwrap();
+    assert!(data.word_links.is_empty(), "{:?}", data.word_links);
+    assert_eq!(data.learned.len(), 2);
+    // The curated verb-object pair records its link.
+    data.remember_selection(
+        &[selection("jian", "捡"), selection("wang'qiu", "网球")],
+        "",
+    )
+    .unwrap();
+    assert!(data
+        .word_links
+        .iter()
+        .any(|link| link.prefix == "捡" && link.pinyin == "wang'qiu" && link.text == "网球"));
+    // A host-prefix context link to an object word needs the same attestation.
+    data.remember_selection(&[selection("wang'qiu", "网球")], "见")
+        .unwrap();
+    assert!(!data.word_links.iter().any(|link| link.prefix == "见"));
+    data.remember_selection(&[selection("wang'qiu", "网球")], "捡")
+        .unwrap();
+    assert!(data
+        .word_links
+        .iter()
+        .any(|link| link.prefix == "捡" && link.text == "网球"));
+    // An ordinary word after any context keeps its scoring link.
+    data.remember_selection(&[selection("shi", "市")], "见")
+        .unwrap();
+    assert!(data
+        .word_links
+        .iter()
+        .any(|link| link.prefix == "见" && link.pinyin == "shi" && link.text == "市"));
+}
+
+#[test]
+fn load_migrates_unsupported_word_links_once_with_a_backup() {
+    use flower::engine::WordLink;
+    let fixture = Fixture::new();
+    let store = fixture.store();
+    let mut dictionary = flower::user_dictionary::UserDictionary {
+        generation: 7,
+        selection_sequence: 9,
+        ..flower::user_dictionary::UserDictionary::default()
+    };
+    dictionary.word_links = vec![
+        WordLink {
+            prefix: "见".into(),
+            pinyin: "wang'qiu".into(),
+            text: "网球".into(),
+            count: 4,
+            sequence: 3,
+        },
+        WordLink {
+            prefix: "我".into(),
+            pinyin: "jian".into(),
+            text: "捡".into(),
+            count: 3,
+            sequence: 4,
+        },
+        WordLink {
+            prefix: "捡".into(),
+            pinyin: "wang'qiu".into(),
+            text: "网球".into(),
+            count: 5,
+            sequence: 6,
+        },
+    ];
+    let original = serde_json::to_vec_pretty(&dictionary).unwrap();
+    fs::write(store.path(), &original).unwrap();
+    let migrated = store.load().unwrap();
+    assert_eq!(migrated.generation, 8);
+    let kept: Vec<_> = migrated
+        .word_links
+        .iter()
+        .map(|link| (link.prefix.as_str(), link.text.as_str()))
+        .collect();
+    assert_eq!(kept, [("我", "捡"), ("捡", "网球")]);
+    let published = fs::read(store.path()).unwrap();
+    assert_eq!(
+        serde_json::from_slice::<flower::user_dictionary::UserDictionary>(&published).unwrap(),
+        migrated
+    );
+    let backups = migration_backups(&fixture);
+    assert_eq!(backups.len(), 1, "{backups:?}");
+    assert_eq!(fs::read(fixture.path(&backups[0])).unwrap(), original);
+    assert!(migration_temporaries(&fixture).is_empty());
+    // A second load is already clean: no rewrite, no new backup.
+    let again = store.load().unwrap();
+    assert_eq!(again, migrated);
+    assert_eq!(fs::read(store.path()).unwrap(), published);
+    assert_eq!(migration_backups(&fixture), backups);
+    assert!(migration_temporaries(&fixture).is_empty());
+}
+
+#[test]
+fn failed_word_link_migration_returns_the_unmigrated_dictionary() {
+    use flower::engine::WordLink;
+    let fixture = Fixture::new();
+    let store = fixture.store();
+    // An exhausted generation lets the backup succeed and the publish fail, so
+    // the migration must clean up after itself and leave the file alone.
+    let mut dictionary = flower::user_dictionary::UserDictionary {
+        generation: u64::MAX,
+        selection_sequence: 1,
+        ..flower::user_dictionary::UserDictionary::default()
+    };
+    dictionary.word_links = vec![WordLink {
+        prefix: "见".into(),
+        pinyin: "wang'qiu".into(),
+        text: "网球".into(),
+        count: 1,
+        sequence: 1,
+    }];
+    let original = serde_json::to_vec_pretty(&dictionary).unwrap();
+    fs::write(store.path(), &original).unwrap();
+    let loaded = store.load().unwrap();
+    assert_eq!(loaded, dictionary);
+    assert_eq!(fs::read(store.path()).unwrap(), original);
+    assert!(migration_backups(&fixture).is_empty());
+    assert!(migration_temporaries(&fixture).is_empty());
+}

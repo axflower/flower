@@ -88,6 +88,14 @@ impl RankingSnapshot {
             })
     }
 
+    /// Explicit selections of exactly this reading with this text. Unlike
+    /// `word_bonus` this is evidence, not a decaying score.
+    pub fn learned_count(&self, pinyin: &str, text: &str) -> u32 {
+        self.words
+            .get(&(pinyin.to_owned(), text.to_owned()))
+            .map_or(0, |&(count, _)| count)
+    }
+
     pub(crate) fn index_recent_choices(&mut self, recent: &[RecentWord]) {
         self.recent_choices.clear();
         // RecentWord order is commit/event order. Later entries win a tie
@@ -109,14 +117,6 @@ impl RankingSnapshot {
 
     pub fn link_bonus(&self, prefix: &str, pinyin: &str, text: &str) -> i64 {
         self.phrase_bonus(prefix, pinyin, text) + public_link_bonus(prefix, text)
-    }
-
-    // A word-list character pair helps ordering but does not attest a phrase.
-    pub(super) fn has_phrase_link(&self, prefix: &str, pinyin: &str, text: &str) -> bool {
-        self.phrase_bonus(prefix, pinyin, text) > 0
-            // A location can be one lexical event (在西安) or two (在 | 西安).
-            // Reuse the same city/activity evidence without changing the score.
-            || prefix.strip_prefix('在').is_some_and(|city| is_city(city) && phrase_link_bonus(city, text) > 0)
     }
 
     fn phrase_bonus(&self, prefix: &str, pinyin: &str, text: &str) -> i64 {
@@ -348,6 +348,17 @@ fn is_city(s: &str) -> bool {
             | "大连"
             | "厦门"
     )
+}
+
+/// Hard-coded collocation rules that attest a phrase boundary on their own.
+/// Personal word links only add score (`link_bonus`) and never attest.
+pub(crate) fn phrase_rule(prefix: &str, text: &str) -> bool {
+    phrase_link_bonus(prefix, text) > 0
+        // A location can be one lexical event (在西安) or two (在 | 西安).
+        // Reuse the same city/activity evidence without changing the score.
+        || prefix
+            .strip_prefix('在')
+            .is_some_and(|city| is_city(city) && phrase_link_bonus(city, text) > 0)
 }
 
 fn phrase_link_bonus(prefix: &str, text: &str) -> i64 {

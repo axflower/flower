@@ -565,3 +565,293 @@ fn prediction_is_pure_and_matches_real_edits() {
     let e = KeyEvent::plain(Key::Char('a'));
     assert_eq!(r.test_key(e), r.process_key(e).map(|u| u.handled));
 }
+
+fn type_after(prefix: &str, raw: &str, dictionary: &UserDictionary) -> EngineRouter {
+    let mut r = EngineRouter::with_page_size(7).unwrap();
+    r.set_ranking_snapshot(Arc::new(dictionary.ranking_snapshot()));
+    r.set_host_prefix(prefix);
+    for ch in raw.chars() {
+        r.process_key(KeyEvent::plain(Key::Char(ch))).unwrap();
+    }
+    r
+}
+
+#[test]
+fn unsplit_syllables_lead_after_a_host_prefix_too() {
+    let dictionary = UserDictionary::default();
+    for (prefix, raw, first) in [
+        ("我", "dian", "点"),
+        ("今天", "qian", "前"),
+        ("我在", "chuan", "传"),
+        ("我先", "xian", "先"),
+        ("我", "jian", "见"),
+        ("我今天", "dian", "点"),
+    ] {
+        let r = type_after(prefix, raw, &dictionary);
+        assert_eq!(
+            r.session().candidates_on_current_page()[0].text,
+            first,
+            "{prefix}/{raw}"
+        );
+    }
+    // An explicit separator keeps the split word first even in a host context.
+    let r = type_after("我", "di'an", &dictionary);
+    assert_eq!(r.session().candidates_on_current_page()[0].text, "堤岸");
+}
+
+#[test]
+fn only_a_repeatedly_chosen_split_word_outranks_the_syllable() {
+    for (count, expected) in [(2, "点"), (3, "堤岸")] {
+        let mut dictionary = UserDictionary::default();
+        dictionary
+            .learned
+            .push(flower::user_dictionary::LearnedEntry {
+                pinyin: "di'an".into(),
+                text: "堤岸".into(),
+                count,
+            });
+        let r = type_after("我", "dian", &dictionary);
+        assert_eq!(
+            r.session().candidates_on_current_page()[0].text,
+            expected,
+            "count={count}"
+        );
+    }
+}
+
+#[test]
+fn learned_frequency_and_word_links_never_release_a_refused_composition() {
+    use flower::engine::WordLink;
+    use flower::user_dictionary::LearnedEntry;
+    let mut dictionary = UserDictionary::default();
+    dictionary.selection_sequence = 64;
+    for (pinyin, text) in [("jian", "见"), ("wang'qiu", "网球")] {
+        dictionary.learned.push(LearnedEntry {
+            pinyin: pinyin.into(),
+            text: text.into(),
+            count: 32,
+        });
+    }
+    dictionary.word_links.push(WordLink {
+        prefix: "见".into(),
+        pinyin: "wang'qiu".into(),
+        text: "网球".into(),
+        count: 32,
+        sequence: 64,
+    });
+    let r = type_after("", "jianwangqiu", &dictionary);
+    let all = r.session().candidates();
+    assert_eq!(all[0].text, "捡网球");
+    for bad in ["见网球", "间网球", "剑网球", "建网球", "件网球"] {
+        assert!(!all.iter().any(|c| c.text == bad), "{bad}");
+    }
+}
+
+#[test]
+fn unattested_verb_object_compositions_are_dropped() {
+    // Single-character verbs nobody pairs with 网球, the homophone noun next to
+    // the same verbs, and the three-character junk readings. The composition
+    // gate and a sentence-shaped fallback drop all of them: none may be offered
+    // at all, let alone lead the page or sit second.
+    for (raw, rejected) in [
+        ("tingwangqiu", "听网球"),
+        ("tingwangqiu", "听妄求"),
+        ("quwangqiu", "去网球"),
+        ("quwangqiu", "去往求"),
+        ("kanwangqiu", "看网球"),
+        ("kanwangqiu", "看望求"),
+        ("chiwangqiu", "吃网球"),
+        ("chiwangqiu", "痴望求"),
+        ("maiwangqiu", "买网球"),
+        ("maiwangqiu", "麦网求"),
+        ("daiwangqiu", "代网球"),
+        ("daiwangqiu", "大王求"),
+        ("chuanwangqiu", "除按网球"),
+        ("chuanwangqiu", "除按妄求"),
+        ("kankouhong", "看口红"),
+        ("tingtushuguan", "听图书馆"),
+        ("chilanqiuchang", "吃篮球场"),
+        ("daikuaidi", "带快递"),
+        ("chuanxuexiao", "穿学校"),
+    ] {
+        let r = type_raw(raw, 7);
+        let all = r.session().candidates();
+        assert!(
+            !all.iter().any(|c| c.text == rejected),
+            "{raw}: kept {rejected}"
+        );
+        let first = &all[0].text;
+        assert_ne!(first, rejected, "{raw}");
+        assert!(
+            !first.ends_with("网球") || first == "打网球" || first == "捡网球",
+            "{raw}: first {first}"
+        );
+    }
+}
+
+#[test]
+fn homophone_subjects_keep_their_own_sentence() {
+    // 他/她/它 share one reading and the same verb-object pair behind them. A
+    // different subject is a different sentence, so every subject variant is
+    // offered; only the refused homophone verbs stay out.
+    for (raw, kept, rejected) in [
+        (
+            "tajianwangqiu",
+            &["他捡网球", "她捡网球"][..],
+            &[
+                "塔尖网球",
+                "他见网球",
+                "她见网球",
+                "他间网球",
+                "她间网球",
+                "他剑网球",
+                "她剑网球",
+            ][..],
+        ),
+        (
+            "taquxuexiao",
+            &["他去学校", "她去学校"][..],
+            &["塔去学校", "他去学小", "她去学小"][..],
+        ),
+    ] {
+        let r = type_raw(raw, 7);
+        let all = r.session().candidates();
+        for word in kept {
+            assert!(all.iter().any(|c| c.text == *word), "{raw}: lost {word}");
+        }
+        for word in rejected {
+            assert!(!all.iter().any(|c| c.text == *word), "{raw}: kept {word}");
+        }
+    }
+}
+
+#[test]
+fn curated_verb_object_pairs_stay_available() {
+    for (raw, expected) in [
+        ("dawangqiu", "打网球"),
+        ("dadianhua", "打电话"),
+        ("kandianying", "看电影"),
+        ("tingyinyue", "听音乐"),
+        ("chifan", "吃饭"),
+        ("maicai", "买菜"),
+        ("chixigua", "吃西瓜"),
+        ("chuanyifu", "穿衣服"),
+        ("daiyanjing", "戴眼镜"),
+        ("daiyanjing", "带眼镜"),
+        ("quxuexiao", "去学校"),
+        ("qukuaidi", "取快递"),
+        ("jianwangzhan", "建网站"),
+        ("jiankehu", "见客户"),
+        ("jiantoufa", "剪头发"),
+        ("jianwangqiu", "捡网球"),
+        ("xianqugongsi", "先去公司"),
+        ("maijipiao", "买机票"),
+        ("kanbaozhi", "看报纸"),
+        ("chihuoguo", "吃火锅"),
+        ("hepijiu", "喝啤酒"),
+        ("kaiqiche", "开汽车"),
+        ("changge", "唱歌"),
+        ("yangmao", "养猫"),
+        ("yangmao", "羊毛"),
+        ("yanggou", "养狗"),
+        ("qieshuiguo", "切水果"),
+        ("faxiaoxi", "发消息"),
+        ("shoukuaidi", "收快递"),
+        ("jikuaidi", "寄快递"),
+        ("xiudiannao", "修电脑"),
+        ("huanshouji", "换手机"),
+        ("renglaji", "扔垃圾"),
+        ("moyu", "摸鱼"),
+        ("xiyifu", "洗衣服"),
+        ("dushu", "读书"),
+        ("zuofan", "做饭"),
+        ("kaihui", "开会"),
+        ("xiuche", "修车"),
+        ("xiushouji", "修手机"),
+        ("nayao", "拿药"),
+        ("zuogongzuo", "做工作"),
+        ("zuojiawu", "做家务"),
+        ("chiyao", "吃药"),
+        ("mingtiangongzuo", "明天工作"),
+        ("dakaishouji", "打开手机"),
+    ] {
+        let r = type_raw(raw, 7);
+        let all = r.session().candidates();
+        assert!(
+            all.iter().any(|c| c.text == expected),
+            "{raw}: lost {expected}"
+        );
+    }
+    for (raw, expected) in [
+        ("dawangqiu", "打网球"),
+        ("dadianhua", "打电话"),
+        ("kandianying", "看电影"),
+        ("tingyinyue", "听音乐"),
+        ("chifan", "吃饭"),
+        ("maicai", "买菜"),
+        ("chixigua", "吃西瓜"),
+        ("chuanyifu", "穿衣服"),
+        ("daiyanjing", "戴眼镜"),
+        ("quxuexiao", "去学校"),
+        ("qukuaidi", "取快递"),
+        ("jianwangzhan", "建网站"),
+        ("jiankehu", "见客户"),
+        ("jiantoufa", "剪头发"),
+        ("jianwangqiu", "捡网球"),
+        ("maijipiao", "买机票"),
+        ("kanbaozhi", "看报纸"),
+        ("chihuoguo", "吃火锅"),
+        ("hepijiu", "喝啤酒"),
+        ("kaiqiche", "开汽车"),
+        ("changge", "唱歌"),
+        ("yanggou", "养狗"),
+        ("qieshuiguo", "切水果"),
+        ("faxiaoxi", "发消息"),
+        ("shoukuaidi", "收快递"),
+        ("jikuaidi", "寄快递"),
+        ("xiudiannao", "修电脑"),
+        ("huanshouji", "换手机"),
+        ("renglaji", "扔垃圾"),
+        ("moyu", "摸鱼"),
+        ("xiyifu", "洗衣服"),
+        ("dushu", "读书"),
+        ("zuofan", "做饭"),
+        ("kaihui", "开会"),
+        ("xiuche", "修车"),
+        ("xiushouji", "修手机"),
+        ("zuogongzuo", "做工作"),
+        ("zuojiawu", "做家务"),
+        ("chiyao", "吃药"),
+        ("nayao", "拿药"),
+    ] {
+        let r = type_raw(raw, 7);
+        assert_eq!(
+            r.session().candidates_on_current_page()[0].text,
+            expected,
+            "{raw}"
+        );
+    }
+}
+
+#[test]
+fn sentence_fallback_survives_the_composition_gate() {
+    for (raw, expected) in [
+        ("woyao", "我要"),
+        ("woaini", "我爱你"),
+        ("woyaomaicai", "我要买菜"),
+        ("jintiantianqi", "今天天气"),
+        ("womenzouba", "我们走吧"),
+        ("wodeshouji", "我的手机"),
+        ("wodemaozi", "我的帽子"),
+        ("niqunaer", "你去哪儿"),
+        ("mingtiangongzuo", "明天工作"),
+        ("mingtianshangban", "明天上班"),
+    ] {
+        let r = type_raw(raw, 7);
+        assert_eq!(
+            r.session().candidates_on_current_page()[0].text,
+            expected,
+            "{raw}"
+        );
+    }
+}

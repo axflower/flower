@@ -702,3 +702,95 @@ fn router_selection_and_paging_propagate_engine_errors() {
     ));
     assert_eq!(router.preedit(), "nihao");
 }
+
+const SILVER_CAT_BGRA: &[u8] = include_bytes!("../assets/silver-cat.bgra");
+const SILVER_CAT_WIDTH: usize = 192;
+const SILVER_CAT_HEIGHT: usize = 112;
+const WAVING_CAT_BGRA: &[u8] = include_bytes!("../assets/waving-cat.bgra");
+const WAVING_CAT_WIDTH: usize = 192;
+const WAVING_CAT_HEIGHT: usize = 160;
+
+fn alpha_bounds(bytes: &[u8], width: usize, height: usize) -> (usize, usize, usize, usize) {
+    let alpha = |x: usize, y: usize| bytes[(y * width + x) * 4 + 3];
+    let rows: Vec<usize> = (0..height)
+        .filter(|y| (0..width).any(|x| alpha(x, *y) > 0))
+        .collect();
+    let cols: Vec<usize> = (0..width)
+        .filter(|x| (0..height).any(|y| alpha(*x, y) > 0))
+        .collect();
+    (rows[0], *rows.last().unwrap(), cols[0], *cols.last().unwrap())
+}
+
+/// The skin artwork is submitted to a layered window as per-pixel alpha, so each
+/// asset has to keep the alpha convention the compositor applies to it: a mixed
+/// up convention darkens every soft edge of the visible cat.
+#[test]
+fn cat_artwork_alpha_conventions_match_their_assets() {
+    // 银绒花影: straight alpha, 192x112, visible pixels reach every edge so the
+    // paws rest on the candidate bar instead of floating above a blank band.
+    assert_eq!(SILVER_CAT_BGRA.len(), SILVER_CAT_WIDTH * SILVER_CAT_HEIGHT * 4);
+    let mut silver_edges = 0;
+    let mut silver_transparent = 0;
+    for pixel in SILVER_CAT_BGRA.chunks_exact(4) {
+        let alpha = u32::from(pixel[3]);
+        if alpha == 0 {
+            silver_transparent += 1;
+            continue;
+        }
+        if (1..255).contains(&alpha) {
+            let strongest = pixel[..3].iter().copied().max().unwrap_or(0);
+            if u32::from(strongest) > alpha {
+                silver_edges += 1;
+            }
+        }
+    }
+    assert!(
+        silver_edges > 0,
+        "the silver cat must store straight, non-premultiplied alpha"
+    );
+    assert!(
+        silver_transparent > 0,
+        "the silver cat must keep a transparent background"
+    );
+    let (top, bottom, left, right) =
+        alpha_bounds(SILVER_CAT_BGRA, SILVER_CAT_WIDTH, SILVER_CAT_HEIGHT);
+    assert_eq!(
+        bottom,
+        SILVER_CAT_HEIGHT - 1,
+        "the silver cat's paws must rest on the artwork's bottom edge"
+    );
+    assert_eq!(left, 0, "the silver cat artwork is trimmed on the left");
+    assert_eq!(
+        right,
+        SILVER_CAT_WIDTH - 1,
+        "the silver cat artwork is trimmed on the right"
+    );
+    assert!(
+        top <= SILVER_CAT_HEIGHT / 8,
+        "the silver cat must not leave a blank band above the artwork"
+    );
+
+    // 蓝眸小憩: premultiplied alpha, 192x160, unchanged artwork.
+    assert_eq!(WAVING_CAT_BGRA.len(), WAVING_CAT_WIDTH * WAVING_CAT_HEIGHT * 4);
+    let mut waving_transparent = 0;
+    for pixel in WAVING_CAT_BGRA.chunks_exact(4) {
+        let alpha = u32::from(pixel[3]);
+        if alpha == 0 {
+            assert_eq!(&pixel[..3], [0, 0, 0], "transparent pixels must be black");
+            waving_transparent += 1;
+            continue;
+        }
+        let strongest = pixel[..3].iter().copied().max().unwrap_or(0);
+        assert!(
+            u32::from(strongest) <= alpha,
+            "the waving cat must store premultiplied alpha"
+        );
+    }
+    assert!(waving_transparent > 0);
+    let (top, bottom, left, right) =
+        alpha_bounds(WAVING_CAT_BGRA, WAVING_CAT_WIDTH, WAVING_CAT_HEIGHT);
+    assert!(
+        top >= 2 && bottom <= WAVING_CAT_HEIGHT - 3 && left >= 14 && right <= WAVING_CAT_WIDTH - 4,
+        "the waving cat keeps its own margins, so its placement must not change"
+    );
+}

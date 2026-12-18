@@ -1140,15 +1140,6 @@ impl PinyinSession {
                     .then_with(|| a.candidate.text.cmp(&b.candidate.text))
             });
         }
-        // A standalone syllable remains unambiguous even with a city-biased
-        // host prefix. Explicit separators, longer phrases and pins win as usual.
-        if self.raw == "xian" && self.lexicon.uses_spoken_ranking() {
-            if let Some(i) = self.choices.iter().position(|c| {
-                c.consumed == 4 && c.candidate.comment == "xian" && c.candidate.text == "先"
-            }) {
-                self.choices[..=i].rotate_right(1);
-            }
-        }
         use super::CandidatePreference::{Hide, Lower, Pin};
         if let Some(snapshot) = self
             .ranking_snapshot

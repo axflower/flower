@@ -21,6 +21,11 @@ const RANKED_ABBREVIATION_COST: i64 = 512;
 const SPOKEN_BOUNDARY_COST: i64 = 2 * super::spoken_ranking::MAX_BONUS as i64;
 const SPOKEN_ABBREVIATION_COST: i64 = 384;
 
+// Selecting the split word itself is the only evidence that outranks an
+// unsplit syllable. A single accidental choice must not, so the override needs
+// a small but clearly deliberate number of explicit selections.
+const UNSPLIT_LEARNING_OVERRIDE_COUNT: u32 = 3;
+
 // A verb may be far below the per-syllable beam. Match both words before
 // pruning, using only full readings backed by the active dictionary.
 type Word = (&'static str, &'static str);
@@ -123,6 +128,12 @@ const OBJECTS: &[(Word, &[Word])] = &[
             ("xue'xiao", "学校"),
             ("tu'shu'guan", "图书馆"),
             ("shi'chang", "市场"),
+            ("wang'qiu'chang", "网球场"),
+            ("lan'qiu'chang", "篮球场"),
+            ("zu'qiu'chang", "足球场"),
+            ("you'yong'chi", "游泳池"),
+            ("yi'yuan", "医院"),
+            ("jiu'dian", "酒店"),
         ],
     ),
     (
@@ -143,6 +154,191 @@ const OBJECTS: &[(Word, &[Word])] = &[
             ("wai'tao", "外套"),
         ],
     ),
+    (
+        ("da", "打"),
+        &[
+            ("dian'hua", "电话"),
+            ("qiu", "球"),
+            ("wang'qiu", "网球"),
+            ("lan'qiu", "篮球"),
+            ("pai'qiu", "排球"),
+            ("yu'mao'qiu", "羽毛球"),
+            ("ping'pang'qiu", "乒乓球"),
+            ("bang'qiu", "棒球"),
+            ("pu'ke", "扑克"),
+            ("che", "车"),
+            ("you'xi", "游戏"),
+            ("zi", "字"),
+            ("zhao'hu", "招呼"),
+        ],
+    ),
+    (
+        ("kan", "看"),
+        &[
+            ("dian'ying", "电影"),
+            ("dian'shi", "电视"),
+            ("shu", "书"),
+            ("bing", "病"),
+            ("yi'sheng", "医生"),
+            ("shou'ji", "手机"),
+            ("dian'nao", "电脑"),
+            ("shi'pin", "视频"),
+            ("wang'zhan", "网站"),
+            ("qiu", "球"),
+            ("bao'zhi", "报纸"),
+        ],
+    ),
+    (
+        ("ting", "听"),
+        &[
+            ("yin'yue", "音乐"),
+            ("ge", "歌"),
+            ("ke", "课"),
+            ("guang'bo", "广播"),
+        ],
+    ),
+    (
+        ("chi", "吃"),
+        &[
+            ("fan", "饭"),
+            ("zao'fan", "早饭"),
+            ("wu'fan", "午饭"),
+            ("wan'fan", "晚饭"),
+            ("xi'gua", "西瓜"),
+            ("shui'guo", "水果"),
+            ("dong'xi", "东西"),
+            ("huo'guo", "火锅"),
+            ("yao", "药"),
+        ],
+    ),
+    (
+        ("he", "喝"),
+        &[
+            ("shui", "水"),
+            ("cha", "茶"),
+            ("ka'fei", "咖啡"),
+            ("jiu", "酒"),
+            ("pi'jiu", "啤酒"),
+        ],
+    ),
+    (
+        ("mai", "买"),
+        &[
+            ("cai", "菜"),
+            ("dong'xi", "东西"),
+            ("yi'fu", "衣服"),
+            ("xie'zi", "鞋子"),
+            ("piao", "票"),
+            ("shui'guo", "水果"),
+            ("xi'gua", "西瓜"),
+            ("shu", "书"),
+            ("shou'ji", "手机"),
+            ("dian'nao", "电脑"),
+            ("fang'zi", "房子"),
+            ("wan'ju", "玩具"),
+            ("kou'hong", "口红"),
+            ("qiu'pai", "球拍"),
+            ("wang'qiu'pai", "网球拍"),
+            ("che", "车"),
+            ("ji'piao", "机票"),
+        ],
+    ),
+    (
+        ("xie", "写"),
+        &[
+            ("zi", "字"),
+            ("zuo'ye", "作业"),
+            ("dai'ma", "代码"),
+            ("bao'gao", "报告"),
+            ("wen'zhang", "文章"),
+        ],
+    ),
+    (("du", "读"), &[("shu", "书"), ("wen'zhang", "文章")]),
+    (("xue", "学"), &[("ying'yu", "英语"), ("che", "车")]),
+    (
+        ("zuo", "做"),
+        &[
+            ("fan", "饭"),
+            ("cai", "菜"),
+            ("zuo'ye", "作业"),
+            ("yun'dong", "运动"),
+            ("gong'zuo", "工作"),
+            ("jia'wu", "家务"),
+        ],
+    ),
+    (
+        ("xi", "洗"),
+        &[
+            ("zao", "澡"),
+            ("shou", "手"),
+            ("yi'fu", "衣服"),
+            ("tou'fa", "头发"),
+            ("che", "车"),
+        ],
+    ),
+    (
+        ("kai", "开"),
+        &[
+            ("che", "车"),
+            ("hui", "会"),
+            ("men", "门"),
+            ("kong'tiao", "空调"),
+            ("qi'che", "汽车"),
+        ],
+    ),
+    (
+        ("song", "送"),
+        &[
+            ("li'wu", "礼物"),
+            ("hai'zi", "孩子"),
+            ("kuai'di", "快递"),
+            ("wai'mai", "外卖"),
+        ],
+    ),
+    (
+        ("na", "拿"),
+        &[
+            ("kuai'di", "快递"),
+            ("yu'san", "雨伞"),
+            ("dong'xi", "东西"),
+            ("shou'ji", "手机"),
+            ("yao", "药"),
+        ],
+    ),
+    (
+        ("zhao", "找"),
+        &[
+            ("ren", "人"),
+            ("gong'zuo", "工作"),
+            ("fang'zi", "房子"),
+            ("dong'xi", "东西"),
+            ("peng'you", "朋友"),
+        ],
+    ),
+    (("shuo", "说"), &[("hua", "话"), ("gu'shi", "故事")]),
+    (("wen", "问"), &[("wen'ti", "问题"), ("lu", "路")]),
+    (("zhu", "住"), &[("jiu'dian", "酒店"), ("fang'zi", "房子")]),
+    (("dian", "点"), &[("cai", "菜"), ("wai'mai", "外卖")]),
+    (("ti", "踢"), &[("qiu", "球"), ("zu'qiu", "足球")]),
+    (("chang", "唱"), &[("ge", "歌")]),
+    (
+        ("yang", "养"),
+        &[("mao", "猫"), ("gou", "狗"), ("yu", "鱼")],
+    ),
+    (("qie", "切"), &[("shui'guo", "水果"), ("cai", "菜")]),
+    (("fa", "发"), &[("xiao'xi", "消息")]),
+    (("shou", "收"), &[("kuai'di", "快递")]),
+    (("ji", "寄"), &[("kuai'di", "快递")]),
+    (
+        ("xiu", "修"),
+        &[("dian'nao", "电脑"), ("che", "车"), ("shou'ji", "手机")],
+    ),
+    (("huan", "换"), &[("shou'ji", "手机")]),
+    (("reng", "扔"), &[("la'ji", "垃圾")]),
+    (("mo", "摸"), &[("yu", "鱼")]),
+    (("wan", "玩"), &[("you'xi", "游戏")]),
+    (("qi", "骑"), &[("che", "车")]),
+    (("zuo", "坐"), &[("che", "车"), ("di'tie", "地铁")]),
 ];
 
 fn object_edges(raw: &str, mut emit: impl FnMut(Word, Word, usize)) {
@@ -392,20 +588,169 @@ fn subject(text: &str) -> bool {
 }
 
 fn final_particle(text: &str) -> bool {
-    matches!(text, "吧" | "吗" | "呢" | "了" | "呀" | "啊")
+    matches!(
+        text,
+        "吧" | "吗" | "呢" | "了" | "呀" | "啊" | "哦" | "噢" | "喔" | "嘛" | "啦"
+    )
 }
 
-// A frequent character on either side of a word is not evidence that the
-// two belong together. Evaluate only surviving paths, outside the cached beam.
-fn supported_boundary(
-    left: &LearningEvent,
-    right: &LearningEvent,
-    snapshot: &RankingSnapshot,
-) -> bool {
-    snapshot.has_phrase_link(&left.text, &right.pinyin, &right.text)
-        || is_object_pair(left, right)
+/// Whether the verb of a curated verb-object pair sits at the end of the left
+/// text. A compound left word still carries its verb: 先去 | 公司.
+fn object_pair_suffix(left_text: &str, pinyin: &str, text: &str) -> bool {
+    OBJECTS
+        .iter()
+        .any(|&(verb, objects)| left_text.ends_with(verb.1) && objects.contains(&(pinyin, text)))
+}
+
+/// A frequent character on either side of a word is not evidence that the
+/// two belong together. Evaluate only surviving paths, outside the cached beam.
+/// Personal history never attests a boundary: only the curated verb-object
+/// table, the hard-coded collocation rules and the glasses rule do.
+fn pair_evidence(left: &LearningEvent, right: &LearningEvent) -> bool {
+    is_object_pair(left, right)
+        // The verb may sit at the end of a longer left event: 先去 | 公司.
+        || object_pair_suffix(&left.text, &right.pinyin, &right.text)
+        || super::ranking::phrase_rule(&left.text, &right.text)
+        // A locative complement: 悬在 | 那里上班.
+        || (left.text.ends_with('在')
+            && ["这里", "那里", "哪里", "这儿", "那儿", "哪儿"]
+                .iter()
+                .any(|place| {
+                    right.text.starts_with(place)
+                        || right
+                            .text
+                            .strip_prefix('在')
+                            .is_some_and(|rest| rest.starts_with(place))
+                }))
         // Carrying and wearing glasses are both ordinary, with different priors.
-        || (left.text == "带" && left.pinyin == "dai" && right.text == "眼镜" && right.pinyin == "yan'jing")
+        || (left.text == "带"
+            && left.pinyin == "dai"
+            && right.text == "眼镜"
+            && right.pinyin == "yan'jing")
+}
+
+/// An adjacent pair inside a multi-event candidate is acceptable unless the
+/// left event is a single character and the right event is a curated action
+/// object. A one-character verb in front of an object needs either the curated
+/// verb-object pair or another context rule: 听 | 网球 and 吃 | 网球 are
+/// grammatically possible but nobody ever types them. A longer left event
+/// (明天 | 工作) is a phrase of its own and stays under `sentence_shaped`; so do
+/// nouns the table does not treat as objects. This is the composition-side
+/// twin of the link predicate in decision three.
+fn pair_supported(left: &LearningEvent, right: &LearningEvent) -> bool {
+    pair_evidence(left, right)
+        || !(left.text.chars().count() == 1
+            && object_word(right.pinyin.as_str(), right.text.as_str()))
+}
+
+fn pairs_supported(events: &[LearningEvent]) -> bool {
+    events
+        .windows(2)
+        .all(|pair| pair_supported(&pair[0], &pair[1]))
+}
+
+/// A sentence opens with a person, a demonstrative, a time expression or a
+/// degree/connective adverb. Two long dictionary words alone are not a
+/// sentence: 除按 | 妄求 and 穿靴 | 西岙 are dictionary words too, but nobody
+/// writes them together, while 比较 | 靠后 and 我要 | 买菜 do open a phrase.
+fn sentence_opener(text: &str) -> bool {
+    [
+        "我",
+        "你",
+        "他",
+        "她",
+        "它",
+        "咱",
+        "大家",
+        "自己",
+        "这",
+        "那",
+        "哪",
+        "谁",
+        "今天",
+        "明天",
+        "昨天",
+        "今晚",
+        "明晚",
+        "昨晚",
+        "现在",
+        "刚才",
+        "早上",
+        "上午",
+        "中午",
+        "下午",
+        "晚上",
+        "周末",
+        "今年",
+        "去年",
+        "明年",
+        "后天",
+        "前天",
+        "一会儿",
+        "待会",
+        "等下",
+        "回头",
+        "比较",
+        "非常",
+        "特别",
+        "已经",
+        "一直",
+        "一起",
+        "可能",
+        "应该",
+        "一定",
+        "但是",
+        "因为",
+        "所以",
+        "如果",
+        "虽然",
+        "而且",
+        "然后",
+        "其实",
+        "当然",
+        "只是",
+        "还是",
+        "有点",
+    ]
+    .iter()
+    .any(|lead| text.starts_with(lead))
+}
+
+/// A reading reads like a sentence when it has three or more events, opens
+/// with a person, a time expression or an adverb, or carries real pair
+/// evidence. Two long dictionary words alone are not a sentence: 除按 | 妄求
+/// and 穿靴 | 西岙 are dictionary words too, but nobody writes them together,
+/// while 比较 | 靠后, 我要 | 买菜 and 悬在 | 那里 | 上班 are sentences. A
+/// two-event guess with no evidence therefore never reaches the list at all.
+fn sentence_shaped(events: &[LearningEvent]) -> bool {
+    events.len() >= 3
+        || events
+            .first()
+            .is_some_and(|first| sentence_opener(&first.text))
+        // A closing particle makes a short clause a sentence: 工作 | 哦.
+        || events
+            .last()
+            .is_some_and(|last| final_particle(&last.text))
+        || events
+            .windows(2)
+            .any(|pair| pair_evidence(&pair[0], &pair[1]))
+}
+
+/// Release evidence that does not depend on learning history: curated
+/// verb-object pairs and the hard-coded phrase rules. Used by the composition
+/// gate, the learned-link rule and the word-link migration. A saved link only
+/// carries the left context text, so verb-object pairs match on its suffix.
+pub(crate) fn semantic_boundary(left_text: &str, pinyin: &str, text: &str) -> bool {
+    object_pair_suffix(left_text, pinyin, text) || super::ranking::phrase_rule(left_text, text)
+}
+
+/// Whether a word is a curated verb-object object. Links that point at one of
+/// these from a context that does not attest it can only have come from a
+/// refused composition and are dropped by the word-link migration.
+pub(crate) fn object_word(pinyin: &str, text: &str) -> bool {
+    OBJECTS
+        .iter()
+        .any(|&(_, objects)| objects.contains(&(pinyin, text)))
 }
 
 fn filter_compositions(
@@ -426,41 +771,84 @@ fn filter_compositions(
         .windows(2)
         .any(|pair| is_object_pair(&pair[0], &pair[1]));
     let whole_word = best.events.len() == 1 && best.abbreviated == 0;
-    let mut have_full = false;
+    // Against an exact word, require evidence even for two long nouns.
+    // Preserve productive verb phrases such as 我要去 + a destination.
+    let attested = |c: &Choice| {
+        let sentence = sentence_shaped(&c.events);
+        pairs_supported(&c.events)
+            && c.events
+                .iter()
+                .zip(c.events.iter().skip(1))
+                .enumerate()
+                .all(|(i, (left, right))| {
+                    (sentence
+                        && !has_action
+                        && left.text.chars().nth(1).is_some()
+                        && right.text.chars().nth(1).is_some()
+                        && (!whole_word || left.text.ends_with('去')))
+                        || (subject(&left.text)
+                            && c.events
+                                .get(i + 2)
+                                .is_some_and(|object| is_object_pair(right, object)))
+                        || (i > 0
+                            && final_particle(&right.text)
+                            && is_object_pair(&c.events[i - 1], left))
+                        || pair_evidence(left, right)
+                })
+    };
+    let pinned = |c: &Choice| {
+        matches!(
+            snapshot.preference(&c.candidate),
+            Some(super::CandidatePreference::Pin)
+        )
+    };
+    // Sentence-level fallback: one complete multi-event reading of the whole
+    // input survives when nothing attested already closes with the same word,
+    // so an unattested homophone variant cannot win the fallback slot. Ranked
+    // lists are already score-ordered; an unranked list keeps its build order,
+    // which is the candidate the old unconditional first rule kept.
+    // An exact whole word already covers the span; the fallback only fills a
+    // gap the gate would otherwise leave empty.
+    let covered = choices
+        .iter()
+        .any(|c| c.consumed == len && c.abbreviated == 0 && c.events.len() < 2);
+    let fallback = if covered {
+        None
+    } else {
+        choices
+            .iter()
+            .find(|c| {
+                c.consumed == len
+                    && c.abbreviated == 0
+                    && c.events.len() >= 2
+                    && pairs_supported(&c.events)
+                    && sentence_shaped(&c.events)
+            })
+            .filter(|c| {
+                let closing = c.events.last().map(|event| event.text.as_str());
+                !choices.iter().any(|other| {
+                    other.consumed == len
+                        && other.abbreviated == 0
+                        && other.events.len() >= 2
+                        && other.events.last().map(|event| event.text.as_str()) == closing
+                        && attested(other)
+                })
+            })
+            .map(|c| (c.candidate.text.clone(), c.candidate.comment.clone()))
+    };
     choices.retain(|c| {
         if c.consumed != len {
             return true;
         }
-        let first = !have_full;
-        have_full = true;
-        if first
-            || c.events.len() < 2
+        if fallback.as_ref().is_some_and(|(text, comment)| {
+            *text == c.candidate.text && *comment == c.candidate.comment
+        }) || c.events.len() < 2
             || c.abbreviated != 0
-            || snapshot.preference(&c.candidate).is_some()
-            || snapshot.word_bonus(&c.candidate.comment, &c.candidate.text) > 0
+            || pinned(c)
         {
             return true;
         }
-        // Against an exact word, require evidence even for two long nouns.
-        // Preserve productive verb phrases such as 我要去 + a destination.
-        c.events
-            .iter()
-            .zip(c.events.iter().skip(1))
-            .enumerate()
-            .all(|(i, (left, right))| {
-                (!has_action
-                    && left.text.chars().nth(1).is_some()
-                    && right.text.chars().nth(1).is_some()
-                    && (!whole_word || left.text.ends_with('去')))
-                    || (subject(&left.text)
-                        && c.events
-                            .get(i + 2)
-                            .is_some_and(|object| is_object_pair(right, object)))
-                    || (i > 0
-                        && final_particle(&right.text)
-                        && is_object_pair(&c.events[i - 1], left))
-                    || supported_boundary(left, right, snapshot)
-            })
+        attested(c)
     });
 }
 
@@ -974,52 +1362,115 @@ fn decode_ranked_lanes(
             .into_iter()
             .filter(|c| seen.insert((c.candidate.text.clone(), c.consumed))),
     );
-    if let Some((snapshot, prefix)) = ranking {
-        if spoken && prefix.is_empty() && raw.len() <= 6 && !raw.contains('\'') {
-            favor_unsplit_syllable(raw, &mut output, snapshot);
-        }
-    }
     rank_choices(&mut output, ranking);
+    // An unsplit syllable leads every host context. Explicit separators, pinned
+    // preferences and a repeatedly chosen split word still win. Applied after
+    // ranking so learning bonuses are already part of both scores.
+    if spoken && raw.len() <= 6 && !raw.contains('\'') {
+        favor_unsplit_syllable(raw, &mut output, ranking);
+    }
     if spoken {
         filter_compositions(&mut output, raw.len(), ranking);
     }
     output
 }
 
-// Distinguish dian from di'an. Raise the strongest exact one-character
-// interpretation just above competing splits, without permanently burying
-// an explicitly selected homophone or changing a user-defined dictionary.
-fn favor_unsplit_syllable(raw: &str, choices: &mut [Choice], snapshot: &RankingSnapshot) {
-    let mut single = None;
-    let mut split = None;
-    for c in choices.iter() {
+// Distinguish dian from di'an in every host context. The single-character
+// candidates whose reading is the whole input move as one group ahead of every
+// split word, keeping their own frequency order. A split word that was itself
+// selected repeatedly keeps its earned priority; explicit preferences are
+// applied later by the session.
+fn favor_unsplit_syllable(
+    raw: &str,
+    choices: &mut Vec<Choice>,
+    ranking: Option<(&RankingSnapshot, &str)>,
+) {
+    let learned_split = |c: &Choice| {
+        c.candidate.comment.contains('\'')
+            && ranking.is_some_and(|(snapshot, _)| {
+                snapshot.learned_count(&c.candidate.comment, &c.candidate.text)
+                    >= UNSPLIT_LEARNING_OVERRIDE_COUNT
+            })
+    };
+    // Host-adjacency priors describe the phrase around a syllable, so
+    // homophones of one standalone syllable compare on their own evidence.
+    let own = |c: &Choice| match ranking {
+        Some((snapshot, prefix)) => {
+            c.score - snapshot.link_bonus(prefix, &c.candidate.comment, &c.candidate.text)
+        }
+        None => c.score,
+    };
+    let mut singles: Vec<(usize, i64)> = Vec::new();
+    let mut other_max: Option<i64> = None;
+    let mut earned_max: Option<i64> = None;
+    for (index, c) in choices.iter().enumerate() {
         if c.consumed != raw.len() || c.abbreviated != 0 {
             continue;
         }
-        let text = &c.candidate.text;
-        if c.candidate.comment == raw && text.chars().count() == 1 {
-            single = Some(single.map_or(c.score, |score: i64| score.max(c.score)));
-        } else if c.candidate.comment.contains('\'') {
-            if c.events
-                .iter()
-                .any(|e| snapshot.word_bonus(&e.pinyin, &e.text) > 0)
-            {
-                return;
-            }
-            split = Some(split.map_or(c.score, |score: i64| score.max(c.score)));
+        if c.candidate.comment == raw && c.candidate.text.chars().count() == 1 {
+            singles.push((index, own(c)));
+        } else if learned_split(c) {
+            earned_max = Some(earned_max.map_or(c.score, |score: i64| score.max(c.score)));
+        } else {
+            other_max = Some(other_max.map_or(c.score, |score: i64| score.max(c.score)));
         }
     }
-    if let (Some(best), Some(other)) = (single, split) {
-        let boost = (other + 64 - best).clamp(0, 896);
-        for c in choices {
-            if c.consumed == raw.len()
-                && c.candidate.comment == raw
-                && c.candidate.text.chars().count() == 1
-            {
-                c.score += boost;
-            }
+    let Some(other_max) = other_max else {
+        return;
+    };
+    if singles.is_empty() {
+        return;
+    }
+    // The group's leader sits just above every other complete candidate; an
+    // earned split word keeps its place above the group when its own score
+    // already demands it. A syllable can carry more than 64 homophones, so the
+    // leader rises further when the whole group must still fit above the rest
+    // in strict order.
+    let mut target = other_max + 64;
+    if let Some(earned) = earned_max {
+        target = target.max(earned - 64);
+    }
+    target = target.max(other_max + singles.len() as i64);
+    let mut singles = singles;
+    singles.sort_by(|a, b| {
+        b.1.cmp(&a.1).then_with(|| {
+            choices[a.0]
+                .candidate
+                .text
+                .cmp(&choices[b.0].candidate.text)
+        })
+    });
+    for (rank, (index, score)) in singles.iter().enumerate() {
+        let floor = target - rank as i64;
+        choices[*index].score = (*score).max(floor);
+    }
+    if ranking.is_some() {
+        // Restore the ranking order used by `rank_choices`.
+        choices.sort_by(|a, b| {
+            b.score
+                .cmp(&a.score)
+                .then_with(|| a.candidate.text.cmp(&b.candidate.text))
+                .then_with(|| a.candidate.comment.cmp(&b.candidate.comment))
+        });
+        return;
+    }
+    // Legacy decoding never sorts afterwards, so place the group ahead of
+    // every other complete candidate in its original order.
+    let mut selected = vec![false; choices.len()];
+    for (index, _) in &singles {
+        selected[*index] = true;
+    }
+    let mut placed = Vec::with_capacity(choices.len());
+    let mut rest = Vec::with_capacity(choices.len());
+    for (index, choice) in choices.drain(..).enumerate() {
+        if selected[index] {
+            placed.push(choice);
+        } else {
+            rest.push(choice);
         }
     }
+    placed.extend(rest);
+    *choices = placed;
 }
 
 fn rank_choices(choices: &mut [Choice], ranking: Option<(&RankingSnapshot, &str)>) {
@@ -1041,20 +1492,28 @@ mod tests {
     use super::*;
 
     #[test]
-    fn speculative_paths_respect_personal_links_and_explicit_preferences() {
+    fn personal_links_never_release_but_explicit_pins_do() {
         let lexicon = Lexicon::builtin().unwrap();
         let mut snapshot = RankingSnapshot::default();
         let raw = "jianwangqiu";
-        let present = |s: &RankingSnapshot| {
-            decode_ranked(&lexicon, raw, s, "").into_iter().any(|c| {
-                c.candidate.text == "见网球" && c.consumed == raw.len() && c.events.len() == 2
-            })
+        let present = |s: &RankingSnapshot, text: &str| {
+            decode_ranked(&lexicon, raw, s, "")
+                .into_iter()
+                .any(|c| c.candidate.text == text && c.consumed == raw.len() && c.events.len() == 2)
         };
-        assert!(!present(&snapshot));
+        // The curated verb-object pair is the only whole-span composition; the
+        // homophone verbs with the same reading must not come back with it.
+        assert!(present(&snapshot, "捡网球"));
+        for text in ["见网球", "间网球", "剑网球", "件网球", "建网球"] {
+            assert!(!present(&snapshot, text), "{text}");
+        }
         snapshot
             .links
-            .insert(("见".into(), "wang'qiu".into(), "网球".into()), (1, 1));
-        assert!(present(&snapshot));
+            .insert(("见".into(), "wang'qiu".into(), "网球".into()), (32, 1));
+        assert!(
+            !present(&snapshot, "见网球"),
+            "a personal link only adds score, it never attests a boundary"
+        );
         snapshot.links.clear();
         snapshot
             .preferences
@@ -1064,7 +1523,161 @@ mod tests {
                 "jian'wang'qiu".into(),
                 crate::engine::CandidatePreference::Pin,
             );
-        assert!(present(&snapshot));
+        assert!(present(&snapshot, "见网球"));
+    }
+
+    #[test]
+    fn curated_pairs_survive_and_homophone_subjects_stay_separate() {
+        let lexicon = Lexicon::builtin().unwrap();
+        let snapshot = RankingSnapshot::default();
+        for (raw, expected) in [
+            ("qugongsi", "去公司"),
+            ("jiantongshi", "见同事"),
+            ("jianshujuku", "建数据库"),
+            ("jianlanqiu", "捡篮球"),
+            ("qujianwangqiu", "去捡网球"),
+            ("daiyanjing", "戴眼镜"),
+            ("jianbeike", "捡贝壳"),
+        ] {
+            assert!(
+                decode_ranked(&lexicon, raw, &snapshot, "")
+                    .into_iter()
+                    .any(|c| { c.candidate.text == expected && c.consumed == raw.len() }),
+                "{raw}: missing {expected}"
+            );
+        }
+        let compositions = |snapshot: &RankingSnapshot, raw: &str| {
+            decode_ranked(&lexicon, raw, snapshot, "")
+                .into_iter()
+                .filter(|c| c.consumed == raw.len() && c.events.len() >= 2)
+                .map(|c| c.candidate.text)
+                .collect::<Vec<_>>()
+        };
+        // Homophone subjects of the same verb-object reading are different
+        // sentences: 他捡网球 and 她捡网球 are both offered, while the refused
+        // homophone verbs never come back.
+        let texts = compositions(&snapshot, "tajianwangqiu");
+        assert!(texts.contains(&"他捡网球".to_owned()), "{texts:?}");
+        assert!(texts.contains(&"她捡网球".to_owned()), "{texts:?}");
+        for bad in ["见网球", "间网球", "剑网球", "件网球", "建网球"] {
+            assert!(
+                !texts.iter().any(|text| text.ends_with(bad)),
+                "{texts:?}: {bad}"
+            );
+        }
+        // An exact whole word covers the span, so no fallback composition joins.
+        assert!(compositions(&snapshot, "jianbeike").is_empty());
+        // An explicit pin survives alongside the competing composition.
+        let mut pinned = RankingSnapshot::default();
+        pinned
+            .preferences
+            .entry("她捡网球".into())
+            .or_default()
+            .insert(
+                "ta'jian'wang'qiu".into(),
+                crate::engine::CandidatePreference::Pin,
+            );
+        let texts = compositions(&pinned, "tajianwangqiu");
+        assert!(texts.len() >= 2, "{texts:?}");
+        assert!(texts.contains(&"她捡网球".to_owned()), "{texts:?}");
+    }
+
+    #[test]
+    fn learned_frequency_cannot_release_a_refused_composition() {
+        let lexicon = Lexicon::builtin().unwrap();
+        let mut snapshot = RankingSnapshot::default();
+        snapshot
+            .words
+            .insert(("jian".into(), "见".into()), (2000, 10));
+        snapshot
+            .words
+            .insert(("wang'qiu".into(), "网球".into()), (2000, 10));
+        let choices = decode_ranked(&lexicon, "jianwangqiu", &snapshot, "");
+        assert_eq!(choices[0].candidate.text, "捡网球");
+        assert!(!choices.iter().any(|c| c.candidate.text == "见网球"));
+    }
+
+    #[test]
+    fn unsplit_syllable_leads_in_every_host_context() {
+        let lexicon = Lexicon::builtin().unwrap();
+        for (raw, first) in [
+            ("dian", "点"),
+            ("qian", "前"),
+            ("chuan", "传"),
+            ("jian", "见"),
+            ("xian", "先"),
+        ] {
+            for prefix in ["", "我", "今天", "我在", "我先"] {
+                let snapshot = RankingSnapshot::default();
+                let choices = decode_ranked(&lexicon, raw, &snapshot, prefix);
+                let complete: Vec<_> = choices.iter().filter(|c| c.consumed == raw.len()).collect();
+                assert_eq!(complete[0].candidate.text, first, "{prefix}/{raw}");
+                let last_single = complete
+                    .iter()
+                    .rposition(|c| {
+                        c.candidate.comment == raw && c.candidate.text.chars().count() == 1
+                    })
+                    .unwrap_or_else(|| {
+                        panic!(
+                            "{prefix}/{raw}: {:?}",
+                            complete
+                                .iter()
+                                .map(|c| (&c.candidate.text, &c.candidate.comment))
+                                .collect::<Vec<_>>()
+                        )
+                    });
+                if let Some(split) = complete
+                    .iter()
+                    .position(|c| c.candidate.comment.contains('\''))
+                {
+                    assert!(
+                        last_single < split,
+                        "{prefix}/{raw}: {:?}",
+                        complete
+                            .iter()
+                            .map(|c| (&c.candidate.text, &c.candidate.comment))
+                            .collect::<Vec<_>>()
+                    );
+                }
+            }
+        }
+        // An explicit separator keeps the split word first.
+        let snapshot = RankingSnapshot::default();
+        let choices = decode_ranked(&lexicon, "di'an", &snapshot, "");
+        assert_eq!(
+            choices
+                .iter()
+                .find(|c| c.consumed == "di'an".len())
+                .unwrap()
+                .candidate
+                .text,
+            "堤岸"
+        );
+    }
+
+    #[test]
+    fn only_a_repeatedly_chosen_split_word_outranks_the_syllable() {
+        let lexicon = Lexicon::builtin().unwrap();
+        let position = |count: u32| {
+            let mut snapshot = RankingSnapshot::default();
+            snapshot
+                .words
+                .insert(("di'an".into(), "堤岸".into()), (count, 1));
+            let complete: Vec<_> = decode_ranked(&lexicon, "dian", &snapshot, "我")
+                .into_iter()
+                .filter(|c| c.consumed == 4)
+                .map(|c| c.candidate.text)
+                .collect();
+            (
+                complete.iter().position(|t| t == "堤岸").unwrap(),
+                complete.iter().position(|t| t == "点").unwrap(),
+                complete,
+            )
+        };
+        let (bank, point, list) = position(2);
+        assert!(point < bank, "{list:?}");
+        let (bank, point, list) = position(3);
+        assert!(bank < point, "{list:?}");
     }
 
     #[test]
@@ -1087,6 +1700,52 @@ mod tests {
             .any(|c| c.candidate.text == "捡网球" && c.events.len() == 2));
         for raw in ["jianwq", "ji'anwangqiu", "jianwan'gqiu", "jwangqiu"] {
             object_edges(raw, |_, _, _| panic!("invalid pair for {raw}"));
+        }
+    }
+
+    #[test]
+    fn unevidenced_two_event_guesses_never_reach_the_candidates() {
+        let lexicon = Lexicon::builtin().unwrap();
+        let snapshot = RankingSnapshot::default();
+        for (raw, banned) in [
+            ("tingwangqiu", "听妄求"),
+            ("quwangqiu", "去往求"),
+            ("kanwangqiu", "看望求"),
+            ("chiwangqiu", "痴望求"),
+            ("maiwangqiu", "麦网求"),
+            ("daiwangqiu", "大王求"),
+            ("chuanwangqiu", "除按妄求"),
+            ("kankouhong", "看口红"),
+            ("tingtushuguan", "听图书馆"),
+            ("chilanqiuchang", "吃篮球场"),
+            ("daikuaidi", "带快递"),
+            ("chuanxuexiao", "穿靴西岙"),
+        ] {
+            let full: Vec<_> = decode_ranked(&lexicon, raw, &snapshot, "")
+                .into_iter()
+                .filter(|c| c.consumed == raw.len() && c.events.len() >= 2)
+                .map(|c| c.candidate.text)
+                .collect();
+            assert!(
+                !full.iter().any(|text| text == banned),
+                "{raw}: kept {banned} in {full:?}"
+            );
+        }
+        // A sentence-led two-event reading and long phrases still come through.
+        for (raw, expected) in [
+            ("woyaomaicai", "我要买菜"),
+            ("niqunaer", "你去那儿"),
+            ("qujianwangqiu", "去捡网球"),
+            ("bangwojianwangqiu", "帮我捡网球"),
+        ] {
+            assert!(
+                decode_ranked(&lexicon, raw, &snapshot, "")
+                    .iter()
+                    .any(|c| c.candidate.text == expected
+                        && c.consumed == raw.len()
+                        && c.events.len() >= 2),
+                "{raw}: lost {expected}"
+            );
         }
     }
 

@@ -20,6 +20,7 @@ mod types;
 
 pub mod keymap;
 
+pub(crate) use decoder::{object_word, semantic_boundary};
 pub use error::EngineError;
 pub use key::{Key, KeyEvent, Modifiers};
 pub use keymap::map_windows_virtual_key;
