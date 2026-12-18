@@ -68,15 +68,16 @@ mod windows_impl {
         LRESULT, POINT, RECT, SIZE, TRUE, WPARAM,
     };
     use windows::Win32::Graphics::Gdi::{
-        BeginPaint, CreateFontW, CreateSolidBrush, DeleteObject, DrawTextW, EndPaint, FillRect,
-        GetDC, GetMonitorInfoW, GetSysColor, GetTextExtentPoint32W, IntersectClipRect,
-        InvalidateRect, MonitorFromRect, MonitorFromWindow, ReleaseDC, RestoreDC, SaveDC,
-        ScreenToClient, SelectObject, SetBkMode, SetDIBitsToDevice, SetTextColor, AC_SRC_ALPHA,
-        AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, CLEARTYPE_QUALITY,
-        CLIP_DEFAULT_PRECIS, COLOR_HIGHLIGHT, COLOR_HIGHLIGHTTEXT, COLOR_WINDOW, COLOR_WINDOWTEXT,
-        DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE,
-        DT_VCENTER, FF_DONTCARE, FW_NORMAL, HBRUSH, HDC, HFONT, HGDIOBJ, MONITORINFO,
-        MONITOR_DEFAULTTONEAREST, OUT_DEFAULT_PRECIS, PAINTSTRUCT, TRANSPARENT,
+        BeginPaint, CombineRgn, CreateFontW, CreateRectRgn, CreateRoundRectRgn, CreateSolidBrush,
+        DeleteObject, DrawTextW, EndPaint, FillRect, GetDC, GetMonitorInfoW, GetSysColor,
+        GetTextExtentPoint32W, IntersectClipRect, InvalidateRect, MonitorFromRect,
+        MonitorFromWindow, ReleaseDC, RestoreDC, SaveDC, SelectObject, SetBkMode,
+        SetDIBitsToDevice, SetRectRgn, SetTextColor, SetWindowRgn, BITMAPINFO, BITMAPINFOHEADER,
+        BI_RGB, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, COLOR_HIGHLIGHT, COLOR_HIGHLIGHTTEXT,
+        COLOR_WINDOW, COLOR_WINDOWTEXT, DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS, DT_LEFT,
+        DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, FF_DONTCARE, FW_NORMAL, HBRUSH, HDC, HFONT,
+        HGDIOBJ, HRGN, MONITORINFO, MONITOR_DEFAULTTONEAREST, OUT_DEFAULT_PRECIS, PAINTSTRUCT,
+        RGN_ERROR, RGN_OR, TRANSPARENT,
     };
     use windows::Win32::System::LibraryLoader::{
         GetModuleHandleExW, GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_PIN,
@@ -89,14 +90,13 @@ mod windows_impl {
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetWindow,
         GetWindowLongPtrW, IsWindowVisible, LoadCursorW, PostMessageW, RegisterClassExW,
-        SetWindowLongPtrW, SetWindowPos, ShowWindow, UnregisterClassW, UpdateLayeredWindow,
-        CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, EVENT_OBJECT_IME_CHANGE, EVENT_OBJECT_IME_HIDE,
-        EVENT_OBJECT_IME_SHOW, GWLP_HWNDPARENT, GWLP_USERDATA, GW_OWNER, HCURSOR, HMENU, HTCLIENT,
-        HTTRANSPARENT, HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW, MA_NOACTIVATE, OBJID_CLIENT,
-        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
-        SW_HIDE, ULW_ALPHA, WM_DPICHANGED, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_LBUTTONUP,
-        WM_MOUSEACTIVATE, WM_NCCREATE, WM_NCDESTROY, WM_NCHITTEST, WM_PAINT, WM_SYSCOLORCHANGE,
-        WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
+        SetWindowLongPtrW, SetWindowPos, ShowWindow, UnregisterClassW, CREATESTRUCTW, CS_HREDRAW,
+        CS_VREDRAW, EVENT_OBJECT_IME_CHANGE, EVENT_OBJECT_IME_HIDE, EVENT_OBJECT_IME_SHOW,
+        GWLP_HWNDPARENT, GWLP_USERDATA, GW_OWNER, HCURSOR, HMENU, HWND_NOTOPMOST, HWND_TOPMOST,
+        IDC_ARROW, MA_NOACTIVATE, OBJID_CLIENT, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER,
+        SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, WM_DPICHANGED, WM_ERASEBKGND,
+        WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_NCCREATE, WM_NCDESTROY, WM_PAINT,
+        WM_SYSCOLORCHANGE, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
     };
 
     use crate::ai::AiStatus;
@@ -118,6 +118,11 @@ mod windows_impl {
     /// so its visible paws rest on the bar's top edge. The overlapped rows stay
     /// inside the 8 logical pixel top inset and can never reach candidate text.
     const CAT_PAW_OVERLAP: i32 = 4;
+    /// Artwork coverage at which a pixel joins the window region. The region is
+    /// a one bit mask, so a faint alpha edge would otherwise be cut off or shown
+    /// as an opaque smudge; half coverage keeps the cat's shape and drops the
+    /// fringe that is invisible against the desktop anyway.
+    const CAT_REGION_ALPHA: u32 = 128;
 
     #[derive(Clone, Copy, Default)]
     struct Appearance {
@@ -594,8 +599,9 @@ mod windows_impl {
         offset: Option<i32>,
         client: PopupRect,
         window: PopupRect,
-        /// First client row of the opaque candidate bar. Every row above it is
-        /// artwork only, so pointer input there belongs to the window below.
+        /// First client row of the opaque candidate bar. The window region keeps
+        /// only the artwork above it, so every other row there belongs to the
+        /// window below.
         bar_top: i32,
         candidates: CandidatePopupLayout,
     }
@@ -604,9 +610,10 @@ mod windows_impl {
 
     struct PopupState {
         presented: Option<PresentedCandidates>,
-        /// Window rectangle of the last frame that really reached the layered
-        /// window, so a failed update can keep exactly that frame aligned.
-        presented_geometry: Option<PopupRect>,
+        /// Client size and painted composition of the frame whose shape is
+        /// currently installed as this window's region, so an unchanged shape is
+        /// never submitted to `SetWindowRgn` again.
+        region_shape: Option<(i32, i32, FrameComposition)>,
         scroll_offset: Option<i32>,
         snapshot: Option<CandidatePopupSnapshot>,
         ai_status: Option<AiStatus>,
@@ -778,7 +785,7 @@ mod windows_impl {
 
             let state = Box::new(RefCell::new(PopupState {
                 presented: None,
-                presented_geometry: None,
+                region_shape: None,
                 scroll_offset: None,
                 snapshot: None,
                 ai_status: None,
@@ -815,7 +822,7 @@ mod windows_impl {
             // window's entire lifetime.
             let hwnd = unsafe {
                 CreateWindowExW(
-                    WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                    WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
                     POPUP_CLASS_NAME,
                     POPUP_WINDOW_NAME,
                     WS_POPUP,
@@ -830,10 +837,9 @@ mod windows_impl {
                 )
             }
             .map_err(|error| PopupError::win32("window creation", error))?;
-            // A layered window whose whole frame arrives through
-            // UpdateLayeredWindow with per-pixel alpha. Windows gives such a
-            // window no corner shape or shadow of its own, so the rounded
-            // corners are painted into the frame instead.
+            // An ordinary, non-layered window: its frame is painted with GDI
+            // into the window DC and cut to shape by a window region, so nothing
+            // depends on a desktop honouring per-pixel alpha.
             Ok(hwnd)
         }
 
@@ -1080,6 +1086,8 @@ mod windows_impl {
                 let idle = {
                     let mut state = state.try_borrow_mut().map_err(|_| state_busy_error())?;
                     state.last_caret = None;
+                    // A new HWND starts with no region at all.
+                    state.region_shape = None;
                     state.idle_sink.clone()
                 };
                 self.hwnd = Self::create_hwnd(popup_module_instance()?, state, HWND::default())?;
@@ -1301,6 +1309,8 @@ mod windows_impl {
             let idle = {
                 let mut state = state.try_borrow_mut().map_err(|_| state_busy_error())?;
                 state.last_caret = None;
+                // A new HWND starts with no region at all.
+                state.region_shape = None;
                 state.idle_sink.clone()
             };
             unsafe { DestroyWindow(self.hwnd) }
@@ -1476,6 +1486,20 @@ mod windows_impl {
             .map_err(|error| PopupError::win32("window geometry", error))?;
             let was_visible = self.is_visible();
             let moved = rect_from_windows(current) != placement;
+            // Give the window its shape before it appears, so it is never shown
+            // as a full rectangle with a blank band above the candidate bar.
+            let client = RECT {
+                left: 0,
+                top: 0,
+                right: layout.size.width,
+                bottom: layout.size.height,
+            };
+            if !apply_frame_region(self.hwnd, client, layout_composition(skin, dpi, &layout)) {
+                return Err(PopupError::win32(
+                    "window region",
+                    WindowsError::from_hresult(E_UNEXPECTED),
+                ));
+            }
             if !was_visible || moved {
                 unsafe {
                     SetWindowPos(
@@ -1803,11 +1827,10 @@ mod windows_impl {
             }
             WM_LBUTTONDOWN => LRESULT(0),
             windows::Win32::UI::WindowsAndMessaging::WM_WINDOWPOSCHANGED => {
-                if let Some(state) = unsafe { popup_state_pointer(hwnd).as_ref() } {
-                    if let Ok(mut state) = state.try_borrow_mut() {
-                        state.presented = None;
-                    }
-                }
+                // SetWindowRgn sends this notification too, and changing the
+                // region changes neither rectangle, so the frame this window
+                // painted may only be dropped when its geometry no longer holds.
+                drop_stale_presented_frame(hwnd);
                 // SAFETY: Forward our live window's position change.
                 unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
             }
@@ -1900,25 +1923,11 @@ mod windows_impl {
             }
             WM_ERASEBKGND => LRESULT(1),
             WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
-            WM_NCHITTEST => {
-                // Only the candidate bar takes pointer input. The rise above it
-                // is see-through artwork: even its opaque pixels must not
-                // swallow a click that belongs to the window underneath.
-                let screen = point_from_lparam(lparam);
-                let mut point = POINT {
-                    x: screen.x,
-                    y: screen.y,
-                };
-                // SAFETY: `point` is live writable storage and `hwnd` is ours.
-                let converted = unsafe { ScreenToClient(hwnd, &mut point) }.as_bool();
-                let on_bar =
-                    converted && presented_bar_top(hwnd).is_some_and(|bar_top| point.y >= bar_top);
-                LRESULT(if on_bar {
-                    HTCLIENT as isize
-                } else {
-                    HTTRANSPARENT as isize
-                })
-            }
+            // Hit testing needs no special case: the window region is the
+            // window's shape for the system as well, so a point outside the bar
+            // and the cat silhouette belongs to the window underneath, in this
+            // process or any other. Inside the region the default procedure
+            // answers, and the painted frame decides what a click selects.
             WM_SYSCOLORCHANGE => {
                 // System palettes are sampled during painting, so a system
                 // color change only needs a repaint.
@@ -1981,6 +1990,19 @@ mod windows_impl {
                                         SWP_NOZORDER | SWP_NOACTIVATE,
                                     )
                                 };
+                                // Corners and artwork scale with the new DPI, so
+                                // the region is rebuilt from this layout.
+                                let client = RECT {
+                                    left: 0,
+                                    top: 0,
+                                    right: layout.size.width,
+                                    bottom: layout.size.height,
+                                };
+                                let _ = apply_frame_region(
+                                    hwnd,
+                                    client,
+                                    layout_composition(*skin, new_dpi, &layout),
+                                );
                             }
                         }
                     }
@@ -2030,12 +2052,34 @@ mod windows_impl {
         value as *mut RefCell<PopupState>
     }
 
-    /// First row of the candidate bar of the frame that is on screen. Without a
-    /// presented frame the window has no hit-testable area at all.
-    fn presented_bar_top(hwnd: HWND) -> Option<i32> {
-        let state = unsafe { popup_state_pointer(hwnd).as_ref()? };
-        let state = state.try_borrow().ok()?;
-        state.presented.as_ref().map(|frame| frame.bar_top)
+    /// Drops the presented frame when the client or window rectangle no longer
+    /// matches the one it was painted for. A region update sends the same
+    /// notification and changes neither rectangle, so it must not cost the
+    /// frame the shape was computed from.
+    fn drop_stale_presented_frame(hwnd: HWND) {
+        let mut client = RECT::default();
+        let mut window = RECT::default();
+        // SAFETY: `hwnd` is live and both rectangles are writable storage.
+        if unsafe { GetClientRect(hwnd, &mut client) }.is_err()
+            || unsafe { windows::Win32::UI::WindowsAndMessaging::GetWindowRect(hwnd, &mut window) }
+                .is_err()
+        {
+            return;
+        }
+        // SAFETY: The user data slot is either null or points to the live
+        // RefCell retained by the owning Rust struct.
+        let Some(state) = (unsafe { popup_state_pointer(hwnd).as_ref() }) else {
+            return;
+        };
+        let Ok(mut state) = state.try_borrow_mut() else {
+            return;
+        };
+        let stale = state.presented.as_ref().is_some_and(|frame| {
+            rect_from_windows(client) != frame.client || rect_from_windows(window) != frame.window
+        });
+        if stale {
+            state.presented = None;
+        }
     }
 
     fn point_from_lparam(lparam: LPARAM) -> PopupPoint {
@@ -2258,9 +2302,32 @@ mod windows_impl {
         premultiplied: bool,
     }
 
-    /// What a paint produced beyond the opaque GDI pixels: the first row of the
-    /// candidate bar and the artwork that stays visible above it.
-    #[derive(Clone, Copy)]
+    impl PartialEq for CatArt {
+        /// Both cats are `'static` assets, so the address of the artwork
+        /// identifies it without comparing a hundred kilobytes of bytes.
+        fn eq(&self, other: &Self) -> bool {
+            (
+                self.left,
+                self.top,
+                self.width,
+                self.height,
+                self.source_height,
+                self.premultiplied,
+            ) == (
+                other.left,
+                other.top,
+                other.width,
+                other.height,
+                other.source_height,
+                other.premultiplied,
+            ) && std::ptr::eq(self.source.as_ptr(), other.source.as_ptr())
+        }
+    }
+
+    /// What a paint produced: the first row of the candidate bar and the
+    /// artwork above it. The window region and the frame compositor are both
+    /// derived from this one value, so they cannot disagree about the shape.
+    #[derive(Clone, Copy, PartialEq)]
     struct FrameComposition {
         dpi: u32,
         bar_top: i32,
@@ -2330,9 +2397,10 @@ mod windows_impl {
             }
         }
 
-        /// Turns the painted pixels into the frame that is actually shown:
-        /// per-pixel alpha for the layered popup, or the very same frame
-        /// composited onto `backdrop` for the settings preview.
+        /// Turns the painted preview pixels into the frame the settings preview
+        /// shows: the candidate bar and the artwork silhouette composited onto
+        /// `backdrop`. The popup window itself never goes through this; its
+        /// region does the cutting instead.
         fn finish(&mut self, composition: FrameComposition, backdrop: Option<u32>) -> bool {
             // Flush queued GDI writes before touching the owned DIB memory.
             let w = self.client.right as usize;
@@ -2351,50 +2419,6 @@ mod windows_impl {
                 backdrop,
             );
             true
-        }
-
-        /// Submits the composed frame to the layered popup as one whole update.
-        fn present(&self, hwnd: HWND) -> bool {
-            #[cfg(test)]
-            LAYERED_PRESENT.with(|presented| presented.set(Some(false)));
-            #[cfg(test)]
-            if FAIL_NEXT_PRESENT.with(|fail| fail.replace(false)) {
-                return false;
-            }
-            let source = POINT { x: 0, y: 0 };
-            let blend = BLENDFUNCTION {
-                BlendOp: AC_SRC_OVER as u8,
-                BlendFlags: 0,
-                SourceConstantAlpha: 255,
-                AlphaFormat: AC_SRC_ALPHA as u8,
-            };
-            // SAFETY: `hwnd` is this popup's live layered window, the screen DC
-            // is released below, and the private surface DC holds the whole
-            // premultiplied client frame that Windows reads during this call.
-            // Position and size are left untouched, so the existing placement
-            // remains the only owner of the window geometry.
-            unsafe {
-                let screen = GetDC(HWND::default());
-                if screen.is_invalid() {
-                    return false;
-                }
-                let presented = UpdateLayeredWindow(
-                    hwnd,
-                    screen,
-                    None,
-                    None,
-                    self.dc,
-                    Some(std::ptr::addr_of!(source)),
-                    COLORREF(0),
-                    Some(std::ptr::addr_of!(blend)),
-                    ULW_ALPHA,
-                )
-                .is_ok();
-                let _ = ReleaseDC(HWND::default(), screen);
-                #[cfg(test)]
-                LAYERED_PRESENT.with(|state| state.set(Some(presented)));
-                presented
-            }
         }
 
         fn copy_to(&self, target: HDC) -> bool {
@@ -2427,9 +2451,9 @@ mod windows_impl {
         }
     }
 
-    // The popup and the settings preview share this one composition: the popup
-    // keeps the per-pixel alpha it submits, the preview blends the identical
-    // frame onto its solid control background.
+    // The settings preview composes the frame its control painted: the candidate
+    // bar and the same artwork silhouette the popup's window region keeps, here
+    // blended onto the preview's solid backdrop.
     fn compose_frame(
         pixels: &mut [u32],
         w: usize,
@@ -2443,24 +2467,30 @@ mod windows_impl {
             return;
         }
         let bar_top = bar_top.clamp(0, h as i32) as usize;
-        // The corners belong to the candidate bar itself, never to the
-        // transparent rise above it, and they may not overlap each other.
-        let radius = ((scaled(CORNER_DIAMETER, dpi) as usize).min(w).min(h) / 2)
-            .min((h - bar_top) / 2);
-        // Only the candidate bar is solid. Everything the paint put above it is
-        // discarded: that area shows artwork or nothing at all.
-        for y in 0..h {
-            let row = &mut pixels[y * w..(y + 1) * w];
-            if y < bar_top {
-                row.fill(0);
-            } else {
-                for pixel in row.iter_mut() {
-                    *pixel = (*pixel & 0x00ff_ffff) | 0xff00_0000;
+        // The corners belong to the candidate bar itself, never to the area
+        // above it, and they may not overlap each other.
+        let radius = bar_corner_radius(w as i32, h as i32, dpi, bar_top as i32) as usize;
+        // Above the bar only the artwork silhouette survives: the window region
+        // is a one bit mask, so a pixel there is either shown or invisible.
+        for y in 0..bar_top {
+            for x in 0..w {
+                let pixel = &mut pixels[y * w + x];
+                if art.is_some_and(|art| art_covers(&art, x as i32, y as i32)) {
+                    *pixel |= 0xff00_0000;
+                } else {
+                    *pixel = 0;
                 }
             }
         }
-        // A layered window receives no corner shape from the compositor, so the
-        // bar's corners are painted here as antialiased, premultiplied coverage.
+        // The candidate bar is solid everywhere below its first row, including
+        // where the artwork's paws cover it.
+        for y in bar_top..h {
+            for pixel in pixels[y * w..(y + 1) * w].iter_mut() {
+                *pixel |= 0xff00_0000;
+            }
+        }
+        // The region cuts the corners as a one bit mask; the preview blends the
+        // identical corner as antialiased, premultiplied coverage.
         for y in 0..radius {
             for x in 0..radius {
                 let coverage = corner_coverage(radius as f64, x as i32, y as i32);
@@ -2475,9 +2505,6 @@ mod windows_impl {
                     pixels[i] = premultiply(pixels[i] & 0x00ff_ffff, alpha);
                 }
             }
-        }
-        if let Some(art) = art {
-            draw_cat_art(pixels, w, h, &art);
         }
         if let Some(backdrop) = backdrop {
             for pixel in pixels.iter_mut().take(w * h) {
@@ -2503,38 +2530,107 @@ mod windows_impl {
         0xff00_0000 | (channel(16) << 16) | (channel(8) << 8) | channel(0)
     }
 
-    /// Draws the artwork with its own alpha over the composed frame, so above
-    /// the bar it defines both colour and coverage, and where its paws reach
-    /// into the bar it covers the candidate background. Each asset keeps its
-    /// own alpha convention; mixing them up would darken the soft edges.
-    fn draw_cat_art(pixels: &mut [u32], w: usize, h: usize, art: &CatArt) {
+    /// Source colour and coverage of one artwork pixel. Both the painter and
+    /// the window region scale the asset through this one function.
+    fn cat_pixel(art: &CatArt, column: i32, row: i32) -> (u32, u32) {
+        let sy = (row * art.source_height / art.height).min(art.source_height - 1) as usize;
+        let sx = (column * CAT_ART_WIDTH / art.width).min(CAT_ART_WIDTH - 1) as usize;
+        let i = (sy * CAT_ART_WIDTH as usize + sx) * 4;
+        let rgb = u32::from(art.source[i])
+            | (u32::from(art.source[i + 1]) << 8)
+            | (u32::from(art.source[i + 2]) << 16);
+        (rgb, u32::from(art.source[i + 3]))
+    }
+
+    /// Whether the artwork shows at one client pixel. The window region, the
+    /// painted artwork and the composited preview frame all use this threshold,
+    /// so the three can never disagree about where the cat is.
+    fn art_covers(art: &CatArt, x: i32, y: i32) -> bool {
         if art.width <= 0 || art.height <= 0 || art.source_height <= 0 {
-            return;
+            return false;
         }
-        for row in 0..art.height {
-            let y = art.top + row;
-            if y < 0 || y >= h as i32 {
-                continue;
-            }
-            let sy = (row * art.source_height / art.height).min(art.source_height - 1) as usize;
-            for column in 0..art.width {
-                let x = art.left + column;
-                if x < 0 || x >= w as i32 {
-                    continue;
-                }
-                let sx = (column * CAT_ART_WIDTH / art.width).min(CAT_ART_WIDTH - 1) as usize;
-                let i = (sy * CAT_ART_WIDTH as usize + sx) * 4;
-                let alpha = u32::from(art.source[i + 3]);
-                if alpha == 0 {
-                    continue;
-                }
-                let rgb = u32::from(art.source[i])
-                    | (u32::from(art.source[i + 1]) << 8)
-                    | (u32::from(art.source[i + 2]) << 16);
-                let target = &mut pixels[y as usize * w + x as usize];
-                *target = over_cat_art(*target, rgb, alpha, art.premultiplied);
+        let column = x - art.left;
+        let row = y - art.top;
+        if column < 0 || column >= art.width || row < 0 || row >= art.height {
+            return false;
+        }
+        cat_pixel(art, column, row).1 >= CAT_REGION_ALPHA
+    }
+
+    /// Paints the artwork straight onto a device context, the same way for the
+    /// popup window and for the settings preview. Above the bar the artwork
+    /// keeps its own colour, because the window region - not a blend colour -
+    /// decides which of those pixels reach the screen; the rows that reach into
+    /// the bar blend over the bar colour the paws rest on. Each asset keeps its
+    /// own alpha convention; mixing them up would darken the soft edges.
+    fn paint_cat_art(hdc: HDC, art: &CatArt, bar_top: i32, background: u32) -> bool {
+        if art.width <= 0 || art.height <= 0 || art.source_height <= 0 || hdc.is_invalid() {
+            return false;
+        }
+        let (width, height) = (art.width, art.height);
+        let Some(count) = (width as usize).checked_mul(height as usize) else {
+            return false;
+        };
+        let mut pixels = Vec::<u32>::new();
+        if pixels.try_reserve_exact(count).is_err() {
+            return false;
+        }
+        let background = background & 0x00ff_ffff;
+        let opaque_background = 0xff00_0000 | background;
+        for row in 0..height {
+            let in_bar = art.top + row >= bar_top;
+            for column in 0..width {
+                let (rgb, alpha) = cat_pixel(art, column, row);
+                let color = if !in_bar && alpha < CAT_REGION_ALPHA {
+                    // Outside the window region: this pixel never shows.
+                    background
+                } else if in_bar {
+                    over_cat_art(opaque_background, rgb, alpha, art.premultiplied) & 0x00ff_ffff
+                } else {
+                    crisp_cat_color(rgb, alpha, art.premultiplied)
+                };
+                pixels.push(color);
             }
         }
+        let info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: width,
+                biHeight: -height,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        // SAFETY: pixels contains every scanline of the top-down 32-bit DIB.
+        (unsafe {
+            SetDIBitsToDevice(
+                hdc,
+                art.left,
+                art.top,
+                width as u32,
+                height as u32,
+                0,
+                0,
+                0,
+                height as u32,
+                pixels.as_ptr().cast(),
+                &info,
+                DIB_RGB_COLORS,
+            )
+        }) == height
+    }
+
+    /// The artwork's own colour at the pixels the region keeps, instead of a
+    /// blend towards the bar colour that would outline the silhouette.
+    fn crisp_cat_color(rgb: u32, alpha: u32, premultiplied: bool) -> u32 {
+        if !premultiplied || alpha == 0 {
+            return rgb & 0x00ff_ffff;
+        }
+        let channel = |shift: u32| ((((rgb >> shift) & 255) * 255 + alpha / 2) / alpha).min(255);
+        (channel(16) << 16) | (channel(8) << 8) | channel(0)
     }
 
     /// Source-over of one artwork pixel onto a premultiplied frame pixel.
@@ -2567,6 +2663,126 @@ mod windows_impl {
             }
         }
         coverage
+    }
+
+    /// Radius of the candidate bar's rounded corners, shared by the preview
+    /// compositor and the window region so both cut the same shape.
+    fn bar_corner_radius(width: i32, height: i32, dpi: u32, bar_top: i32) -> i32 {
+        let bar_top = bar_top.clamp(0, height);
+        (scaled(CORNER_DIAMETER, dpi) / 2)
+            .min(width / 2)
+            .min(height / 2)
+            .min((height - bar_top) / 2)
+            .max(0)
+    }
+
+    /// Builds the window region of one painted frame: the rounded candidate bar,
+    /// plus the artwork's visible pixels above it, merged row by row into runs.
+    /// The region is a one bit mask, so its edge has no antialiasing - the
+    /// corners are cut by `CreateRoundRectRgn` and the cat by its own coverage.
+    fn build_frame_region(width: i32, height: i32, composition: FrameComposition) -> Option<HRGN> {
+        if width <= 0 || height <= 0 {
+            return None;
+        }
+        let bar_top = composition.bar_top.clamp(0, height);
+        let radius = bar_corner_radius(width, height, composition.dpi, bar_top);
+        // SAFETY: Both rectangles are plain client coordinates of this frame.
+        // `CreateRoundRectRgn` treats its bottom and right edges as exclusive,
+        // so they are one pixel past the last client row and column.
+        let region = unsafe {
+            CreateRoundRectRgn(0, bar_top, width + 1, height + 1, radius * 2, radius * 2)
+        };
+        if region.is_invalid() {
+            return None;
+        }
+        // SAFETY: The scratch region is created, reused and released here.
+        let scratch = unsafe { CreateRectRgn(0, 0, 0, 0) };
+        if scratch.is_invalid() {
+            let _ = unsafe { DeleteObject(HGDIOBJ::from(region)) };
+            return None;
+        }
+        let mut merged = true;
+        if let Some(art) = composition.art {
+            for y in 0..bar_top {
+                let mut x = 0;
+                while x < width {
+                    if !art_covers(&art, x, y) {
+                        x += 1;
+                        continue;
+                    }
+                    let start = x;
+                    while x < width && art_covers(&art, x, y) {
+                        x += 1;
+                    }
+                    // SAFETY: The scratch region holds one run at a time and the
+                    // destination is the bar's region built above.
+                    let run = unsafe {
+                        SetRectRgn(scratch, start, y, x, y + 1).as_bool()
+                            && CombineRgn(region, region, scratch, RGN_OR) != RGN_ERROR
+                    };
+                    if !run {
+                        merged = false;
+                        break;
+                    }
+                }
+                if !merged {
+                    break;
+                }
+            }
+        }
+        let _ = unsafe { DeleteObject(HGDIOBJ::from(scratch)) };
+        if !merged {
+            let _ = unsafe { DeleteObject(HGDIOBJ::from(region)) };
+            return None;
+        }
+        Some(region)
+    }
+
+    /// Installs the frame's shape as this window's region. The system owns the
+    /// region `SetWindowRgn` accepts and frees the one it replaces, so only a
+    /// rejected region is deleted here. An unchanged shape is never resubmitted.
+    fn apply_frame_region(hwnd: HWND, client: RECT, composition: FrameComposition) -> bool {
+        let width = client.right - client.left;
+        let height = client.bottom - client.top;
+        let shape = (width, height, composition);
+        {
+            // SAFETY: The user data slot is either null or points to the live
+            // RefCell retained by the owning Rust struct.
+            let Some(state) = (unsafe { popup_state_pointer(hwnd).as_ref() }) else {
+                return false;
+            };
+            let Ok(state) = state.try_borrow() else {
+                return false;
+            };
+            if state.region_shape == Some(shape) {
+                return true;
+            }
+        }
+        let Some(region) = build_frame_region(width, height, composition) else {
+            return false;
+        };
+        // SAFETY: `hwnd` is this popup's live window and `region` is a fresh
+        // region owned by this call alone.
+        if unsafe { SetWindowRgn(hwnd, region, false) } == 0 {
+            let _ = unsafe { DeleteObject(HGDIOBJ::from(region)) };
+            return false;
+        }
+        if let Some(state) = unsafe { popup_state_pointer(hwnd).as_ref() } {
+            if let Ok(mut state) = state.try_borrow_mut() {
+                state.region_shape = Some(shape);
+            }
+        }
+        true
+    }
+
+    /// The composition a paint of this layout produces, so a window that is
+    /// about to be resized or shown gets its region before it shows.
+    fn layout_composition(skin: Skin, dpi: u32, layout: &PopupLayout) -> FrameComposition {
+        FrameComposition {
+            dpi,
+            bar_top: layout.cat_rise,
+            art: cat_art(skin, dpi, layout),
+        }
     }
 
     fn refresh_appearance(state: &RefCell<PopupState>, first_frame: bool) -> bool {
@@ -2607,84 +2823,49 @@ mod windows_impl {
 
         let mut client = RECT::default();
         // SAFETY: `hwnd` is live and `client` is valid writable storage.
-        if unsafe { GetClientRect(hwnd, &mut client) }.is_err() {
-            fail_closed_frame(hwnd);
+        if unsafe { GetClientRect(hwnd, &mut client) }.is_err() || render_data.is_none() {
+            // Nothing to show: never leave an unpainted window on screen.
+            hide_unpainted_popup(hwnd);
             return;
         }
-        if render_data.is_none() {
-            // Nothing to show: never submit a stand-in frame to the window.
-            return;
+        // An ordinary window paints straight into its own device context; the
+        // window region then cuts away everything the frame does not show. A
+        // frame that could not be painted or clipped authorizes nothing.
+        let composition = paint_popup_contents(hwnd, hdc, client, render_data);
+        if !apply_frame_region(hwnd, client, composition) || !frame_presented(hwnd) {
+            hide_unpainted_popup(hwnd);
         }
-        // The popup is layered, so the complete client frame - including the
-        // transparent area around the bar - is composed offscreen and submitted
-        // in one update. A frame that is not submitted authorizes nothing.
-        if let Some(mut frame) = FrameSurface::try_new(client) {
-            let composition = paint_popup_contents(hwnd, frame.dc, client, render_data);
-            if frame.finish(composition, None) && frame.present(hwnd) {
-                remember_presented_geometry(hwnd);
-                return;
-            }
-        }
-        fail_closed_frame(hwnd);
     }
 
-    /// Remembers where the frame that really reached the layered window lives.
-    fn remember_presented_geometry(hwnd: HWND) {
-        let mut window = RECT::default();
-        if unsafe { windows::Win32::UI::WindowsAndMessaging::GetWindowRect(hwnd, &mut window) }
-            .is_err()
-        {
-            return;
-        }
+    /// Whether the last paint recorded a frame that may take pointer input.
+    fn frame_presented(hwnd: HWND) -> bool {
+        unsafe { popup_state_pointer(hwnd).as_ref() }
+            .and_then(|state| {
+                state
+                    .try_borrow()
+                    .ok()
+                    .map(|state| state.presented.is_some())
+            })
+            .unwrap_or(false)
+    }
+
+    /// A frame that could not be painted authorizes nothing: hits fail closed,
+    /// pending actions are dropped, and a popup with nothing on screen hides
+    /// instead of staying clickable over an empty window.
+    fn hide_unpainted_popup(hwnd: HWND) {
         if let Some(state) = unsafe { popup_state_pointer(hwnd).as_ref() } {
             if let Ok(mut state) = state.try_borrow_mut() {
-                state.presented_geometry = Some(rect_from_windows(window));
+                state.presented = None;
+                state.pending_actions.clear();
             }
         }
-    }
-
-    /// A frame that could not be submitted authorizes nothing: hits fail closed,
-    /// pending actions are dropped, the last submitted frame keeps its geometry,
-    /// and a popup that never showed a frame hides instead of staying clickable
-    /// over an empty window.
-    fn fail_closed_frame(hwnd: HWND) {
-        let geometry = unsafe { popup_state_pointer(hwnd).as_ref() }.and_then(|state| {
-            let mut state = state.try_borrow_mut().ok()?;
-            state.presented = None;
-            state.pending_actions.clear();
-            state.presented_geometry
-        });
         if !unsafe { IsWindowVisible(hwnd) }.as_bool() {
             return;
         }
-        let Some(geometry) = geometry else {
-            // SAFETY: this is our own live non-activating popup.
-            unsafe {
-                let _ = ShowWindow(hwnd, SW_HIDE);
-                NotifyWinEvent(EVENT_OBJECT_IME_HIDE, hwnd, OBJID_CLIENT.0, 0);
-            }
-            return;
-        };
-        let mut window = RECT::default();
-        if unsafe { windows::Win32::UI::WindowsAndMessaging::GetWindowRect(hwnd, &mut window) }
-            .is_err()
-        {
-            return;
-        }
-        if rect_from_windows(window) != geometry {
-            // SAFETY: our own live non-activating popup; restoring the last
-            // submitted geometry keeps the retained frame aligned with it.
-            let _ = unsafe {
-                SetWindowPos(
-                    hwnd,
-                    HWND::default(),
-                    geometry.left,
-                    geometry.top,
-                    geometry.width(),
-                    geometry.height(),
-                    SWP_NOZORDER | SWP_NOACTIVATE,
-                )
-            };
+        // SAFETY: this is our own live non-activating popup.
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_HIDE);
+            NotifyWinEvent(EVENT_OBJECT_IME_HIDE, hwnd, OBJID_CLIENT.0, 0);
         }
     }
 
@@ -2693,6 +2874,18 @@ mod windows_impl {
             if let Ok(mut state) = state.try_borrow_mut() {
                 state.presented = None;
             }
+        }
+    }
+
+    /// Test hook: one paint reports a failure without a real GDI fault.
+    fn take_paint_fault() -> bool {
+        #[cfg(test)]
+        {
+            FAIL_NEXT_PAINT.with(|fail| fail.replace(false))
+        }
+        #[cfg(not(test))]
+        {
+            false
         }
     }
 
@@ -2826,8 +3019,9 @@ mod windows_impl {
             bar_top: layout.cat_rise,
             art: cat_art(skin, dpi, &layout),
         };
-        let presented =
-            font.is_some() && paint_candidate_body(hdc, snapshot, dpi, palette, &layout);
+        let presented = font.is_some()
+            && paint_candidate_body(hdc, snapshot, dpi, palette, &layout)
+            && !take_paint_fault();
         if presented {
             paint_ornament(hdc, skin, palette, dpi, &layout, snapshot.highlighted);
         }
@@ -2864,8 +3058,18 @@ mod windows_impl {
                 .candidates
                 .settings_button
                 .map_or(true, |rect| paint_settings_gear(hdc, rect, dpi, palette));
+        // The artwork goes onto the same device context, so the popup window
+        // and the settings preview paint one identical frame.
+        let artwork_painted = composition.art.map_or(true, |art| {
+            paint_cat_art(
+                hdc,
+                &art,
+                composition.bar_top,
+                dib_color(palette.background),
+            )
+        });
 
-        if presented && settings_painted {
+        if presented && settings_painted && artwork_painted {
             if let Some(state) = unsafe { popup_state_pointer(hwnd).as_ref() } {
                 if let Ok(mut state) = state.try_borrow_mut() {
                     if state.snapshot.as_ref() == Some(snapshot)
@@ -3067,6 +3271,7 @@ mod windows_impl {
         let sample = preview_sample();
         let bounds = PopupSize::new(client.right, client.bottom);
         let layout = PopupLayout::for_paint_dc(&sample, dpi, bounds, None, Some(hdc), skin);
+        let composition = layout_composition(skin, dpi, &layout);
         unsafe {
             SetBkMode(hdc, TRANSPARENT);
         }
@@ -3076,11 +3281,17 @@ mod windows_impl {
                 paint_settings_gear(hdc, rect, dpi, palette);
             }
         }
-        Some(FrameComposition {
-            dpi,
-            bar_top: layout.cat_rise,
-            art: cat_art(skin, dpi, &layout),
-        })
+        if let Some(art) = composition.art {
+            if !paint_cat_art(
+                hdc,
+                &art,
+                composition.bar_top,
+                dib_color(palette.background),
+            ) {
+                return None;
+            }
+        }
+        Some(composition)
     }
 
     fn paint_candidate_body(
@@ -3191,8 +3402,7 @@ mod windows_impl {
 
     #[cfg(test)]
     thread_local! {
-        static FAIL_NEXT_PRESENT: Cell<bool> = const { Cell::new(false) };
-        static LAYERED_PRESENT: Cell<Option<bool>> = const { Cell::new(None) };
+        static FAIL_NEXT_PAINT: Cell<bool> = const { Cell::new(false) };
         static CANDIDATE_CLIP_FAULT: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
     }
 
@@ -3521,6 +3731,12 @@ mod windows_impl {
         }
     }
 
+    /// A system COLORREF (0x00BBGGRR) as the 0x00RRGGBB colour the 32-bit DIB
+    /// painters and the frame maths use.
+    fn dib_color(color: u32) -> u32 {
+        color.swap_bytes() >> 8
+    }
+
     fn scaled(value: i32, dpi: u32) -> i32 {
         let dpi = if dpi == 0 { BASE_DPI } else { dpi.min(480) };
         ((i64::from(value) * i64::from(dpi) + i64::from(BASE_DPI / 2)) / i64::from(BASE_DPI)) as i32
@@ -3650,15 +3866,16 @@ mod windows_impl {
         /// The rows of the bar's rounded corner cells, which carry their own
         /// antialiased coverage instead of full opacity.
         fn is_corner_cell(x: usize, y: usize, w: usize, h: usize, dpi: u32, bar_top: i32) -> bool {
-            let radius = ((scaled(CORNER_DIAMETER, dpi) as usize).min(w).min(h) / 2)
-                .min((h - bar_top.clamp(0, h as i32) as usize) / 2);
+            let radius = bar_corner_radius(w as i32, h as i32, dpi, bar_top) as usize;
             let y = y as i32;
-            let in_row = (y >= bar_top && y < bar_top + radius as i32) || y >= h as i32 - radius as i32;
+            let in_row =
+                (y >= bar_top && y < bar_top + radius as i32) || y >= h as i32 - radius as i32;
             in_row && (x < radius || x >= w - radius)
         }
 
         /// Writes one raw top-down 32-bit frame, alpha included, so a reviewer
-        /// can see exactly which pixels a layered popup would put on screen.
+        /// can see exactly which pixels the frame claims: the bar, the artwork
+        /// silhouette above it, and nothing else.
         fn save_frame(name: &str, pixels: &[u32], w: usize, h: usize) {
             let Some(directory) = std::env::var_os("FLOWER_POPUP_TEST_ARTIFACTS") else {
                 return;
@@ -3683,9 +3900,10 @@ mod windows_impl {
             std::fs::write(path.join(format!("{name}.bmp")), bmp).unwrap();
         }
 
-        /// Frame-level contract of the layered popup: only the candidate bar and
-        /// the skin artwork are on screen, and every pixel is premultiplied.
-        fn assert_layered_frame(
+        /// Frame-level contract shared by the popup's window region and the
+        /// composed preview frame: only the candidate bar and the skin artwork
+        /// silhouette above it are opaque, and every pixel is premultiplied.
+        fn assert_composed_frame(
             label: &str,
             frame: &[u32],
             w: usize,
@@ -3694,7 +3912,7 @@ mod windows_impl {
             composition: FrameComposition,
         ) {
             assert_eq!(frame.len(), w * h, "{label}: frame size");
-            let (mut opaque_art, mut partial_art) = (0, 0);
+            let mut silhouette = 0;
             for y in 0..h {
                 for x in 0..w {
                     let pixel = frame[y * w + x];
@@ -3705,32 +3923,22 @@ mod windows_impl {
                             "{label}: not premultiplied at {x},{y}"
                         );
                     }
-                    let in_art = composition.art.is_some_and(|art| {
-                        (x as i32) >= art.left
-                            && (x as i32) < art.left + art.width
-                            && (y as i32) >= art.top
-                            && (y as i32) < art.top + art.height
-                    });
-                    if in_art {
-                        if (y as i32) >= composition.bar_top {
-                            // Paws may cover the bar, never open a hole in it.
+                    if (y as i32) < composition.bar_top {
+                        let covered = composition
+                            .art
+                            .is_some_and(|art| art_covers(&art, x as i32, y as i32));
+                        if covered {
+                            silhouette += 1;
                             assert_eq!(
                                 alpha, 255,
-                                "{label}: artwork opened a hole in the bar at {x},{y}"
+                                "{label}: the artwork silhouette is not solid at {x},{y}"
+                            );
+                        } else {
+                            assert_eq!(
+                                pixel, 0,
+                                "{label}: the rise above the bar stayed visible at {x},{y}"
                             );
                         }
-                        if alpha == 255 {
-                            opaque_art += 1;
-                        } else if alpha > 0 {
-                            partial_art += 1;
-                        }
-                        continue;
-                    }
-                    if (y as i32) < composition.bar_top {
-                        assert_eq!(
-                            pixel, 0,
-                            "{label}: the rise above the bar stayed visible at {x},{y}"
-                        );
                     } else if !is_corner_cell(x, y, w, h, dpi, composition.bar_top) {
                         assert_eq!(
                             alpha, 255,
@@ -3739,11 +3947,20 @@ mod windows_impl {
                     }
                 }
             }
-            if composition.art.is_some() {
-                assert!(
-                    opaque_art > 0 && partial_art > 0,
-                    "{label}: artwork must carry both solid pixels and alpha edges"
+            if let Some(art) = composition.art {
+                let mut expected = 0;
+                for y in 0..composition.bar_top.clamp(0, h as i32) {
+                    for x in 0..w as i32 {
+                        expected += usize::from(art_covers(&art, x, y));
+                    }
+                }
+                assert_eq!(
+                    silhouette, expected,
+                    "{label}: the frame lost or gained artwork pixels above the bar"
                 );
+                if composition.bar_top > 0 {
+                    assert!(silhouette > 0, "{label}: no artwork above the bar");
+                }
             }
         }
 
@@ -3791,6 +4008,133 @@ mod windows_impl {
             );
         }
 
+        /// Reads a region back as merged intervals on every row of a client of
+        /// `width` x `height` pixels.
+        fn region_rows(region: HRGN, width: i32, height: i32) -> Vec<Vec<(i32, i32)>> {
+            use windows::Win32::Graphics::Gdi::GetRegionData;
+            let mut rows = vec![Vec::<(i32, i32)>::new(); height.max(0) as usize];
+            // SAFETY: A null buffer asks `GetRegionData` for its own byte count.
+            let size = unsafe { GetRegionData(region, 0, None) };
+            if size == 0 {
+                return rows;
+            }
+            let mut buffer = vec![0u32; (size as usize).div_ceil(4)];
+            // SAFETY: `buffer` is at least the byte count just requested, and
+            // Windows writes at most that much into it.
+            if unsafe { GetRegionData(region, size, Some(buffer.as_mut_ptr().cast())) } == 0 {
+                return rows;
+            }
+            // RGNDATAHEADER is five 32-bit fields and a RECT bound, then RECTs.
+            let count = buffer[2] as usize;
+            let rects = buffer.as_ptr().cast::<u8>().wrapping_add(32).cast::<RECT>();
+            for index in 0..count {
+                // SAFETY: `GetRegionData` wrote exactly `count` rectangles after
+                // the header.
+                let rect = unsafe { *rects.add(index) };
+                for y in rect.top.max(0)..rect.bottom.min(height) {
+                    rows[y as usize].push((rect.left.max(0), rect.right.min(width)));
+                }
+            }
+            for row in &mut rows {
+                row.sort_unstable();
+                let mut merged = Vec::<(i32, i32)>::new();
+                for run in row.drain(..) {
+                    match merged.last_mut() {
+                        Some(last) if run.0 <= last.1 => last.1 = last.1.max(run.1),
+                        _ => merged.push(run),
+                    }
+                }
+                *row = merged;
+            }
+            rows
+        }
+
+        /// The intervals of the artwork that are visible on one row above the bar.
+        fn art_row_runs(art: Option<CatArt>, y: i32, width: i32) -> Vec<(i32, i32)> {
+            let mut runs = Vec::new();
+            let Some(art) = art else {
+                return runs;
+            };
+            let mut x = 0;
+            while x < width {
+                if !art_covers(&art, x, y) {
+                    x += 1;
+                    continue;
+                }
+                let start = x;
+                while x < width && art_covers(&art, x, y) {
+                    x += 1;
+                }
+                runs.push((start, x));
+            }
+            runs
+        }
+
+        /// The region's contract: above the bar exactly the artwork's visible
+        /// pixels, and below it one solid interval per row, cut only by the
+        /// bar's rounded corners.
+        fn assert_region_shape(
+            label: &str,
+            rows: &[Vec<(i32, i32)>],
+            width: i32,
+            height: i32,
+            composition: FrameComposition,
+        ) {
+            assert_eq!(rows.len(), height as usize, "{label}: region rows");
+            let bar_top = composition.bar_top.clamp(0, height);
+            let radius = bar_corner_radius(width, height, composition.dpi, bar_top);
+            for y in 0..bar_top {
+                assert_eq!(
+                    rows[y as usize],
+                    art_row_runs(composition.art, y, width),
+                    "{label}: row {y} above the bar is not the cat silhouette"
+                );
+            }
+            let inset = |y: i32| -> i32 { rows[y as usize].first().map_or(0, |run| run.0) };
+            for y in bar_top..height {
+                let row = &rows[y as usize];
+                assert_eq!(row.len(), 1, "{label}: row {y} of the bar is not one run");
+                let (left, right) = row[0];
+                assert_eq!(
+                    right,
+                    width - left,
+                    "{label}: row {y} of the bar is cut on one side only"
+                );
+                assert!(
+                    (0..=radius).contains(&left),
+                    "{label}: row {y} is cut by {left} pixels, more than the corner radius {radius}"
+                );
+                // Every row the corners do not reach is the full bar width.
+                let gap = (y - bar_top).min(height - 1 - y);
+                if gap >= radius {
+                    assert_eq!(left, 0, "{label}: row {y} of the bar is cut");
+                }
+                // The two corners are the same shape, and the cut shrinks
+                // monotonically as the row moves away from the bar's edge.
+                assert_eq!(
+                    left,
+                    inset(height - 1 - (y - bar_top)),
+                    "{label}: row {y} of the bar is not mirrored"
+                );
+                if y > bar_top && y - bar_top <= radius {
+                    assert!(
+                        inset(y - 1) >= left,
+                        "{label}: row {y} of the bar narrows away from its edge"
+                    );
+                }
+            }
+            // The outermost row of each corner is the one that is cut most.
+            if radius > 0 && bar_top < height {
+                for y in [bar_top, height - 1] {
+                    let cut = inset(y);
+                    assert!(
+                        (radius - 1..=radius).contains(&cut),
+                        "{label}: the bar's corner at row {y} is cut by {cut}, not {radius}"
+                    );
+                }
+            }
+        }
+
         fn pump_popup_messages() {
             use windows::Win32::UI::WindowsAndMessaging::{
                 DispatchMessageW, PeekMessageW, MSG, PM_REMOVE,
@@ -3831,8 +4175,8 @@ mod windows_impl {
                     return None;
                 }
                 let previous = SelectObject(memory, bitmap);
-                // CAPTUREBLT is what makes a screen copy include layered windows;
-                // without it this popup would be missing from its own capture.
+                // CAPTUREBLT also includes layered windows in the copy, so no
+                // window style of this desktop can be missing from a capture.
                 let copied = BitBlt(
                     memory,
                     0,
@@ -3875,19 +4219,86 @@ mod windows_impl {
 
         /// The real thing on a real desktop: above the candidate bar only the
         /// cat's own pixels may be drawn. Every other pixel there has to show
-        /// the desktop underneath, never a blank band.
-        #[test]
-        fn real_window_shows_only_the_cat_above_the_candidate_bar() {
+        /// the desktop underneath, never a blank band. The popup is an ordinary
+        /// window, so a screen copy really contains it.
+        ///
+        /// `capture_screen` reads COLORREF words (0x00BBGGRR) while a saved
+        /// frame is a 32-bit BI_RGB DIB (0x00RRGGBB), so the capture's two
+        /// channels swap once on the way to the artifact.
+        fn save_capture(name: &str, pixels: &[u32], w: usize, h: usize) {
+            let opaque: Vec<u32> = pixels
+                .iter()
+                .map(|pixel| (pixel.swap_bytes() >> 8) | 0xff00_0000)
+                .collect();
+            save_frame(name, &opaque, w, h);
+        }
+
+        /// The desktop scale this process sees. A DPI-unaware process gets
+        /// virtual window coordinates, while the screen device context it reads
+        /// holds physical pixels, so a capture is scaled and mapped back.
+        fn screen_capture_scale() -> f64 {
+            use windows::Win32::UI::WindowsAndMessaging::{
+                GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN,
+            };
+            // SAFETY: both queries have no pointer arguments.
+            let (virtual_w, virtual_h) =
+                unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
+            // A DPI-unaware process reports the virtual size, so the same query
+            // on a per-monitor aware thread reports the physical one. The
+            // context is restored before this function returns.
+            // SAFETY: the switch lasts for two plain queries and the previous
+            // context is put back immediately.
+            let (physical_w, physical_h) = unsafe {
+                use windows::Win32::UI::HiDpi::{
+                    SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+                };
+                let previous =
+                    SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+                let size = (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
+                let _ = SetThreadDpiAwarenessContext(previous);
+                size
+            };
+            if physical_w <= 0 || physical_h <= 0 || virtual_w <= 0 || virtual_h <= 0 {
+                return 1.0;
+            }
+            let horizontal = f64::from(physical_w) / f64::from(virtual_w);
+            let vertical = f64::from(physical_h) / f64::from(virtual_h);
+            if (horizontal - vertical).abs() > 0.01 {
+                return 1.0;
+            }
+            horizontal
+        }
+
+        /// The screen rectangle a virtual window rectangle occupies.
+        fn physical_rect(rect: PopupRect, scale: f64) -> PopupRect {
+            let map = |value: i32| (f64::from(value) * scale).round() as i32;
+            PopupRect::new(
+                map(rect.left),
+                map(rect.top),
+                map(rect.right),
+                map(rect.bottom),
+            )
+        }
+
+        fn capture_real_popup_case(
+            name: &str,
+            skin: Skin,
+            theme: Theme,
+            words: &[&str],
+            page: usize,
+            page_count: usize,
+        ) {
             let mut popup = CandidatePopupWindow::new().unwrap();
             let mut snapshot = long_snapshot();
-            snapshot.page = 0;
-            snapshot.candidates = ["你好", "您好"]
+            snapshot.candidates = words
                 .iter()
                 .map(|word| crate::Candidate::new(*word, ""))
                 .collect();
             snapshot.highlighted = Some(0);
+            snapshot.page = page;
+            snapshot.page_count = page_count;
             popup.update_snapshot(&snapshot).unwrap();
-            popup.set_appearance(Theme::Light, Skin::SilverCat).unwrap();
+            popup.set_appearance(theme, skin).unwrap();
             // A corner of the desktop that no other window covers keeps the
             // captured pixels attributable to this popup alone.
             popup.show_at(PopupRect::new(24, 620, 26, 644)).unwrap();
@@ -3905,23 +4316,25 @@ mod windows_impl {
                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
                 );
                 let _ = InvalidateRect(popup.hwnd, None, TRUE);
+                let _ = windows::Win32::Graphics::Gdi::UpdateWindow(popup.hwnd);
             }
-            pump_popup_messages();
-            let _ = unsafe { windows::Win32::Graphics::Gdi::UpdateWindow(popup.hwnd) };
             for _ in 0..10 {
                 pump_popup_messages();
-                std::thread::sleep(std::time::Duration::from_millis(40));
+                std::thread::sleep(std::time::Duration::from_millis(30));
             }
             let presented = {
                 let state = popup.state.as_ref().unwrap().borrow();
                 state
                     .presented
                     .as_ref()
-                    .map(|frame| (state.dpi, frame.bar_top, frame.client, frame.window))
+                    .map(|frame| (state.dpi, frame.client, frame.window))
             };
-            let Some((dpi, bar_top, client, window)) = presented else {
-                skip_real_capture("the popup has no presented frame after show_at");
+            let Some((dpi, client, window)) = presented else {
+                skip_real_capture(&format!(
+                    "{name}: the popup has no painted frame after show_at"
+                ));
                 popup.hide();
+                popup.destroy().unwrap();
                 return;
             };
             let layout = PopupLayout::new_with_skin(
@@ -3929,100 +4342,210 @@ mod windows_impl {
                 dpi,
                 PopupSize::new(client.width(), client.height()),
                 None,
-                Skin::SilverCat,
+                skin,
             );
-            let Some(art) = cat_art(Skin::SilverCat, dpi, &layout) else {
-                skip_real_capture("this popup reserves no artwork rows to verify");
-                popup.hide();
-                return;
-            };
+            let composition = layout_composition(skin, dpi, &layout);
+            let bar_top = composition.bar_top.clamp(0, client.height());
             let visible_before = popup.is_visible();
-            let Some(shown) = capture_screen(window) else {
-                skip_real_capture("the screen rectangle with the popup could not be captured");
+            let scale = screen_capture_scale();
+            let shot = physical_rect(window, scale);
+            let Some(shown) = capture_screen(shot) else {
+                skip_real_capture(&format!(
+                    "{name}: the screen rectangle with the popup could not be captured"
+                ));
                 popup.hide();
-                return;
-            };
-            popup.hide();
-            pump_popup_messages();
-            std::thread::sleep(std::time::Duration::from_millis(60));
-            let Some(hidden) = capture_screen(window) else {
-                skip_real_capture("the bare desktop rectangle could not be captured");
                 popup.destroy().unwrap();
                 return;
             };
-            let (w, h) = (window.width() as usize, window.height() as usize);
-            let opaque = |pixels: &[u32]| {
-                pixels
-                    .iter()
-                    .map(|pixel| pixel | 0xff00_0000)
-                    .collect::<Vec<u32>>()
+            let area = physical_rect(
+                PopupRect::new(
+                    (window.left - 200).max(0),
+                    (window.top - 200).max(0),
+                    window.right + 200,
+                    window.bottom + 200,
+                ),
+                scale,
+            );
+            let context = capture_screen(area);
+            popup.hide();
+            pump_popup_messages();
+            std::thread::sleep(std::time::Duration::from_millis(60));
+            let Some(hidden) = capture_screen(shot) else {
+                skip_real_capture(&format!(
+                    "{name}: the bare desktop rectangle could not be captured"
+                ));
+                popup.destroy().unwrap();
+                return;
             };
-            save_frame("real-window-silver-light", &opaque(&shown), w, h);
-            save_frame(
-                "real-window-silver-light-desktop",
-                &opaque(&hidden),
-                w,
-                h,
-            );
-            let area = PopupRect::new(
-                (window.left - 200).max(0),
-                (window.top - 200).max(0),
-                window.right + 200,
-                window.bottom + 200,
-            );
-            if let Some(context) = capture_screen(area) {
-                save_frame(
-                    "real-window-silver-light-context",
-                    &opaque(&context),
+            let (w, h) = (shot.width() as usize, shot.height() as usize);
+            save_capture(&format!("real-window-{name}"), &shown, w, h);
+            save_capture(&format!("real-window-{name}-desktop"), &hidden, w, h);
+            if let Some(context) = context {
+                save_capture(
+                    &format!("real-window-{name}-context"),
+                    &context,
                     area.width() as usize,
                     area.height() as usize,
                 );
             }
-            // The frame really reached the screen: the bar differs from the bare
-            // desktop. An unchanged capture means this session cannot show it.
-            let bar_changed = (bar_top as usize..h)
-                .flat_map(|y| (0..w).map(move |x| (x, y)))
-                .filter(|(x, y)| shown[y * w + x] != hidden[y * w + x])
-                .count();
-            if bar_changed == 0 {
+            // The client cell one physical screen pixel belongs to.
+            let cell = |x: usize, y: usize| -> (i32, i32) {
+                (
+                    ((f64::from(shot.left) + x as f64 + 0.5) / scale).floor() as i32 - window.left,
+                    ((f64::from(shot.top) + y as f64 + 0.5) / scale).floor() as i32 - window.top,
+                )
+            };
+            let covered =
+                |x: i32, y: i32| composition.art.is_some_and(|art| art_covers(&art, x, y));
+            // Only cells whose whole neighbourhood lies on one side of the
+            // region's edge are compared: the desktop stretches a DPI-unaware
+            // window, so a cut edge bleeds into the neighbouring cells by one
+            // screen pixel, which is `scale` virtual pixels plus the mapping's
+            // own rounding.
+            let halo = scale.ceil() as i32 + 1;
+            let empty_above = |x: i32, y: i32| {
+                (-halo..=halo).all(|dy| {
+                    (-halo..=halo).all(|dx| {
+                        let (nx, ny) = (x + dx, y + dy);
+                        ny < bar_top && !covered(nx, ny)
+                    })
+                })
+            };
+            let solid_bar = |x: i32, y: i32| {
+                (-1..=1).all(|dy| {
+                    (-1..=1).all(|dx| {
+                        let (nx, ny) = (x + dx, y + dy);
+                        nx >= 0
+                            && nx < client.width()
+                            && ny >= bar_top
+                            && ny < client.height()
+                            && !is_corner_cell(
+                                nx as usize,
+                                ny as usize,
+                                client.width() as usize,
+                                client.height() as usize,
+                                dpi,
+                                bar_top,
+                            )
+                    })
+                })
+            };
+            let (mut stray, mut cat, mut cat_changed, mut bar, mut bar_changed) = (0, 0, 0, 0, 0);
+            let mut stray_cells: Vec<(i32, i32)> = Vec::new();
+            for y in 0..h {
+                for x in 0..w {
+                    let (cx, cy) = cell(x, y);
+                    let differs = shown[y * w + x] != hidden[y * w + x];
+                    if empty_above(cx, cy) {
+                        stray += usize::from(differs);
+                        if differs && stray_cells.len() < 8 {
+                            stray_cells.push((cx, cy));
+                        }
+                    } else if covered(cx, cy) && cy < bar_top {
+                        cat += 1;
+                        cat_changed += usize::from(differs);
+                    } else if solid_bar(cx, cy) {
+                        bar += 1;
+                        bar_changed += usize::from(differs);
+                    }
+                }
+            }
+            println!(
+                "real popup {name}: scale={scale:.2}, bar {bar_changed}/{bar} differs, \
+                 cat {cat_changed}/{cat} differs, {stray} stray pixels above the bar \
+                 (bar_top={bar_top}, cells={stray_cells:?})"
+            );
+            // The candidate bar is really on screen. Without it this session
+            // cannot show the window at all, so nothing below is evidence.
+            if bar_changed * 4 < bar {
                 skip_real_capture(&format!(
-                    "the layered frame never reached this desktop capture \
-                     (dpi={dpi}, bar_top={bar_top}, window={window:?}, client={client:?}, \
+                    "{name}: the candidate bar never reached this desktop capture \
+                     ({bar_changed} of {bar} bar pixels differ, dpi={dpi}, bar_top={bar_top}, \
+                      scale={scale}, window={window:?}, client={client:?}, \
                       visible={visible_before})"
                 ));
                 popup.destroy().unwrap();
                 return;
             }
-            let mut above = 0;
-            let mut changed = 0;
-            for y in 0..(bar_top as usize).min(h) {
-                for x in 0..w {
-                    let inside_art = (x as i32) >= art.left
-                        && (x as i32) < art.left + art.width
-                        && (y as i32) >= art.top
-                        && (y as i32) < art.top + art.height;
-                    if inside_art {
-                        continue;
-                    }
-                    above += 1;
-                    if shown[y * w + x] != hidden[y * w + x] {
-                        changed += 1;
-                    }
-                }
-            }
-            if above == 0 {
-                skip_real_capture("the popup reserves no rows above its candidate bar");
-                popup.destroy().unwrap();
-                return;
-            }
-            println!("real popup: {changed} of {above} pixels above the bar differ from the desktop");
-            assert!(
-                changed * 50 <= above,
-                "the popup painted {changed} of {above} pixels above its candidate bar"
+            // Above the bar every pixel the cat does not cover is cut away by
+            // the window region, so it must still be the bare desktop.
+            assert_eq!(
+                stray, 0,
+                "{name}: the popup changed {stray} pixels above its candidate bar that \
+                 the cat does not cover"
             );
+            if composition.art.is_some() && bar_top > 0 {
+                assert!(
+                    cat > 0 && cat_changed * 20 >= cat,
+                    "{name}: the cat never reached this desktop capture \
+                     ({cat_changed} of {cat} cat pixels differ)"
+                );
+            }
             popup.destroy().unwrap();
         }
 
+        /// Every skin, both themes and a narrow popup, captured from the real
+        /// desktop.
+        #[test]
+        fn real_window_shows_only_the_cat_above_the_candidate_bar() {
+            let two = ["你好", "您好"];
+            let wide = ["你好", "您好", "你们", "你"];
+            let narrow = ["一"];
+            for (name, skin, theme, words, page, page_count) in [
+                (
+                    "silver-light",
+                    Skin::SilverCat,
+                    Theme::Light,
+                    &two[..],
+                    0,
+                    1,
+                ),
+                ("silver-dark", Skin::SilverCat, Theme::Dark, &two[..], 0, 1),
+                (
+                    "waving-light",
+                    Skin::WavingCat,
+                    Theme::Light,
+                    &wide[..],
+                    0,
+                    1,
+                ),
+                ("waving-dark", Skin::WavingCat, Theme::Dark, &wide[..], 0, 1),
+                (
+                    "first-light-light",
+                    Skin::FirstLight,
+                    Theme::Light,
+                    &two[..],
+                    0,
+                    1,
+                ),
+                (
+                    "first-light-dark",
+                    Skin::FirstLight,
+                    Theme::Dark,
+                    &two[..],
+                    0,
+                    1,
+                ),
+                (
+                    "first-light-narrow",
+                    Skin::FirstLight,
+                    Theme::Light,
+                    &narrow[..],
+                    1,
+                    2,
+                ),
+                (
+                    "silver-narrow",
+                    Skin::SilverCat,
+                    Theme::Light,
+                    &narrow[..],
+                    1,
+                    2,
+                ),
+            ] {
+                capture_real_popup_case(name, skin, theme, words, page, page_count);
+            }
+        }
         /// A single one-character candidate is the narrowest popup the engine
         /// produces: both width gates (skin artwork at 100 logical pixels, page
         /// column at 240) sit above it. The window has to be sized to the very
@@ -4061,9 +4584,8 @@ mod windows_impl {
                             snapshot.page = page;
                             snapshot.page_count = page_count;
                             let label = format!("{name_zh}-{dpi}-p{page}-{}", words.len());
-                            let settled = PopupLayout::settled_with_skin(
-                                &snapshot, dpi, work, None, skin,
-                            );
+                            let settled =
+                                PopupLayout::settled_with_skin(&snapshot, dpi, work, None, skin);
                             // The settled size is what `show_at` hands to
                             // SetWindowPos; painting that client size must reach
                             // every one of the same decisions.
@@ -4117,8 +4639,7 @@ mod windows_impl {
                 for dpi in [96, 144, 192] {
                     let snapshot = narrow(1, 2);
                     let label = format!("{name_zh}-{dpi}");
-                    let settled =
-                        PopupLayout::settled_with_skin(&snapshot, dpi, work, None, skin);
+                    let settled = PopupLayout::settled_with_skin(&snapshot, dpi, work, None, skin);
                     assert!(
                         settled.size.width < scaled(100, dpi),
                         "{label}: this case is meant to sit below the width gate"
@@ -4150,7 +4671,7 @@ mod windows_impl {
                     popup.show_at(PopupRect::new(10, 10, 11, 30)).unwrap();
                     let dpi = popup.state.as_ref().unwrap().borrow().dpi;
                     let label = format!("narrow-{name_zh}-{theme_name}-{dpi}");
-                    let mut surface = FrameSurface::new(popup.hwnd);
+                    let surface = FrameSurface::new(popup.hwnd);
                     let composition = surface.paint(popup.hwnd);
                     let (w, h) = (
                         surface.client.right as usize,
@@ -4170,9 +4691,22 @@ mod windows_impl {
                         "{label}: artwork without a reserved rise"
                     );
                     let mut frame = surface.pixels();
-                    compose_frame(&mut frame, w, h, dpi, composition.bar_top, composition.art, None);
-                    assert_layered_frame(&label, &frame, w, h, dpi, composition);
-                    save_frame(&format!("narrow-{theme_name}-{dpi}-{name_zh}"), &frame, w, h);
+                    compose_frame(
+                        &mut frame,
+                        w,
+                        h,
+                        dpi,
+                        composition.bar_top,
+                        composition.art,
+                        None,
+                    );
+                    assert_composed_frame(&label, &frame, w, h, dpi, composition);
+                    save_frame(
+                        &format!("narrow-{theme_name}-{dpi}-{name_zh}"),
+                        &frame,
+                        w,
+                        h,
+                    );
                     let (first, button, bar_top) = {
                         let state = popup.state.as_ref().unwrap().borrow();
                         let frame = state.presented.as_ref().expect("presented frame");
@@ -4272,8 +4806,8 @@ mod windows_impl {
                             composition.art,
                             None,
                         );
-                        assert_layered_frame(&label, &frame, w, h, dpi, composition);
-                        save_frame(&format!("layered-{name}-{theme_name}-{dpi}"), &frame, w, h);
+                        assert_composed_frame(&label, &frame, w, h, dpi, composition);
+                        save_frame(&format!("composed-{name}-{theme_name}-{dpi}"), &frame, w, h);
                         if let Some(art) = composition.art.filter(|_| skin == Skin::SilverCat) {
                             let (_, palette) = Appearance { theme, skin }.resolve();
                             assert_silver_paws(
@@ -5207,42 +5741,37 @@ mod windows_impl {
                 crate::Candidate::new("你好", ""),
                 crate::Candidate::new("你", ""),
             ];
-            let mut previous_geometry: Option<PopupRect> = None;
             for fail in [false, true, false] {
                 snapshot.revision += 1;
                 popup.update_snapshot(&snapshot).unwrap();
-                FAIL_NEXT_PRESENT.with(|next| next.set(fail));
-                LAYERED_PRESENT.with(|presented| presented.set(None));
+                FAIL_NEXT_PAINT.with(|next| next.set(fail));
                 popup.show_at(PopupRect::new(32, 32, 34, 56)).unwrap();
-                assert!(!FAIL_NEXT_PRESENT.with(Cell::get));
-                assert!(popup.is_visible());
+                assert!(!FAIL_NEXT_PAINT.with(Cell::get));
                 use windows::Win32::UI::WindowsAndMessaging::{GWL_EXSTYLE, WS_EX_LAYERED};
-                assert_ne!(
+                assert_eq!(
                     unsafe { GetWindowLongPtrW(popup.hwnd, GWL_EXSTYLE) } as u32 & WS_EX_LAYERED.0,
                     0,
-                    "per-pixel alpha requires the layered window style"
+                    "the popup is an ordinary window, not a layered one"
                 );
                 if fail {
-                    // A frame that never reached the layered window authorizes
-                    // nothing, while the last submitted frame keeps its geometry.
-                    assert_eq!(LAYERED_PRESENT.with(Cell::get), Some(false));
+                    // A frame that could not be painted authorizes nothing and
+                    // does not stay on screen.
+                    assert!(
+                        !popup.is_visible(),
+                        "a first frame that was never painted must hide the popup"
+                    );
                     let state = popup.state.as_ref().unwrap().borrow();
                     assert!(
                         state.presented.is_none(),
-                        "a failed layered update must not authorize hits"
+                        "an unpainted frame must not authorize hits"
                     );
-                    assert_eq!(state.presented_geometry, previous_geometry);
                     drop(state);
                     assert_eq!(
                         popup_action_at(popup.hwnd, PopupPoint { x: 20, y: 20 }),
                         None
                     );
                 } else {
-                    assert_eq!(
-                        LAYERED_PRESENT.with(Cell::get),
-                        Some(true),
-                        "the layered update must submit the whole frame"
-                    );
+                    assert!(popup.is_visible());
                     let state = popup.state.as_ref().unwrap().borrow();
                     let frame = state
                         .presented
@@ -5251,7 +5780,6 @@ mod windows_impl {
                     assert_eq!(frame.snapshot, snapshot);
                     assert_eq!(frame.candidates.candidates.len(), 2);
                     let first = frame.candidates.candidates[0];
-                    previous_geometry = Some(frame.window);
                     drop(state);
                     assert!(matches!(
                         popup_action_at(
@@ -5279,26 +5807,28 @@ mod windows_impl {
                 crate::Candidate::new("你", ""),
             ];
             popup.update_snapshot(&snapshot).unwrap();
-            FAIL_NEXT_PRESENT.with(|next| next.set(true));
-            LAYERED_PRESENT.with(|presented| presented.set(None));
+            FAIL_NEXT_PAINT.with(|next| next.set(true));
             popup.show_at(PopupRect::new(32, 32, 34, 56)).unwrap();
-            assert!(!FAIL_NEXT_PRESENT.with(Cell::get));
-            assert_eq!(LAYERED_PRESENT.with(Cell::get), Some(false));
+            assert!(!FAIL_NEXT_PAINT.with(Cell::get));
             assert!(
                 !popup.is_visible(),
-                "a first frame that was never submitted must hide the popup"
+                "a first frame that was never painted must hide the popup"
             );
             let state = popup.state.as_ref().unwrap().borrow();
             assert!(state.presented.is_none());
-            assert!(state.presented_geometry.is_none());
             drop(state);
             assert!(!popup.has_rendered_candidates());
             popup.hide();
         }
 
+        /// The window's own shape. The system applies the region to drawing and
+        /// to pointer input alike, so the band beside the cat belongs to the
+        /// window underneath - which is what `WindowFromPoint`, the same lookup
+        /// the mouse routing uses, reports here.
         #[test]
-        fn native_hit_test_lets_the_cat_rise_click_through() {
-            use windows::Win32::UI::WindowsAndMessaging::{SendMessageW, WM_NCHITTEST};
+        fn native_window_region_is_the_bar_and_the_cat_silhouette() {
+            use windows::Win32::Graphics::Gdi::{GetWindowRgn, PtInRegion};
+            use windows::Win32::UI::WindowsAndMessaging::{WindowFromPoint, HWND_TOPMOST};
             let mut popup = CandidatePopupWindow::new().unwrap();
             let mut snapshot = long_snapshot();
             snapshot.page = 0;
@@ -5309,33 +5839,266 @@ mod windows_impl {
             popup.update_snapshot(&snapshot).unwrap();
             popup.set_appearance(Theme::Light, Skin::SilverCat).unwrap();
             popup.show_at(PopupRect::new(32, 32, 34, 56)).unwrap();
-            let bar_top = {
+            // SAFETY: this is the test's own live popup; raising it makes the
+            // pointer lookup below attribute the window to this popup alone.
+            unsafe {
+                let _ = SetWindowPos(
+                    popup.hwnd,
+                    HWND_TOPMOST,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+                let _ = InvalidateRect(popup.hwnd, None, TRUE);
+                let _ = windows::Win32::Graphics::Gdi::UpdateWindow(popup.hwnd);
+            }
+            pump_popup_messages();
+            let (dpi, client) = {
                 let state = popup.state.as_ref().unwrap().borrow();
                 let frame = state.presented.as_ref().expect("first frame");
-                assert!(frame.bar_top > 0, "the silver cat raises the candidate bar");
-                frame.bar_top
+                (state.dpi, frame.client)
             };
+            let (width, height) = (client.width(), client.height());
+            let layout = PopupLayout::new_with_skin(
+                &snapshot,
+                dpi,
+                PopupSize::new(width, height),
+                None,
+                Skin::SilverCat,
+            );
+            let composition = layout_composition(Skin::SilverCat, dpi, &layout);
+            assert!(
+                composition.bar_top > 0,
+                "the silver cat raises the candidate bar"
+            );
+            let art = composition.art.expect("the silver cat artwork");
+            // The live HWND carries exactly the region this frame computes.
+            // SAFETY: the copy is a scratch region created and released here.
+            let copy = unsafe { CreateRectRgn(0, 0, 0, 0) };
+            assert_ne!(
+                unsafe { GetWindowRgn(popup.hwnd, copy) },
+                RGN_ERROR,
+                "the popup has no window region"
+            );
+            let rows = region_rows(copy, width, height);
+            let built = build_frame_region(width, height, composition).expect("frame region");
+            let expected = region_rows(built, width, height);
+            // The installed copy still answers point queries below.
+            for y in 0..composition.bar_top {
+                for x in 0..width {
+                    assert_eq!(
+                        unsafe { PtInRegion(copy, x, y) }.as_bool(),
+                        art_covers(&art, x, y),
+                        "the window region and the artwork disagree at {x},{y}"
+                    );
+                }
+            }
+            let _ = unsafe { DeleteObject(HGDIOBJ::from(copy)) };
+            let _ = unsafe { DeleteObject(HGDIOBJ::from(built)) };
+            assert_eq!(rows, expected, "the window region is not the frame's");
+            assert_region_shape(
+                &format!("native-silver-{dpi}"),
+                &rows,
+                width,
+                height,
+                composition,
+            );
             let mut window = RECT::default();
+            // SAFETY: live window and writable rectangle.
             unsafe {
                 windows::Win32::UI::WindowsAndMessaging::GetWindowRect(popup.hwnd, &mut window)
             }
             .unwrap();
-            let hit = |client_y: i32| unsafe {
-                let point = LPARAM(
-                    (((window.top + client_y) as u32) << 16 | (window.left + 10) as u32) as isize,
-                );
-                SendMessageW(popup.hwnd, WM_NCHITTEST, WPARAM(0), point).0
+            let above = |covered: bool| {
+                (0..composition.bar_top)
+                    .flat_map(move |y| (0..width).map(move |x| (x, y)))
+                    .find(move |(x, y)| art_covers(&art, *x, *y) == covered)
+                    .expect("a pixel above the bar")
             };
-            // Artwork above the bar lets the click fall through to the host;
-            // the candidate bar keeps every pointer target it had.
-            assert_eq!(hit(0), HTTRANSPARENT as isize);
-            assert_eq!(hit(bar_top - 1), HTTRANSPARENT as isize);
-            assert_eq!(hit(bar_top), HTCLIENT as isize);
-            assert_eq!(hit(bar_top + 4), HTCLIENT as isize);
-            // Without a submitted frame nothing is hit-testable at all.
-            popup.state.as_ref().unwrap().borrow_mut().presented = None;
-            assert_eq!(hit(bar_top + 4), HTTRANSPARENT as isize);
+            let bar = (width / 2, composition.bar_top + 2);
+            for (point, ours) in [(above(false), false), (above(true), true), (bar, true)] {
+                let screen = POINT {
+                    x: window.left + point.0,
+                    y: window.top + point.1,
+                };
+                // SAFETY: a plain point lookup against this live window.
+                assert_eq!(
+                    unsafe { WindowFromPoint(screen) } == popup.hwnd,
+                    ours,
+                    "WindowFromPoint at client {point:?}"
+                );
+            }
             popup.hide();
+        }
+
+        /// Skin, page and size changes all re-shape the window: a page flip
+        /// widens the bar, a skin without a cat drops the artwork rows, and a
+        /// narrow popup keeps no rise at all.
+        #[test]
+        fn native_window_region_follows_skin_page_and_narrow_size() {
+            use windows::Win32::Graphics::Gdi::GetWindowRgn;
+            let mut popup = CandidatePopupWindow::new().unwrap();
+            let mut snapshot = long_snapshot();
+            snapshot.candidates = vec![
+                crate::Candidate::new("你好", ""),
+                crate::Candidate::new("您", ""),
+            ];
+            snapshot.page = 0;
+            snapshot.page_count = 2;
+            popup.update_snapshot(&snapshot).unwrap();
+            popup.set_appearance(Theme::Light, Skin::SilverCat).unwrap();
+            popup.show_at(PopupRect::new(32, 32, 34, 56)).unwrap();
+            let region_of = |popup: &CandidatePopupWindow, label: &str| {
+                let (snapshot, dpi, width, height, skin) = {
+                    let state = popup.state.as_ref().unwrap().borrow();
+                    let frame = state.presented.as_ref().expect("painted frame");
+                    (
+                        frame.snapshot.clone(),
+                        frame.dpi,
+                        frame.client.width(),
+                        frame.client.height(),
+                        state.appearance.skin,
+                    )
+                };
+                let layout = PopupLayout::new_with_skin(
+                    &snapshot,
+                    dpi,
+                    PopupSize::new(width, height),
+                    None,
+                    skin,
+                );
+                let composition = layout_composition(skin, dpi, &layout);
+                let copy = unsafe { CreateRectRgn(0, 0, 0, 0) };
+                assert_ne!(
+                    unsafe { GetWindowRgn(popup.hwnd, copy) },
+                    RGN_ERROR,
+                    "{label}: the popup has no window region"
+                );
+                let rows = region_rows(copy, width, height);
+                let _ = unsafe { DeleteObject(HGDIOBJ::from(copy)) };
+                let built = build_frame_region(width, height, composition).expect("frame region");
+                let expected = region_rows(built, width, height);
+                let _ = unsafe { DeleteObject(HGDIOBJ::from(built)) };
+                assert_eq!(rows, expected, "{label}: stale window region");
+                assert_region_shape(label, &rows, width, height, composition);
+                composition
+            };
+            let first = region_of(&popup, "silver-page-0");
+            assert!(first.bar_top > 0, "the silver cat raises the bar");
+            assert!(first.art.is_some());
+            // Flipping the page changes the candidates, so the bar is re-shaped.
+            snapshot.page = 1;
+            snapshot.candidates = vec![
+                crate::Candidate::new("你好啦吗的呢", ""),
+                crate::Candidate::new("你好啦吗的呢", ""),
+            ];
+            snapshot.revision += 1;
+            popup.update(&snapshot).unwrap();
+            let flipped = region_of(&popup, "silver-page-1");
+            assert!(flipped.art.is_some(), "the page flip keeps the cat");
+            // A skin without artwork keeps only the bar's rounded rectangle.
+            popup.set_appearance(Theme::Dark, Skin::FirstLight).unwrap();
+            // SAFETY: paints the new appearance and its region right away.
+            unsafe {
+                let _ = windows::Win32::Graphics::Gdi::UpdateWindow(popup.hwnd);
+            }
+            let plain = region_of(&popup, "first-light");
+            assert_eq!(plain.bar_top, 0, "a skin without a cat reserves no rise");
+            assert!(plain.art.is_none());
+            // The narrowest candidate sits below the artwork's width gate.
+            snapshot.candidates = vec![crate::Candidate::new("一", "")];
+            snapshot.highlighted = Some(0);
+            snapshot.revision += 1;
+            popup.set_appearance(Theme::Light, Skin::SilverCat).unwrap();
+            popup.update(&snapshot).unwrap();
+            let narrow = region_of(&popup, "narrow-silver");
+            assert_eq!(
+                narrow.bar_top, 0,
+                "a narrow popup must not reserve artwork rows"
+            );
+            assert!(narrow.art.is_none());
+            popup.hide();
+        }
+
+        /// Region generation across every skin, DPI and page: above the bar the
+        /// region is the cat's visible pixels and nothing else, and the bar is
+        /// one rounded rectangle.
+        #[test]
+        fn region_shape_covers_the_bar_and_only_the_cat_above_it() {
+            let work = PopupSize::new(2048, 1152);
+            let word_sets: Vec<Vec<&str>> = vec![
+                vec!["你好", "您好"],
+                vec!["一"],
+                vec!["你好", "您好", "你们", "你", "拟", "泥", "呢"],
+            ];
+            for (skin, name_zh) in Skin::CHOICES {
+                for dpi in [96, 144, 192] {
+                    for words in &word_sets {
+                        for (page, page_count) in [(0usize, 1usize), (1, 2)] {
+                            let mut snapshot = long_snapshot();
+                            snapshot.candidates = words
+                                .iter()
+                                .map(|word| crate::engine::Candidate::new(*word, ""))
+                                .collect();
+                            snapshot.highlighted = Some(0);
+                            snapshot.page = page;
+                            snapshot.page_count = page_count;
+                            let label = format!("{name_zh}-{dpi}-p{page}-{}", words.len());
+                            let layout =
+                                PopupLayout::settled_with_skin(&snapshot, dpi, work, None, skin);
+                            let (width, height) = (layout.size.width, layout.size.height);
+                            let composition = layout_composition(skin, dpi, &layout);
+                            assert_eq!(
+                                composition.bar_top, layout.cat_rise,
+                                "{label}: bar top differs from the layout"
+                            );
+                            let region =
+                                build_frame_region(width, height, composition).expect("region");
+                            let rows = region_rows(region, width, height);
+                            let _ = unsafe { DeleteObject(HGDIOBJ::from(region)) };
+                            assert_region_shape(&label, &rows, width, height, composition);
+                            // Above the bar every region pixel is a visible cat
+                            // pixel, and the round rect above it is not the bar.
+                            for y in 0..composition.bar_top {
+                                for x in 0..width {
+                                    let inside =
+                                        rows[y as usize].iter().any(|(l, r)| (*l..*r).contains(&x));
+                                    let covered =
+                                        composition.art.is_some_and(|art| art_covers(&art, x, y));
+                                    assert_eq!(
+                                        inside, covered,
+                                        "{label}: region and artwork disagree at {x},{y}"
+                                    );
+                                }
+                            }
+                            let cat = matches!(skin, Skin::WavingCat | Skin::SilverCat)
+                                && composition.bar_top > 0;
+                            if cat {
+                                assert!(
+                                    rows.iter()
+                                        .take(composition.bar_top as usize)
+                                        .any(|row| !row.is_empty()),
+                                    "{label}: no cat pixels above the bar"
+                                );
+                            } else {
+                                assert!(
+                                    rows.iter()
+                                        .take(composition.bar_top as usize)
+                                        .all(Vec::is_empty),
+                                    "{label}: artwork above a bar that reserves no rise"
+                                );
+                                assert_eq!(
+                                    composition.art.is_none(),
+                                    composition.bar_top == 0,
+                                    "{label}: artwork and bar top disagree"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
         }
 
         #[test]

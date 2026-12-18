@@ -721,9 +721,10 @@ fn alpha_bounds(bytes: &[u8], width: usize, height: usize) -> (usize, usize, usi
     (rows[0], *rows.last().unwrap(), cols[0], *cols.last().unwrap())
 }
 
-/// The skin artwork is submitted to a layered window as per-pixel alpha, so each
-/// asset has to keep the alpha convention the compositor applies to it: a mixed
-/// up convention darkens every soft edge of the visible cat.
+/// The popup paints its skin artwork straight onto its own device context and
+/// its window region keeps the pixels that end up on screen, so each asset has
+/// to keep the alpha convention that painter assumes: a mixed up convention
+/// darkens every soft edge of the visible cat.
 #[test]
 fn cat_artwork_alpha_conventions_match_their_assets() {
     // 银绒花影: straight alpha, 192x112, visible pixels reach every edge so the
