@@ -112,20 +112,20 @@ mod windows_impl {
 
     const WAVING_CAT_BGRA: &[u8] = include_bytes!("../../assets/waving-cat.bgra");
     const SILVER_CAT_BGRA: &[u8] = include_bytes!("../../assets/silver-cat.bgra");
-    /// Source pixel size of each embedded artwork. The waving cat keeps its
-    /// original 192x160; the silver cat is rendered from its vector original at
-    /// twice the logical artwork it is drawn as, 384x192 for 192x96 logical.
-    const WAVING_CAT_ART_SIZE: (i32, i32) = (192, 160);
+    /// Source pixel size of each embedded artwork. The waving cat's original
+    /// 192x160 bitmap keeps every painted pixel; its two empty bottom rows are
+    /// trimmed, so it is stored as 192x158 and its paw band reaches the
+    /// asset's bottom edge. The silver cat is rendered from its vector original
+    /// at twice the logical artwork it is drawn as, 384x192 for 192x96 logical.
+    const WAVING_CAT_ART_SIZE: (i32, i32) = (192, 158);
     const SILVER_CAT_ART_SIZE: (i32, i32) = (384, 192);
-    /// Row of the silver cat asset where the cat's body bottom edge sits. The
-    /// rows below it are the paw band that presses into the candidate bar, so
-    /// the body edge itself lands on the bar's top edge.
+    /// Row of each cat asset where the cat's body bottom edge sits. The rows
+    /// below it are the paw band that presses into the candidate bar, so the
+    /// body edge itself lands on the bar's top edge. The waving cat's band is
+    /// the 14 rows 144..157 of its cropped asset, the silver cat's the 12 rows
+    /// 180..191.
+    const WAVING_CAT_BODY_BOTTOM: i32 = 144;
     const SILVER_CAT_BODY_BOTTOM: i32 = 180;
-    /// Logical pixels the silver cat's paws reach into the candidate bar when
-    /// the artwork is drawn above the standard 60 logical pixel rise, which is
-    /// the band the asset geometry below reproduces. The overlapped rows stay
-    /// inside the 8 logical pixel top inset and can never reach candidate text.
-    const CAT_PAW_OVERLAP: i32 = 4;
     /// Artwork coverage at which a pixel joins the window region. The region is
     /// a one bit mask, so a faint alpha edge would otherwise be cut off or shown
     /// as an opaque smudge; half coverage keeps the cat's shape and drops the
@@ -3262,11 +3262,10 @@ mod windows_impl {
 
     /// Places the skin artwork above the candidate bar. Both cats scale by
     /// their own asset aspect, and a popup too narrow for the full artwork
-    /// shrinks it in both directions instead of squashing it. The silver cat's
-    /// asset carries its paw band below the body bottom edge, so the artwork is
-    /// placed with that edge exactly on the bar's top edge and only the paw
-    /// band reaches into the bar; the waving cat keeps its own bottom edge on
-    /// the bar.
+    /// shrinks it in both directions instead of squashing it. Both assets carry
+    /// their paw band below the body bottom edge (`*_CAT_BODY_BOTTOM`), so the
+    /// artwork is placed with that edge exactly on the bar's top edge and only
+    /// the paw band reaches into the bar.
     fn cat_art(skin: Skin, dpi: u32, layout: &PopupLayout) -> Option<CatArt> {
         if layout.cat_rise <= 0 || !matches!(skin, Skin::WavingCat | Skin::SilverCat) {
             return None;
@@ -3277,7 +3276,7 @@ mod windows_impl {
             Skin::WavingCat => (
                 WAVING_CAT_BGRA,
                 WAVING_CAT_ART_SIZE,
-                WAVING_CAT_ART_SIZE.1,
+                WAVING_CAT_BODY_BOTTOM,
                 true,
             ),
             Skin::SilverCat => (
@@ -3288,10 +3287,12 @@ mod windows_impl {
             ),
             _ => return None,
         };
-        // The standard rise reproduces the documented `CAT_PAW_OVERLAP` band.
+        // The standard rise reproduces the documented paw band: 6 logical
+        // pixels for the waving cat's 14/144 band, 4 for the silver cat's
+        // 12/180 band. Both stay inside the 8 logical pixel top inset.
         debug_assert_eq!(
-            silver_paw_overlap(scaled(60, dpi)),
-            scaled(CAT_PAW_OVERLAP, dpi)
+            paw_overlap(source_height, body_bottom, scaled(60, dpi)),
+            scaled(if skin == Skin::WavingCat { 6 } else { 4 }, dpi)
         );
         if source.len() != (source_width * source_height * 4) as usize {
             return None;
@@ -3306,7 +3307,7 @@ mod windows_impl {
         // aspect ratio, which narrows that band in proportion.
         let paw_rows = source_height - body_bottom;
         let overlap = if paw_rows > 0 {
-            silver_paw_overlap(layout.cat_rise)
+            paw_overlap(source_height, body_bottom, layout.cat_rise)
         } else {
             0
         };
@@ -3336,17 +3337,19 @@ mod windows_impl {
         })
     }
 
-    /// Rows the silver cat's paw band reaches into the candidate bar. The asset
-    /// keeps the body bottom edge at row `SILVER_CAT_BODY_BOTTOM` and the paw
-    /// band below it, so the band is the same fraction of the artwork however
-    /// tall the rise is: scaling it onto the bar keeps the body's bottom edge
-    /// on the bar's top edge at any DPI and any rise.
-    fn silver_paw_overlap(cat_rise: i32) -> i32 {
-        if cat_rise <= 0 {
+    /// Rows a cat's paw band reaches into the candidate bar. Each asset keeps
+    /// its body bottom edge at row `body_bottom` and the paw band below it out
+    /// of `source_height` rows, so the band is the same fraction of the
+    /// artwork however tall the rise is: scaling it onto the bar keeps the
+    /// body's bottom edge on the bar's top edge at any DPI and any rise. At
+    /// every rise the popup reserves (≤ 60 logical pixels) the band stays
+    /// inside the 8 logical pixel top inset and never reaches candidate text.
+    fn paw_overlap(source_height: i32, body_bottom: i32, cat_rise: i32) -> i32 {
+        if cat_rise <= 0 || body_bottom <= 0 || body_bottom >= source_height {
             return 0;
         }
-        let paw_rows = SILVER_CAT_ART_SIZE.1 - SILVER_CAT_BODY_BOTTOM;
-        ((cat_rise * paw_rows + SILVER_CAT_BODY_BOTTOM / 2) / SILVER_CAT_BODY_BOTTOM).max(1)
+        let paw_rows = source_height - body_bottom;
+        ((cat_rise * paw_rows + body_bottom / 2) / body_bottom).max(1)
     }
 
     /// Backdrop of the settings preview control: the dialog's white content
@@ -4160,20 +4163,40 @@ mod windows_impl {
             }
         }
 
-        /// The silver cat's visible paws rest on the bar's top edge and stop
-        /// short of the 8 logical pixel text inset.
-        fn assert_silver_paws(
+        /// Asset geometry of a cat skin: source size plus the row of the
+        /// asset's body bottom edge, with the paw band below it.
+        fn cat_asset_geometry(skin: Skin) -> (i32, i32, i32) {
+            match skin {
+                Skin::WavingCat => (
+                    WAVING_CAT_ART_SIZE.0,
+                    WAVING_CAT_ART_SIZE.1,
+                    WAVING_CAT_BODY_BOTTOM,
+                ),
+                Skin::SilverCat => (
+                    SILVER_CAT_ART_SIZE.0,
+                    SILVER_CAT_ART_SIZE.1,
+                    SILVER_CAT_BODY_BOTTOM,
+                ),
+                _ => unreachable!("{skin:?} carries no cat artwork"),
+            }
+        }
+
+        /// A cat's visible paws rest on the bar's top edge and stop short of
+        /// the 8 logical pixel text inset.
+        fn assert_cat_paws(
             label: &str,
             frame: &[u32],
             w: usize,
             h: usize,
             dpi: u32,
+            skin: Skin,
             composition: FrameComposition,
             art: CatArt,
             background: u32,
         ) {
             let columns = art.left.max(0)..(art.left + art.width).min(w as i32);
-            let overlap = scaled(CAT_PAW_OVERLAP, dpi);
+            let (_, source_height, body_bottom) = cat_asset_geometry(skin);
+            let overlap = paw_overlap(source_height, body_bottom, composition.bar_top);
             let inset = scaled(8, dpi);
             let mut paws = 0;
             for y in composition.bar_top..(composition.bar_top + overlap).min(h as i32) {
@@ -4185,7 +4208,7 @@ mod windows_impl {
             }
             assert!(
                 paws > 0,
-                "{label}: the silver cat's paws must cover the bar's top edge"
+                "{label}: the {skin:?} cat's paws must cover the bar's top edge"
             );
             for y in (composition.bar_top + overlap)..(composition.bar_top + inset).min(h as i32) {
                 for x in columns.clone() {
@@ -4738,6 +4761,14 @@ mod windows_impl {
                     1,
                     2,
                 ),
+                (
+                    "waving-narrow",
+                    Skin::WavingCat,
+                    Theme::Light,
+                    &narrow[..],
+                    1,
+                    2,
+                ),
             ] {
                 capture_real_popup_case(name, skin, theme, words, page, page_count);
             }
@@ -5004,14 +5035,17 @@ mod windows_impl {
                         );
                         assert_composed_frame(&label, &frame, w, h, dpi, composition);
                         save_frame(&format!("composed-{name}-{theme_name}-{dpi}"), &frame, w, h);
-                        if let Some(art) = composition.art.filter(|_| skin == Skin::SilverCat) {
+                        if let Some(art) = composition.art.filter(|_| {
+                            matches!(skin, Skin::WavingCat | Skin::SilverCat)
+                        }) {
                             let (_, palette) = Appearance { theme, skin }.resolve();
-                            assert_silver_paws(
+                            assert_cat_paws(
                                 &label,
                                 &frame,
                                 w,
                                 h,
                                 dpi,
+                                skin,
                                 composition,
                                 art,
                                 palette.background.swap_bytes() >> 8,
@@ -6297,6 +6331,32 @@ mod windows_impl {
             }
         }
 
+        /// Both paw bands scale with the rise: the waving cat's 14/144 band
+        /// and the silver cat's 12/180 band put the body bottom edge on the
+        /// bar top at every DPI and keep the overlap inside the 8 logical
+        /// pixel top text inset.
+        #[test]
+        fn cat_paw_overlap_scales_with_the_rise_inside_the_text_inset() {
+            let waving = (WAVING_CAT_ART_SIZE.1, WAVING_CAT_BODY_BOTTOM, [6, 9, 12]);
+            let silver = (SILVER_CAT_ART_SIZE.1, SILVER_CAT_BODY_BOTTOM, [4, 6, 8]);
+            for (source_height, body_bottom, expected) in [waving, silver] {
+                for (dpi, expected) in [96u32, 144, 192].into_iter().zip(expected) {
+                    let rise = scaled(60, dpi);
+                    let overlap = paw_overlap(source_height, body_bottom, rise);
+                    assert_eq!(overlap, expected, "dpi {dpi}: paw overlap");
+                    assert!(
+                        overlap < scaled(8, dpi),
+                        "dpi {dpi}: the paw overlap reached the text inset"
+                    );
+                }
+                assert_eq!(
+                    paw_overlap(source_height, body_bottom, 0),
+                    0,
+                    "no rise reserves no paw band"
+                );
+            }
+        }
+
         /// A popup narrower than the artwork shrinks the cat with its aspect
         /// ratio instead of squashing it: the drawn artwork keeps the asset's
         /// proportions, the body bottom edge still lands on the bar's top edge
@@ -6307,18 +6367,7 @@ mod windows_impl {
                 if !matches!(skin, Skin::WavingCat | Skin::SilverCat) {
                     continue;
                 }
-                let (source_width, source_height, body_bottom) = match skin {
-                    Skin::SilverCat => (
-                        SILVER_CAT_ART_SIZE.0,
-                        SILVER_CAT_ART_SIZE.1,
-                        SILVER_CAT_BODY_BOTTOM,
-                    ),
-                    _ => (
-                        WAVING_CAT_ART_SIZE.0,
-                        WAVING_CAT_ART_SIZE.1,
-                        WAVING_CAT_ART_SIZE.1,
-                    ),
-                };
+                let (source_width, source_height, body_bottom) = cat_asset_geometry(skin);
                 for dpi in [96, 144, 192] {
                     // Logical content widths from just above the artwork's own
                     // width gate up to a popup that holds the whole cat.
@@ -6377,8 +6426,10 @@ mod windows_impl {
                             "{label}: the body bottom edge left the bar top"
                         );
                         let inside = art.top + art.height - (art.top + body_row);
+                        let overlap =
+                            paw_overlap(source_height, body_bottom, layout.cat_rise);
                         assert!(
-                            (0..=scaled(CAT_PAW_OVERLAP, dpi)).contains(&inside),
+                            (0..=overlap).contains(&inside),
                             "{label}: {inside} artwork rows reach into the bar"
                         );
                         assert!(
@@ -6387,12 +6438,7 @@ mod windows_impl {
                         );
                         // Full height only while the viewport can hold the full
                         // width; otherwise both directions shrink.
-                        let expected_height = layout.cat_rise
-                            + if skin == Skin::SilverCat {
-                                silver_paw_overlap(layout.cat_rise)
-                            } else {
-                                0
-                            };
+                        let expected_height = layout.cat_rise + overlap;
                         let full_width = (expected_height * source_width / source_height).max(1);
                         if full_width <= available {
                             assert_eq!(

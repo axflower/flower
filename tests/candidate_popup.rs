@@ -712,7 +712,14 @@ const SILVER_CAT_HEIGHT: usize = 192;
 const SILVER_CAT_BODY_BOTTOM: usize = 180;
 const WAVING_CAT_BGRA: &[u8] = include_bytes!("../assets/waving-cat.bgra");
 const WAVING_CAT_WIDTH: usize = 192;
-const WAVING_CAT_HEIGHT: usize = 160;
+/// The original 192x160 bitmap with its two empty bottom rows (158, 159)
+/// trimmed, so the paw band below `WAVING_CAT_BODY_BOTTOM` reaches the
+/// asset's bottom edge and presses into the candidate bar.
+const WAVING_CAT_HEIGHT: usize = 158;
+/// Row of the waving cat asset where the cat's body bottom edge sits; the 14
+/// rows below it are the paw band that presses into the candidate bar, so the
+/// body edge itself lands on the bar's top edge.
+const WAVING_CAT_BODY_BOTTOM: usize = 144;
 
 fn alpha_bounds(bytes: &[u8], width: usize, height: usize) -> (usize, usize, usize, usize) {
     let alpha = |x: usize, y: usize| bytes[(y * width + x) * 4 + 3];
@@ -805,7 +812,9 @@ fn cat_artwork_alpha_conventions_match_their_assets() {
         );
     }
 
-    // 蓝眸小憩: premultiplied alpha, 192x160, unchanged artwork.
+    // 蓝眸小憩: premultiplied alpha, 192x158 (the two empty bottom rows of
+    // the 192x160 original are trimmed), the paw band reaches the bottom edge
+    // so the paws rest on the candidate bar instead of floating above it.
     assert_eq!(WAVING_CAT_BGRA.len(), WAVING_CAT_WIDTH * WAVING_CAT_HEIGHT * 4);
     let mut waving_transparent = 0;
     for pixel in WAVING_CAT_BGRA.chunks_exact(4) {
@@ -824,8 +833,46 @@ fn cat_artwork_alpha_conventions_match_their_assets() {
     assert!(waving_transparent > 0);
     let (top, bottom, left, right) =
         alpha_bounds(WAVING_CAT_BGRA, WAVING_CAT_WIDTH, WAVING_CAT_HEIGHT);
+    assert_eq!(
+        bottom,
+        WAVING_CAT_HEIGHT - 1,
+        "the waving cat's paw band must reach the artwork's bottom edge"
+    );
     assert!(
-        top >= 2 && bottom <= WAVING_CAT_HEIGHT - 3 && left >= 14 && right <= WAVING_CAT_WIDTH - 4,
-        "the waving cat keeps its own margins, so its placement must not change"
+        top >= 2 && left >= 14 && right <= WAVING_CAT_WIDTH - 4,
+        "the waving cat keeps its own margins"
+    );
+    // The body bottom edge sits at WAVING_CAT_BODY_BOTTOM: the 14 rows below
+    // it carry the paw band only, and the last row still holds the soft
+    // fringe of the paws (kept, so the trim never cuts painted pixels).
+    let visible = |y: usize| {
+        (0..WAVING_CAT_WIDTH)
+            .filter(|x| WAVING_CAT_BGRA[(y * WAVING_CAT_WIDTH + x) * 4 + 3] >= 128)
+            .count()
+    };
+    let body = visible(WAVING_CAT_BODY_BOTTOM - 1);
+    assert!(
+        body > WAVING_CAT_WIDTH / 2,
+        "the row above the body bottom edge must be the body"
+    );
+    for y in WAVING_CAT_BODY_BOTTOM..WAVING_CAT_HEIGHT {
+        let paws = visible(y);
+        assert!(
+            paws < body,
+            "row {y} below the body bottom edge is still as wide as the body"
+        );
+        if y + 1 < WAVING_CAT_HEIGHT {
+            assert!(
+                paws > 0,
+                "the paw band must carry visible paws down to the last row at {y}"
+            );
+        }
+    }
+    let fringe = (0..WAVING_CAT_WIDTH)
+        .filter(|x| WAVING_CAT_BGRA[((WAVING_CAT_HEIGHT - 1) * WAVING_CAT_WIDTH + x) * 4 + 3] > 0)
+        .count();
+    assert!(
+        fringe > 0,
+        "the last row must keep the paw band's soft fringe, not be trimmed as empty"
     );
 }

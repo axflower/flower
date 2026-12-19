@@ -85,25 +85,50 @@ if ((Get-WinLanguageBarOption).IsLegacySwitchingMode -or (Get-WinDefaultInputMet
     Ok(())
 }
 
+// Update source: the project's own GitCode (AtomGit) release page, read
+// anonymously. Only names and URLs inside this repository are trusted; every
+// download address is rebuilt locally from the tag and the expected file name.
+const RELEASES: &str = "https://api.gitcode.com/api/v5/repos/axflower/flower/releases";
+const DOWNLOADS: &str = "https://gitcode.com/axflower/flower/releases/download";
+const RELEASES_PER_PAGE: usize = 100;
+const MAX_RELEASE_PAGES: usize = 3;
+const MAX_METADATA: u64 = 2 * 1024 * 1024;
+const MAX_CHECKSUM: u64 = 4096;
+const MAX_INSTALLER: u64 = 512 * 1024 * 1024;
+
 #[derive(Deserialize)]
 struct Release {
+    #[serde(default)]
     tag_name: String,
+    #[serde(default)]
     draft: bool,
+    #[serde(default)]
     prerelease: bool,
+    #[serde(default)]
     assets: Vec<Asset>,
 }
-#[derive(Deserialize)]
+/// Release attachments. GitCode publishes uploaded files as `type: "attach"`
+/// with just a name and a download address, so every other field is optional
+/// and only used when the service happens to send it.
+#[derive(Deserialize, Clone)]
 struct Asset {
-    id: u64,
+    #[serde(default)]
     name: String,
-    size: u64,
-    digest: Option<String>,
-    state: String,
+    #[serde(default)]
+    size: Option<u64>,
+    #[serde(default, rename = "type")]
+    kind: Option<String>,
+    #[serde(default, rename = "browser_download_url")]
+    url: Option<String>,
+    #[serde(default, alias = "digest", alias = "checksum")]
+    sha256: Option<String>,
 }
 struct Update {
+    tag: String,
     version: String,
-    asset: Asset,
-    sha: String,
+    installer: Asset,
+    checksum: Asset,
+    sha: Option<String>,
 }
 fn version(s: &str) -> Option<[u32; 3]> {
     let mut fields = s.split('.');
@@ -117,47 +142,121 @@ fn version(s: &str) -> Option<[u32; 3]> {
     }
     fields.next().is_none().then_some(v)
 }
-fn select(r: Release, installed: &str) -> Result<Option<Update>, String> {
+fn asset_url(tag: &str, name: &str) -> String {
+    format!("{DOWNLOADS}/{tag}/{name}")
+}
+fn sha256_text(raw: &str) -> Option<String> {
+    let hex = raw.strip_prefix("sha256:").unwrap_or(raw);
+    (hex.len() == 64 && hex.bytes().all(|c| c.is_ascii_hexdigit()))
+        .then(|| hex.to_ascii_lowercase())
+}
+/// Parses the `<64 hex>  <file name>` sidecar that ships next to the installer.
+/// The name has to be the installer itself, otherwise the hash describes some
+/// other download.
+fn parse_checksum(text: &str, installer: &str) -> Option<String> {
+    let mut fields = text.split_whitespace();
+    let hash = fields.next()?;
+    let name = fields.next()?;
+    if fields.next().is_some() || name.strip_prefix('*').unwrap_or(name) != installer {
+        return None;
+    }
+    sha256_text(hash)
+}
+/// Picks the highest stable `vX.Y.Z` release that is newer than `installed`.
+/// Drafts, pre-releases and tags that are not a plain version are skipped
+/// instead of failing the whole check, because a stray tag must not block an
+/// update to a proper release.
+fn select(
+    releases: impl IntoIterator<Item = Release>,
+    installed: &str,
+) -> Result<Option<Update>, String> {
     let bad = "发布信息无效，已停止更新。";
-    let tag = r.tag_name.strip_prefix('v').ok_or(bad)?;
-    if r.draft || r.prerelease {
-        return Err(bad.into());
+    let installed = version(installed).ok_or("无法确认当前版本。")?;
+    let mut newest: Option<([u32; 3], Release)> = None;
+    for release in releases {
+        if release.draft || release.prerelease {
+            continue;
+        }
+        let Some(parsed) = release.tag_name.strip_prefix('v').and_then(version) else {
+            continue;
+        };
+        if parsed <= installed || newest.as_ref().is_some_and(|(v, _)| *v >= parsed) {
+            continue;
+        }
+        newest = Some((parsed, release));
     }
-    if version(tag).ok_or(bad)? <= version(installed).ok_or(bad)? {
+    let Some((_, release)) = newest else {
         return Ok(None);
+    };
+    let tag = release.tag_name;
+    let version = tag.strip_prefix('v').ok_or(bad)?.to_owned();
+    let name = format!("flower-{version}-windows-x64-setup.exe");
+    let checksum_name = format!("{name}.sha256");
+    let (mut installer, mut checksum) = (None, None);
+    for asset in release.assets {
+        // Generated source archives are typed `source` and are never an
+        // installer, whatever they are called.
+        if asset
+            .kind
+            .as_deref()
+            .is_some_and(|kind| !kind.eq_ignore_ascii_case("attach"))
+        {
+            continue;
+        }
+        if asset.name == name {
+            if installer.replace(asset).is_some() {
+                return Err(bad.into());
+            }
+        } else if asset.name == checksum_name {
+            if checksum.replace(asset).is_some() {
+                return Err(bad.into());
+            }
+        }
     }
-    let name = format!("flower-{tag}-windows-x64-setup.exe");
-    let mut matches = r.assets.into_iter().filter(|a| a.name == name);
-    let asset = matches.next().ok_or("新版本暂未提供 Windows 安装包。")?;
-    let sha = asset
-        .digest
+    let installer: Asset = installer.ok_or("新版本暂未提供 Windows 安装包。")?;
+    let checksum: Asset = checksum.ok_or("新版本缺少安装包校验文件，已停止更新。")?;
+    let suffix = format!("/releases/download/{tag}/");
+    if installer
+        .url
         .as_deref()
-        .and_then(|d| d.strip_prefix("sha256:"))
-        .ok_or(bad)?
-        .to_owned();
-    if matches.next().is_some()
-        || asset.id == 0
-        || asset.state != "uploaded"
-        || !(1..=536870912).contains(&asset.size)
-        || sha.len() != 64
-        || !sha.bytes().all(|c| c.is_ascii_hexdigit())
+        .is_some_and(|url| !url.ends_with(&format!("{suffix}{name}")))
+        || checksum
+            .url
+            .as_deref()
+            .is_some_and(|url| !url.ends_with(&format!("{suffix}{checksum_name}")))
+        || installer
+            .size
+            .is_some_and(|size| !(1..=MAX_INSTALLER).contains(&size))
     {
         return Err(bad.into());
     }
+    let sha = match installer.sha256.as_deref() {
+        None => None,
+        Some(raw) => Some(sha256_text(raw).ok_or(bad)?),
+    };
     Ok(Some(Update {
-        version: tag.to_owned(),
-        asset,
+        tag,
+        version,
+        installer,
+        checksum,
         sha,
     }))
 }
 
-fn fetch(id: Option<u64>, limit: u64, mut dest: impl Write + Send) -> Result<(), String> {
+#[derive(Clone, Copy, PartialEq)]
+enum Transfer {
+    Metadata,
+    Checksum,
+    Installer,
+}
+fn fetch(kind: Transfer, url: &str, limit: u64, mut dest: impl Write + Send) -> Result<(), String> {
     use windows::Win32::{System::Com::*, UI::Shell::*};
-    let (suffix, accept) = match id {
-        None => ("latest".to_string(), "Accept: application/vnd.github+json"),
-        Some(id) => (format!("assets/{id}"), "Accept: application/octet-stream"),
+    let installer = kind == Transfer::Installer;
+    let accept = match kind {
+        Transfer::Metadata => "Accept: application/json",
+        Transfer::Checksum | Transfer::Installer => "Accept: application/octet-stream",
     };
-    let err = "无法从 GitHub 获取更新。请检查网络或从项目发布页下载安装包。";
+    let err = "无法从 GitCode 获取更新。请检查网络或从项目发布页下载安装包。";
     // -q is deliberately first. No local curl configuration or arbitrary release URL.
     let mut child = system_tool("curl.exe")?
         .args([
@@ -174,13 +273,13 @@ fn fetch(id: Option<u64>, limit: u64, mut dest: impl Write + Send) -> Result<(),
             "--connect-timeout",
             "15",
             "--max-time",
-            if id.is_none() { "30" } else { "1800" },
+            if installer { "1800" } else { "30" },
             "--header",
             accept,
             "--user-agent",
             "Flower-update",
             "--url",
-            &format!("https://api.github.com/repos/axflower/flower/releases/{suffix}"),
+            url,
         ])
         .stdout(Stdio::piped())
         .spawn()
@@ -191,7 +290,7 @@ fn fetch(id: Option<u64>, limit: u64, mut dest: impl Write + Send) -> Result<(),
         unsafe { CoCreateInstance(&CLSID_ProgressDialog, None, CLSCTX_INPROC_SERVER) }.ok();
     if let Some(p) = &progress {
         unsafe {
-            let _ = p.SetTitle(if id.is_some() {
+            let _ = p.SetTitle(if installer {
                 windows::core::w!("正在下载 Flower 安装包")
             } else {
                 windows::core::w!("正在检查 Flower 更新")
@@ -199,7 +298,7 @@ fn fetch(id: Option<u64>, limit: u64, mut dest: impl Write + Send) -> Result<(),
             let _ = p.StartProgressDialog(
                 None,
                 None,
-                if id.is_some() {
+                if installer {
                     PROGDLG_AUTOTIME
                 } else {
                     PROGDLG_MARQUEEPROGRESS
@@ -208,7 +307,7 @@ fn fetch(id: Option<u64>, limit: u64, mut dest: impl Write + Send) -> Result<(),
             );
             let _ = p.SetLine(
                 1,
-                windows::core::w!("GitHub · axflower/flower"),
+                windows::core::w!("GitCode · axflower/flower"),
                 false,
                 None,
             );
@@ -244,7 +343,7 @@ fn fetch(id: Option<u64>, limit: u64, mut dest: impl Write + Send) -> Result<(),
                         let _ = child.kill();
                         break;
                     }
-                    if id.is_some() {
+                    if installer {
                         let _ = p
                             .SetProgress64(bytes.load(std::sync::atomic::Ordering::Relaxed), limit);
                     }
@@ -282,9 +381,15 @@ fn fetch(id: Option<u64>, limit: u64, mut dest: impl Write + Send) -> Result<(),
     Ok(())
 }
 fn verify(mut input: impl Read, u: &Update) -> bool {
+    let Some(sha) = u.sha.as_deref() else {
+        return false;
+    };
+    let size = u.installer.size;
+    let limit = size.unwrap_or(MAX_INSTALLER);
     let mut hash = Sha256::new();
-    io::copy(&mut input, &mut hash).is_ok_and(|n| n == u.asset.size)
-        && format!("{:x}", hash.finalize()).eq_ignore_ascii_case(&u.sha)
+    io::copy(&mut input, &mut hash)
+        .is_ok_and(|n| (1..=limit).contains(&n) && size.map_or(true, |size| n == size))
+        && format!("{:x}", hash.finalize()).eq_ignore_ascii_case(sha)
 }
 struct Download(PathBuf);
 impl Drop for Download {
@@ -319,21 +424,53 @@ fn update_exit(code: u32) -> Result<(), String> {
     }
 }
 
+/// Reads the release list page by page. GitCode returns the oldest release
+/// first unless asked otherwise, so the request asks for newest first and the
+/// pages are merged anyway: the highest stable version wins in any order.
+fn releases() -> Result<Vec<Release>, String> {
+    let mut all = Vec::new();
+    for page in 1..=MAX_RELEASE_PAGES {
+        let url = format!(
+            "{RELEASES}?per_page={RELEASES_PER_PAGE}&page={page}&sort=created_at&direction=desc"
+        );
+        let mut body = Vec::new();
+        fetch(Transfer::Metadata, &url, MAX_METADATA, &mut body)?;
+        let releases: Vec<Release> =
+            serde_json::from_slice(&body).map_err(|_| "无法读取 GitCode 版本信息。")?;
+        let last = releases.len() < RELEASES_PER_PAGE;
+        all.extend(releases);
+        if last {
+            break;
+        }
+    }
+    Ok(all)
+}
+
 fn check_update() -> Result<(), String> {
-    let mut info = Vec::new();
-    fetch(None, 2 * 1024 * 1024, &mut info)?;
     let installed = env!("CARGO_PKG_VERSION");
-    let Some(u) = select(
-        serde_json::from_slice(&info).map_err(|_| "无法读取 GitHub 版本信息。")?,
-        installed,
-    )?
-    else {
+    let Some(mut u) = select(releases()?, installed)? else {
         message(
             &format!("当前版本 {installed}，没有更新的稳定版。"),
             MB_OK | MB_ICONINFORMATION,
         );
         return Ok(());
     };
+    // GitCode publishes no digest for uploaded files, so the hash comes from
+    // the `<installer>.sha256` sidecar unless the release JSON already has one.
+    if u.sha.is_none() {
+        let mut body = Vec::new();
+        fetch(
+            Transfer::Checksum,
+            &asset_url(&u.tag, &u.checksum.name),
+            MAX_CHECKSUM,
+            &mut body,
+        )?;
+        let text = std::str::from_utf8(&body).map_err(|_| "校验文件无法解析，已停止更新。")?;
+        u.sha = Some(
+            parse_checksum(text, &u.installer.name)
+                .ok_or("校验文件无效或与安装包不匹配，已停止更新。")?,
+        );
+    }
     let current = flower::platform::registration::validate_current_settings_installation()?;
     let build = current
         .parent()
@@ -341,11 +478,13 @@ fn check_update() -> Result<(), String> {
         .and_then(|s| s.to_str())
         .ok_or("无法识别安装目录。")?;
     let args = update_parameters(build, installed)?;
+    let size = u.installer.size.map_or_else(String::new, |size| {
+        format!("（{:.1} MiB）", size as f64 / 1048576.)
+    });
     if message(
         &format!(
-            "发现 Flower {}（{:.1} MiB）\n\n现在从 GitHub 下载、校验并在原目录更新？将保留设置和词典。请先保存工作。安装器未签名，Windows 会要求管理员确认。",
+            "发现 Flower {}{size}\n\n现在从 GitCode 下载、校验并在原目录更新？将保留设置和词典。请先保存工作。安装器未签名，Windows 会要求管理员确认。",
             u.version,
-            u.asset.size as f64 / 1048576.
         ),
         MB_YESNO | MB_ICONINFORMATION,
     ) != IDYES
@@ -356,13 +495,18 @@ fn check_update() -> Result<(), String> {
     let dir = std::env::temp_dir().join(format!("Flower-{id:?}"));
     let err = "无法保存安装包，请检查可用磁盘空间。";
     fs::create_dir(&dir).map_err(|_| err)?;
-    let file = Download(dir.join(&u.asset.name));
+    let file = Download(dir.join(&u.installer.name));
     let mut dest = fs::OpenOptions::new()
         .create_new(true)
         .write(true)
         .open(&file.0)
         .map_err(|_| err)?;
-    fetch(Some(u.asset.id), u.asset.size, &mut dest)?;
+    fetch(
+        Transfer::Installer,
+        &asset_url(&u.tag, &u.installer.name),
+        u.installer.size.unwrap_or(MAX_INSTALLER),
+        &mut dest,
+    )?;
     dest.sync_all().map_err(|_| err)?;
     drop(dest);
     let locked = fs::OpenOptions::new()
@@ -435,70 +579,223 @@ mod tests {
             assert!(update_exit(code).is_err());
         }
     }
-    #[test]
-    #[ignore = "reads public GitHub release metadata and a checksum only, never launches setup"]
-    fn github_public_update_probe() {
-        let mut json = Vec::new();
-        fetch(None, 2 * 1024 * 1024, &mut json).unwrap();
-        let r: Release = serde_json::from_slice(&json).unwrap();
-        let u = select(serde_json::from_slice(&json).unwrap(), "0.0.0")
-            .unwrap()
-            .unwrap();
-        let checksum = r
-            .assets
-            .iter()
-            .find(|a| a.name == format!("{}.sha256", u.asset.name))
-            .unwrap();
-        assert!(checksum.size <= 4096);
-        let mut bytes = Vec::new();
-        fetch(Some(checksum.id), checksum.size, &mut bytes).unwrap();
-        assert_eq!(
-            String::from_utf8(bytes).unwrap().trim(),
-            format!("{}  {}", u.sha, u.asset.name)
-        );
-        println!(
-            "GitHub {} verified, newer than installed: {}",
-            u.version,
-            select(r, env!("CARGO_PKG_VERSION")).unwrap().is_some()
-        );
+    const INSTALLER: &str = "flower-0.6.11-windows-x64-setup.exe";
+    const CHECKSUM: &str = "flower-0.6.11-windows-x64-setup.exe.sha256";
+    /// Shape copied from a live GitCode answer
+    /// (`https://api.gitcode.com/api/v5/repos/axmol/axmol/releases`): every
+    /// repository returns the same keys, and uploaded files are `type: "attach"`
+    /// entries that carry no size, digest or upload state.
+    fn listed() -> Vec<Release> {
+        serde_json::from_str(
+            r#"[
+              {
+                "tag_name": "v0.6.10",
+                "target_commitish": "dd174b8",
+                "prerelease": false,
+                "name": "v0.6.10",
+                "body": "older release",
+                "created_at": "2026-10-06T15:00:18+08:00",
+                "assets": [
+                  {"browser_download_url": "https://raw.gitcode.com/axflower/flower/archive/refs/heads/v0.6.10.zip", "name": "v0.6.10.zip", "type": "source"},
+                  {"browser_download_url": "https://gitcode.com/axflower/flower/releases/download/v0.6.10/flower-0.6.10-windows-x64-setup.exe", "name": "flower-0.6.10-windows-x64-setup.exe", "type": "attach", "id": 1001}
+                ]
+              },
+              {
+                "tag_name": "v0.6.11",
+                "target_commitish": "0b151ef",
+                "prerelease": false,
+                "name": "v0.6.11",
+                "body": "newer release",
+                "created_at": "2026-12-11T00:18:41+08:00",
+                "assets": [
+                  {"browser_download_url": "https://raw.gitcode.com/axflower/flower/archive/refs/heads/v0.6.11.zip", "name": "v0.6.11.zip", "type": "source"},
+                  {"browser_download_url": "https://gitcode.com/axflower/flower/releases/download/v0.6.11/flower-0.6.11-windows-x64-setup.exe", "name": "flower-0.6.11-windows-x64-setup.exe", "type": "attach", "id": 2001},
+                  {"browser_download_url": "https://gitcode.com/axflower/flower/releases/download/v0.6.11/flower-0.6.11-windows-x64-setup.exe.sha256", "name": "flower-0.6.11-windows-x64-setup.exe.sha256", "type": "attach", "id": 2002}
+                ]
+              },
+              {"tag_name": "v0.6.12", "prerelease": false, "draft": true, "name": "v0.6.12", "assets": []},
+              {"tag_name": "v0.6.13-beta", "prerelease": false, "name": "nightly", "assets": []},
+              {"tag_name": "v0.6.14", "prerelease": true, "name": "release candidate", "assets": []},
+              {"tag_name": "release-0.7.0", "prerelease": false, "name": "other", "assets": []}
+            ]"#,
+        )
+        .unwrap()
     }
-    fn release() -> Release {
-        Release {
-            draft: false,
-            prerelease: false,
-            tag_name: "v0.6.10".into(),
-            assets: vec![Asset {
-                name: "flower-0.6.10-windows-x64-setup.exe".into(),
-                id: 42,
-                size: 3,
-                digest: Some(format!("sha256:{:x}", Sha256::digest(b"abc"))),
-                state: "uploaded".into(),
-            }],
+    #[test]
+    fn newest_stable_release_wins_and_older_or_unsupported_tags_are_ignored() {
+        let u = select(listed(), "0.6.9").unwrap().unwrap();
+        assert_eq!(u.version, "0.6.11");
+        assert_eq!(u.tag, "v0.6.11");
+        assert_eq!(u.installer.name, INSTALLER);
+        assert_eq!(u.checksum.name, CHECKSUM);
+        // GitCode publishes no digest, so the sidecar has to supply the hash.
+        assert!(u.sha.is_none());
+        assert_eq!(
+            asset_url(&u.tag, &u.installer.name),
+            "https://gitcode.com/axflower/flower/releases/download/v0.6.11/flower-0.6.11-windows-x64-setup.exe"
+        );
+        assert_eq!(
+            asset_url(&u.tag, &u.checksum.name),
+            "https://gitcode.com/axflower/flower/releases/download/v0.6.11/flower-0.6.11-windows-x64-setup.exe.sha256"
+        );
+        assert!(select(listed(), "0.6.10").unwrap().is_some());
+        // Drafts (0.6.12), pre-releases (0.6.14), pre-release tags and tags that
+        // are not `vX.Y.Z` (0.6.13-beta, release-0.7.0) are never candidates.
+        assert!(select(listed(), "0.6.11").unwrap().is_none());
+        assert!(select(listed(), "1.0.0").unwrap().is_none());
+        assert!(select(Vec::new(), "0.6.10").unwrap().is_none());
+        for bad in ["0.6.11-beta", "../1.2.3", "1.2.3.4", "01.2.3"] {
+            assert!(version(bad).is_none());
         }
     }
     #[test]
-    fn updates_are_stable_newer_and_content_bound() {
-        let u = select(release(), "0.6.9").unwrap().unwrap();
+    fn sidecar_checksum_binds_the_hash_to_the_installer_name() {
+        let hash = format!("{:x}", Sha256::digest(b"abc"));
+        assert_eq!(
+            parse_checksum(&format!("{hash}  {INSTALLER}\n"), INSTALLER),
+            Some(hash.clone())
+        );
+        assert_eq!(
+            parse_checksum(&format!("{hash} *{INSTALLER}"), INSTALLER),
+            Some(hash.clone())
+        );
+        assert_eq!(
+            parse_checksum(
+                &format!("{}  {INSTALLER}\n", hash.to_ascii_uppercase()),
+                INSTALLER
+            ),
+            Some(hash.clone())
+        );
+        for bad in [
+            format!("{hash}  other-setup.exe\n"),
+            format!("{hash}\n"),
+            format!("{hash}  {INSTALLER} extra\n"),
+            format!("{}  {INSTALLER}\n", &hash[..63]),
+            format!("{}  {INSTALLER}\n", "z".repeat(64)),
+            String::new(),
+        ] {
+            assert!(parse_checksum(&bad, INSTALLER).is_none(), "{bad}");
+        }
+    }
+    #[test]
+    fn downloaded_installer_must_match_size_and_hash() {
+        let mut u = select(listed(), "0.6.10").unwrap().unwrap();
+        u.sha = Some(format!("{:x}", Sha256::digest(b"abc")));
         assert!(verify(&b"abc"[..], &u));
         assert!(!verify(&b"abd"[..], &u));
         assert!(!verify(&b"ab"[..], &u));
-        for v in ["0.6.10", "1.0.0"] {
-            assert!(select(release(), v).unwrap().is_none())
-        }
-        for bad in ["0.6.11-beta", "../1.2.3", "1.2.3.4", "01.2.3"] {
-            assert!(version(bad).is_none())
-        }
-        for i in 0..6 {
-            let mut r = release();
-            match i {
-                0 => r.draft = true,
-                1 => r.prerelease = true,
-                2 => r.assets[0].digest = None,
-                3 => r.assets[0].name.push('x'),
-                4 => r.assets[0].size = u64::MAX,
-                _ => r.assets.extend(release().assets),
+        assert!(!verify(&[][..], &u));
+        // A size published by the release JSON, when present, is enforced too.
+        u.installer.size = Some(3);
+        assert!(verify(&b"abc"[..], &u));
+        u.installer.size = Some(4);
+        assert!(!verify(&b"abc"[..], &u));
+        u.installer.size = Some(0);
+        assert!(!verify(&b"abc"[..], &u));
+        // Without any expected hash nothing is trusted.
+        u.installer.size = None;
+        u.sha = None;
+        assert!(!verify(&b"abc"[..], &u));
+    }
+    #[test]
+    fn missing_or_ambiguous_attachments_stop_the_update() {
+        let bad = "发布信息无效，已停止更新。";
+        let mut releases = listed();
+        releases[1].assets.retain(|a| a.name != INSTALLER);
+        assert_eq!(
+            select(releases, "0.6.10").err().unwrap(),
+            "新版本暂未提供 Windows 安装包。"
+        );
+
+        let mut releases = listed();
+        releases[1].assets.retain(|a| a.name != CHECKSUM);
+        assert_eq!(
+            select(releases, "0.6.10").err().unwrap(),
+            "新版本缺少安装包校验文件，已停止更新。"
+        );
+
+        // Two installer attachments: ambiguous.
+        let mut releases = listed();
+        let duplicate = releases[1]
+            .assets
+            .iter()
+            .find(|a| a.name == INSTALLER)
+            .unwrap()
+            .clone();
+        releases[1].assets.push(duplicate);
+        assert_eq!(select(releases, "0.6.10").err().unwrap(), bad);
+
+        // A generated source archive can never stand in for the installer.
+        let mut releases = listed();
+        for asset in &mut releases[1].assets {
+            if asset.name == INSTALLER {
+                asset.kind = Some("source".into());
             }
-            assert!(select(r, "0.6.1").is_err());
+        }
+        assert_eq!(
+            select(releases, "0.6.10").err().unwrap(),
+            "新版本暂未提供 Windows 安装包。"
+        );
+
+        // A download address that names another tag or file is refused.
+        let mut releases = listed();
+        for asset in &mut releases[1].assets {
+            if asset.name == INSTALLER {
+                asset.url =
+                    Some("https://gitcode.com/other/repo/releases/download/v0.6.11/x.exe".into());
+            }
+        }
+        assert_eq!(select(releases, "0.6.10").err().unwrap(), bad);
+
+        // Implausible sizes and malformed inline digests are refused.
+        for broken in [Some(MAX_INSTALLER + 1), Some(0)] {
+            let mut releases = listed();
+            for asset in &mut releases[1].assets {
+                if asset.name == INSTALLER {
+                    asset.size = broken;
+                }
+            }
+            assert_eq!(select(releases, "0.6.10").err().unwrap(), bad);
+        }
+        let mut releases = listed();
+        for asset in &mut releases[1].assets {
+            if asset.name == INSTALLER {
+                asset.sha256 = Some("sha256:not-a-digest".into());
+            }
+        }
+        assert_eq!(select(releases, "0.6.10").err().unwrap(), bad);
+    }
+    #[test]
+    fn inline_digest_is_preferred_while_the_sidecar_stays_required() {
+        let hash = format!("{:x}", Sha256::digest(b"abc"));
+        let mut releases = listed();
+        for asset in &mut releases[1].assets {
+            if asset.name == INSTALLER {
+                asset.sha256 = Some(format!("sha256:{hash}"));
+            }
+        }
+        let u = select(releases, "0.6.10").unwrap().unwrap();
+        assert_eq!(u.sha.as_deref(), Some(hash.as_str()));
+        let mut releases = listed();
+        releases[1].assets.retain(|a| a.name != CHECKSUM);
+        assert_eq!(
+            select(releases, "0.6.10").err().unwrap(),
+            "新版本缺少安装包校验文件，已停止更新。"
+        );
+    }
+    #[test]
+    #[ignore = "reads public GitCode release metadata only, never launches setup"]
+    fn gitcode_public_update_probe() {
+        let releases = releases().unwrap();
+        println!("GitCode releases published: {}", releases.len());
+        match select(releases, "0.0.0").unwrap() {
+            Some(u) => println!(
+                "GitCode {} selected, installer {} (inline hash: {})",
+                u.version,
+                u.installer.name,
+                u.sha.is_some()
+            ),
+            None => println!("GitCode repository has no stable release yet"),
         }
     }
 }
