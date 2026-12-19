@@ -704,8 +704,12 @@ fn router_selection_and_paging_propagate_engine_errors() {
 }
 
 const SILVER_CAT_BGRA: &[u8] = include_bytes!("../assets/silver-cat.bgra");
-const SILVER_CAT_WIDTH: usize = 192;
-const SILVER_CAT_HEIGHT: usize = 112;
+const SILVER_CAT_WIDTH: usize = 384;
+const SILVER_CAT_HEIGHT: usize = 192;
+/// Row of the silver cat asset where the cat's body bottom edge sits; the rows
+/// below it are the paw band that presses into the candidate bar, so the body
+/// edge itself lands on the bar's top edge.
+const SILVER_CAT_BODY_BOTTOM: usize = 180;
 const WAVING_CAT_BGRA: &[u8] = include_bytes!("../assets/waving-cat.bgra");
 const WAVING_CAT_WIDTH: usize = 192;
 const WAVING_CAT_HEIGHT: usize = 160;
@@ -727,8 +731,9 @@ fn alpha_bounds(bytes: &[u8], width: usize, height: usize) -> (usize, usize, usi
 /// darkens every soft edge of the visible cat.
 #[test]
 fn cat_artwork_alpha_conventions_match_their_assets() {
-    // 银绒花影: straight alpha, 192x112, visible pixels reach every edge so the
-    // paws rest on the candidate bar instead of floating above a blank band.
+    // 银绒花影: straight alpha, 384x192 (2x the 192x96 logical artwork), the
+    // visible pixels reach every edge so the paws rest on the candidate bar
+    // instead of floating above a blank band.
     assert_eq!(SILVER_CAT_BGRA.len(), SILVER_CAT_WIDTH * SILVER_CAT_HEIGHT * 4);
     let mut silver_edges = 0;
     let mut silver_transparent = 0;
@@ -770,6 +775,35 @@ fn cat_artwork_alpha_conventions_match_their_assets() {
         top <= SILVER_CAT_HEIGHT / 8,
         "the silver cat must not leave a blank band above the artwork"
     );
+    // The body bottom edge sits at SILVER_CAT_BODY_BOTTOM: the rows below it
+    // carry the paws and the chin only, and they are the fixed slice of the
+    // artwork the popup scales onto the bar.
+    assert_eq!(
+        SILVER_CAT_HEIGHT - SILVER_CAT_BODY_BOTTOM,
+        SILVER_CAT_HEIGHT / 16,
+        "the paw band must stay one sixteenth of the artwork"
+    );
+    let visible = |y: usize| {
+        (0..SILVER_CAT_WIDTH)
+            .filter(|x| SILVER_CAT_BGRA[(y * SILVER_CAT_WIDTH + x) * 4 + 3] >= 128)
+            .count()
+    };
+    let body = visible(SILVER_CAT_BODY_BOTTOM - 1);
+    assert!(
+        body > SILVER_CAT_WIDTH / 2,
+        "the row above the body bottom edge must be the body"
+    );
+    for y in SILVER_CAT_BODY_BOTTOM..SILVER_CAT_HEIGHT {
+        let paws = visible(y);
+        assert!(
+            paws > 0,
+            "the paw band must reach the artwork's bottom edge at row {y}"
+        );
+        assert!(
+            paws < body,
+            "row {y} below the body bottom edge is still as wide as the body"
+        );
+    }
 
     // 蓝眸小憩: premultiplied alpha, 192x160, unchanged artwork.
     assert_eq!(WAVING_CAT_BGRA.len(), WAVING_CAT_WIDTH * WAVING_CAT_HEIGHT * 4);

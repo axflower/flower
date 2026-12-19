@@ -214,6 +214,96 @@ fn unsplit_syllables_and_explicit_boundaries() {
 }
 
 #[test]
+fn single_syllable_merges_split_words_by_calibrated_frequency() {
+    // 西安 is a frequent phrase (2576), 线 a frequent character (323 × 8), so
+    // the split word lands between the frequent characters and the rare ones
+    // instead of behind every character of the syllable.
+    let r = type_raw("xian", 7);
+    let page: Vec<_> = r
+        .session()
+        .candidates()
+        .iter()
+        .map(|c| c.text.clone())
+        .collect();
+    assert_eq!(page[0], "先", "{page:?}");
+    let xi = page
+        .iter()
+        .position(|text| text == "西安")
+        .unwrap_or_else(|| panic!("{page:?}"));
+    assert!((3..=4).contains(&xi), "{page:?}");
+    let rare = page.iter().position(|text| text == "显").expect("显");
+    assert!(xi < rare, "{page:?}");
+    // A split word below the promotion floor (堤岸 136, 骑岸 257, 除按 337,
+    // 苏安 641) ranks behind every character of its syllable, so it stays off
+    // the first page the way it did behind the whole character group.
+    for (raw, split) in [
+        ("dian", "堤岸"),
+        ("qian", "骑岸"),
+        ("chuan", "除按"),
+        ("suan", "苏安"),
+    ] {
+        let r = type_raw(raw, 7);
+        let all = r.session().candidates();
+        let position = all
+            .iter()
+            .position(|c| c.text == split)
+            .unwrap_or_else(|| panic!("{raw}: {split} missing"));
+        assert!(
+            position >= 7,
+            "{raw}: {split} reached the first page at {position}"
+        );
+        assert!(
+            !r.session()
+                .candidates_on_current_page()
+                .iter()
+                .any(|c| c.text == split),
+            "{raw}: {split} on the first page"
+        );
+    }
+    // A split word above the floor joins the page behind the characters it
+    // outranks, but it never passes the syllable's highest-weighted character:
+    // 提案 2882 and 图案 5932 both exceed the scaled weight of 天 (2720) and 团
+    // (2568) yet stay behind them, 余额 2556 stays behind 月 353 × 8, and 你啊
+    // 8086 stays behind 㖸 because that is the syllable's only character.
+    for (raw, first, split) in [
+        ("tian", "天", "提案"),
+        ("tuan", "团", "图案"),
+        ("yue", "月", "余额"),
+    ] {
+        let r = type_raw(raw, 7);
+        let page: Vec<_> = r
+            .session()
+            .candidates()
+            .iter()
+            .take(7)
+            .map(|c| c.text.clone())
+            .collect();
+        assert_eq!(page[0], first, "{raw}: {page:?}");
+        assert!(page.contains(&split.to_owned()), "{raw}: {page:?}");
+    }
+    let r = type_raw("nia", 7);
+    let page = r.session().candidates();
+    assert_ne!(page[0].text, "你啊", "{:?}", &page[..page.len().min(7)]);
+    assert!(
+        page[0].comment == "nia" && page[0].text.chars().count() == 1,
+        "nia leads with {:?} at {:?}",
+        page[0].text,
+        page[0].comment
+    );
+    assert!(page.iter().any(|c| c.text == "你啊"));
+    // The homophones of one syllable keep their own frequency order.
+    for (raw, first) in [
+        ("dian", "点"),
+        ("qian", "前"),
+        ("chuan", "传"),
+        ("jian", "见"),
+    ] {
+        let r = type_raw(raw, 7);
+        assert_eq!(r.session().candidates()[0].text, first, "{raw}");
+    }
+}
+
+#[test]
 fn shift_enter_leaves_the_host_in_charge_even_during_composition() {
     let newline = KeyEvent::new(Key::Enter, Modifiers::SHIFT);
     assert!(flower::engine::map_windows_virtual_key(13, Modifiers::SHIFT).is_none());

@@ -6316,7 +6316,9 @@ mod windows_exports {
             .is_some_and(|entry| entry.router.is_composing());
         if active.english || !composing {
             active.english = !active.english;
-            return Ok(TRUE);
+            // The switching frame still releases Shift to the host: this is a
+            // modifier release, and the host must see balanced key state.
+            return Ok(FALSE);
         }
         drop(state);
         apply_engine_key(shared, context, None, true)
@@ -6404,15 +6406,6 @@ mod windows_exports {
             if host_control_key(&self.get_impl().activation, context, wparam.0) {
                 return Ok(FALSE);
             }
-            if needs_physical_key_callback(
-                &self.get_impl().activation,
-                Some(context),
-                wparam,
-                lparam,
-                false,
-            ) {
-                return Ok(TRUE);
-            }
             if current_writing_shortcut(&self.get_impl().activation, wparam.0).is_some() {
                 return Ok(TRUE);
             }
@@ -6422,8 +6415,31 @@ mod windows_exports {
             if map_key_event(wparam).is_some_and(KeyEvent::is_script_toggle) {
                 return Ok(TRUE);
             }
+            // English and Caps Lock output belongs to the host, and the actual
+            // callback hands those keys straight back. Claiming one here would
+            // let a host that trusts prediction drop the whole Shift+key.
+            // Only a Shift transition itself still needs its callback: that is
+            // how a host without our message preview reports the mode toggle.
             if english || caps_lock_on() {
-                return Ok(FALSE);
+                return Ok(BOOL::from(
+                    shift_identity(wparam.0, lparam).is_some()
+                        && needs_physical_key_callback(
+                            &self.get_impl().activation,
+                            Some(context),
+                            wparam,
+                            lparam,
+                            false,
+                        ),
+                ));
+            }
+            if needs_physical_key_callback(
+                &self.get_impl().activation,
+                Some(context),
+                wparam,
+                lparam,
+                false,
+            ) {
+                return Ok(TRUE);
             }
             let Some(event) = map_key_event(wparam) else {
                 return Ok(FALSE);
@@ -13872,12 +13888,14 @@ mod windows_exports {
             assert!(!down(b'N' as usize)); // Host handles English; test never injects keys.
             assert_eq!(read_document(&host, None), "nihao");
             assert!(!down(0xA0));
-            assert!(test_down(b'A' as usize)); // Observe cancellation; actual callback passes it through.
+            // English output belongs to the host; prediction never claims it.
+            assert!(!test_down(b'A' as usize));
             assert!(!down(b'A' as usize));
             assert!(!up());
             assert!(implementation.activation.borrow().as_ref().unwrap().english);
             assert!(!down(0xA0));
-            assert!(up());
+            // The mode-switching frame still hands the Shift release to the host.
+            assert!(!up());
             assert!(!implementation.activation.borrow().as_ref().unwrap().english);
 
             // A context can leave and return without key-sink OnSetFocus.

@@ -159,6 +159,145 @@ fn native_trace_commands_and_english_symbols_are_never_claimed() {
 }
 
 #[test]
+fn native_trace_english_shift_combinations_belong_to_the_host() {
+    unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }
+        .ok()
+        .unwrap();
+    let _apartment = Apartment;
+    let host = NativeDocument::new().unwrap();
+    let (service, shared) = basic_service(&host);
+    let keys = RoutedKeys::new(&host, &service, &shared);
+    // A Shift tap switches to English and still releases Shift to the host.
+    assert!(!keys.down(&host.context, 0xa0, Modifiers::SHIFT, false));
+    {
+        let _keyboard = RoutedKeys::keyboard(Modifiers::NONE, false);
+        assert!(!unsafe {
+            legacy_trace_key_up(&shared, &keys.sink, &host.context, WPARAM(0xa0), LPARAM(0))
+        }
+        .unwrap()
+        .as_bool());
+    }
+    assert!(shared.borrow().as_ref().unwrap().english);
+    // English Shift output belongs to the host. Prediction must not claim it:
+    // the actual callback hands it back, so a claiming host drops the key.
+    for caps in [false, true] {
+        assert!(!keys.down(&host.context, 0xa0, Modifiers::SHIFT, caps));
+        for vk in [b'A' as usize, 0x31, 0xde] {
+            assert!(
+                !keys.down(&host.context, vk, Modifiers::SHIFT, caps),
+                "English Shift+{vk:#x} with caps={caps} belongs to the host"
+            );
+            keys.up(&host.context, vk, Modifiers::SHIFT, caps);
+        }
+        keys.up(&host.context, 0xa0, Modifiers::NONE, caps);
+        assert!(shared.borrow().as_ref().unwrap().english);
+        assert_eq!(read_document(&host, None), "");
+    }
+    // A second tap returns to Chinese and again keeps the release host-owned.
+    assert!(!keys.down(&host.context, 0xa0, Modifiers::SHIFT, false));
+    {
+        let _keyboard = RoutedKeys::keyboard(Modifiers::NONE, false);
+        assert!(!unsafe {
+            legacy_trace_key_up(&shared, &keys.sink, &host.context, WPARAM(0xa0), LPARAM(0))
+        }
+        .unwrap()
+        .as_bool());
+    }
+    assert!(!shared.borrow().as_ref().unwrap().english);
+    // Chinese mode keeps every Shift+key inside the input method.
+    assert!(!keys.down(&host.context, 0xa0, Modifiers::SHIFT, false));
+    assert!(keys.down(&host.context, b'A' as usize, Modifiers::SHIFT, false));
+    keys.up(&host.context, b'A' as usize, Modifiers::SHIFT, false);
+    keys.up(&host.context, 0xa0, Modifiers::NONE, false);
+    assert!(!keys.down(&host.context, 0xa0, Modifiers::SHIFT, false));
+    assert!(keys.down(&host.context, 0xde, Modifiers::SHIFT, false));
+    keys.up(&host.context, 0xde, Modifiers::SHIFT, false);
+    keys.up(&host.context, 0xa0, Modifiers::NONE, false);
+    let output = read_document(&host, None);
+    assert!(
+        output.starts_with('A'),
+        "Chinese Shift+A must stay with the input method: {output:?}"
+    );
+    assert!(
+        !output["A".len()..].is_ascii(),
+        "Chinese Shift+' must stay with the input method: {output:?}"
+    );
+    assert!(!shared.borrow().as_ref().unwrap().english);
+}
+
+#[test]
+fn native_tsf_direct_english_shift_combinations_belong_to_the_host() {
+    unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }
+        .ok()
+        .unwrap();
+    let _apartment = Apartment;
+    let host = NativeDocument::new().unwrap();
+    let (service, shared) = basic_service(&host);
+    let sink: ITfKeyEventSink = service.cast().unwrap();
+    let shift_down = LPARAM(0x2a0001);
+    let shift_up = LPARAM(0xc02a0001u32 as isize);
+    let test_down = |vk, lp| {
+        unsafe { sink.OnTestKeyDown(&host.context, WPARAM(vk), lp) }
+            .unwrap()
+            .as_bool()
+    };
+    let down = |vk, lp| {
+        unsafe { sink.OnKeyDown(&host.context, WPARAM(vk), lp) }
+            .unwrap()
+            .as_bool()
+    };
+    let test_up = |vk, lp| {
+        unsafe { sink.OnTestKeyUp(&host.context, WPARAM(vk), lp) }
+            .unwrap()
+            .as_bool()
+    };
+    let up = |vk, lp| {
+        unsafe { sink.OnKeyUp(&host.context, WPARAM(vk), lp) }
+            .unwrap()
+            .as_bool()
+    };
+    // No message preview: the toggle rides on the TSF callbacks alone.
+    {
+        let _keyboard = RoutedKeys::keyboard(Modifiers::SHIFT, false);
+        assert!(
+            test_down(0xa0, shift_down),
+            "a TSF-only Shift needs its actual callback"
+        );
+        assert!(!down(0xa0, shift_down));
+        assert!(shared.borrow().as_ref().unwrap().shift.pressed.is_some());
+    }
+    {
+        let _keyboard = RoutedKeys::keyboard(Modifiers::NONE, false);
+        assert!(test_up(0xa0, shift_up));
+        assert!(!up(0xa0, shift_up));
+    }
+    assert!(shared.borrow().as_ref().unwrap().english);
+    for caps in [false, true] {
+        {
+            let _keyboard = RoutedKeys::keyboard(Modifiers::SHIFT, caps);
+            assert!(test_down(0xa0, shift_down));
+            assert!(!down(0xa0, shift_down));
+            for vk in [b'A' as usize, 0x31, 0xde] {
+                for lp in [LPARAM(1), LPARAM(1 << 30)] {
+                    assert!(
+                        !test_down(vk, lp),
+                        "English Shift+{vk:#x} with caps={caps} must not be claimed"
+                    );
+                }
+            }
+        }
+        let _keyboard = RoutedKeys::keyboard(Modifiers::NONE, caps);
+        assert!(test_up(0xa0, shift_up));
+        // Whichever mode the frame ends in, the host receives the release.
+        assert!(!up(0xa0, shift_up));
+    }
+    // A TSF-only host sends no message for the key it handled itself, so the
+    // release is indistinguishable from a standalone tap and toggles.
+    assert!(!shared.borrow().as_ref().unwrap().english);
+    assert_eq!(read_document(&host, None), "");
+}
+
+#[test]
 fn native_trace_shift_uppercase_and_caps_restore_base_mode() {
     unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }
         .ok()
@@ -347,10 +486,19 @@ fn native_tsf_direct_chords_caps_and_focus_preserve_mode() {
         .unwrap()
         .as_bool()
     };
-    // Native English Shift+letter must cancel the tap even when no WM_KEY exists.
+    // English Shift+key belongs to the host, so prediction never claims it.
+    // With no WM_KEY the IME cannot see the key the host took, so the release
+    // below is indistinguishable from a standalone tap and switches modes.
     assert!(!key(true, 0xa0, Modifiers::SHIFT, false, 0));
     assert!(!key(true, b'A' as usize, Modifiers::SHIFT, false, 0));
     assert!(!key(false, b'A' as usize, Modifiers::SHIFT, false, 0));
+    assert!(shared.borrow().as_ref().unwrap().shift.pressed.is_some());
+    assert!(shared.borrow().as_ref().unwrap().english);
+    assert!(!key(false, 0xa0, Modifiers::NONE, false, 0));
+    assert!(!shared.borrow().as_ref().unwrap().english);
+    // The same tap on a quiet thread returns to English.
+    assert!(!key(true, 0xa0, Modifiers::SHIFT, false, 0));
+    assert!(shared.borrow().as_ref().unwrap().shift.pressed.is_some());
     assert!(!key(false, 0xa0, Modifiers::NONE, false, 0));
     assert!(shared.borrow().as_ref().unwrap().english);
     let control_shift = Modifiers {
@@ -520,8 +668,10 @@ fn native_tsf_direct_key_releases_expire_observation_history() {
     let host = NativeDocument::new().unwrap();
     let (service, shared) = basic_service(&host);
     let sink: ITfKeyEventSink = service.cast().unwrap();
-    for caps in [true, false, true] {
-        let _keyboard = RoutedKeys::keyboard(Modifiers::NONE, caps);
+    // Caps Lock off: the callback is still needed so a pending composition
+    // commits before the host switches layout.
+    for _ in 0..2 {
+        let _keyboard = RoutedKeys::keyboard(Modifiers::NONE, false);
         assert!(
             unsafe { sink.OnTestKeyDown(&host.context, WPARAM(0x14), LPARAM(0)) }
                 .unwrap()
@@ -539,6 +689,21 @@ fn native_tsf_direct_key_releases_expire_observation_history() {
         );
         assert!(
             !unsafe { sink.OnKeyUp(&host.context, WPARAM(0x14), LPARAM(1 << 31)) }
+                .unwrap()
+                .as_bool()
+        );
+        assert!(!shared.borrow().as_ref().unwrap().english);
+    }
+    // Caps Lock on: every key, Caps Lock itself included, belongs to the host.
+    {
+        let _keyboard = RoutedKeys::keyboard(Modifiers::NONE, true);
+        assert!(
+            !unsafe { sink.OnTestKeyDown(&host.context, WPARAM(0x14), LPARAM(0)) }
+                .unwrap()
+                .as_bool()
+        );
+        assert!(
+            !unsafe { sink.OnTestKeyUp(&host.context, WPARAM(0x14), LPARAM(1 << 31)) }
                 .unwrap()
                 .as_bool()
         );

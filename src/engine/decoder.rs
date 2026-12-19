@@ -26,6 +26,22 @@ const SPOKEN_ABBREVIATION_COST: i64 = 384;
 // a small but clearly deliberate number of explicit selections.
 const UNSPLIT_LEARNING_OVERRIDE_COUNT: u32 = 3;
 
+// One syllable is typed either as its single character or as the split word
+// that shares the keystrokes (dian / di'an). Single characters carry a bucketed
+// base-lexicon weight, split words a merged phrase count, so the two scales are
+// not directly comparable. On the builtin data 线 323 × 8 ≈ 西安 2576: a
+// subtitle phrase count is worth about one eighth of a single-character bucket.
+const SPLIT_WORD_WEIGHT_SCALE: u32 = 8;
+
+// A split word only rereads one syllable as two characters, so it competes with
+// the syllable's characters only when the phrase tables themselves vouch for it:
+// 西安 2576, 提案 2882, 图案 5932, 你啊 8086 and 余额 2556 pass, while the
+// place-name and combination entries 苏安 641, 除按 337, 骑岸 257 and 堤岸 136
+// stay behind every character of their syllable. On the builtin data the
+// everyday phrase tables give a genuine two-syllable word at least a few
+// thousand, and the junk pairs stay below one thousand.
+const SPLIT_WORD_PROMOTION_FLOOR: u32 = 1000;
+
 // A verb may be far below the per-syllable beam. Match both words before
 // pruning, using only full readings backed by the active dictionary.
 type Word = (&'static str, &'static str);
@@ -404,6 +420,11 @@ pub(crate) struct Choice {
     pub(crate) score: i64,
     pub(crate) supplemental_score: i64,
     pub(crate) abbreviated: usize,
+    // Lexical usage weight of the candidate: a bucketed base count for single
+    // characters, a merged phrase count for dictionary words, and zero for a
+    // candidate assembled from several events. Single-syllable inputs compare
+    // it across both scales, see `favor_unsplit_syllable`.
+    pub(crate) weight: u32,
 }
 
 impl Choice {
@@ -436,6 +457,7 @@ impl Choice {
             score,
             supplemental_score,
             abbreviated: 0,
+            weight,
         }
     }
 
@@ -1319,6 +1341,8 @@ fn decode_ranked_lanes(
                 },
                 supplemental_score: path.supplemental_score,
                 abbreviated: path.abbreviated,
+                // A composition has no dictionary phrase count of its own.
+                weight: 0,
             };
             if unique {
                 output.push(composed);
@@ -1363,7 +1387,8 @@ fn decode_ranked_lanes(
             .filter(|c| seen.insert((c.candidate.text.clone(), c.consumed))),
     );
     rank_choices(&mut output, ranking);
-    // An unsplit syllable leads every host context. Explicit separators, pinned
+    // One syllable merges its single characters with the split words that share
+    // its keystrokes in every host context. Explicit separators, pinned
     // preferences and a repeatedly chosen split word still win. Applied after
     // ranking so learning bonuses are already part of both scores.
     if spoken && raw.len() <= 6 && !raw.contains('\'') {
@@ -1375,11 +1400,18 @@ fn decode_ranked_lanes(
     output
 }
 
-// Distinguish dian from di'an in every host context. The single-character
-// candidates whose reading is the whole input move as one group ahead of every
-// split word, keeping their own frequency order. A split word that was itself
-// selected repeatedly keeps its earned priority; explicit preferences are
-// applied later by the session.
+// Distinguish dian from di'an in every host context. The single characters
+// whose reading is the whole input and the split words that read their
+// separators into it are equally complete readings of the same keystrokes, so
+// they can share one usage-frequency sequence. The single characters keep their
+// own order; a split word with phrase evidence at or above
+// `SPLIT_WORD_PROMOTION_FLOOR` is placed where its weight fits between the
+// single characters' bucketed base weights read at `SPLIT_WORD_WEIGHT_SCALE`,
+// never ahead of the syllable's most frequent characters, and every split word
+// below that floor stays behind all of them. The sequence moves as one group
+// ahead of every other complete candidate, in that order. A split word that was
+// itself selected repeatedly keeps its earned priority; explicit preferences
+// are applied later by the session.
 fn favor_unsplit_syllable(
     raw: &str,
     choices: &mut Vec<Choice>,
@@ -1400,7 +1432,10 @@ fn favor_unsplit_syllable(
         }
         None => c.score,
     };
-    let mut singles: Vec<(usize, i64)> = Vec::new();
+    // Complete candidates of the bucket: the single characters whose reading is
+    // the whole input, and the split words that read their separators into it.
+    let mut singles: Vec<usize> = Vec::new();
+    let mut splits: Vec<(usize, u32)> = Vec::new();
     let mut other_max: Option<i64> = None;
     let mut earned_max: Option<i64> = None;
     for (index, c) in choices.iter().enumerate() {
@@ -1408,41 +1443,118 @@ fn favor_unsplit_syllable(
             continue;
         }
         if c.candidate.comment == raw && c.candidate.text.chars().count() == 1 {
-            singles.push((index, own(c)));
+            singles.push(index);
         } else if learned_split(c) {
             earned_max = Some(earned_max.map_or(c.score, |score: i64| score.max(c.score)));
+        } else if c.candidate.comment.contains('\'') && c.candidate.comment.replace('\'', "") == raw
+        {
+            // A split word reads exactly the typed syllable, only written with
+            // the boundary it needs: `dian` and `di'an` are the same keystrokes,
+            // while `di'er` for `de` is a different reading altogether.
+            splits.push((index, c.weight));
         } else {
             other_max = Some(other_max.map_or(c.score, |score: i64| score.max(c.score)));
         }
     }
-    let Some(other_max) = other_max else {
-        return;
-    };
-    if singles.is_empty() {
+    // Only a single typed syllable has both kinds: without its single
+    // characters the input is a longer reading (`nihao`), and without split
+    // words there is nothing to merge, so every other input keeps its order.
+    if singles.is_empty() || splits.is_empty() {
         return;
     }
+    // Homophones of one standalone syllable keep their own frequency order.
+    singles.sort_by(|a, b| {
+        own(&choices[*b])
+            .cmp(&own(&choices[*a]))
+            .then_with(|| choices[*a].candidate.text.cmp(&choices[*b].candidate.text))
+            .then_with(|| {
+                choices[*a]
+                    .candidate
+                    .comment
+                    .cmp(&choices[*b].candidate.comment)
+            })
+    });
+    splits.sort_by(|a, b| {
+        b.1.cmp(&a.1)
+            .then_with(|| {
+                choices[a.0]
+                    .candidate
+                    .text
+                    .cmp(&choices[b.0].candidate.text)
+            })
+            .then_with(|| {
+                choices[a.0]
+                    .candidate
+                    .comment
+                    .cmp(&choices[b.0].candidate.comment)
+            })
+    });
+    // Only split words above the promotion floor compete with the characters;
+    // the rest stay behind every one of them, as they did before the merge.
+    let splits_len = splits.len();
+    let (promoted, trailing): (Vec<_>, Vec<_>) = splits
+        .into_iter()
+        .partition(|(_, weight)| *weight >= SPLIT_WORD_PROMOTION_FLOOR);
+    // A promoted split word joins the sequence just before the first single it
+    // outranks on the shared scale, so a frequent word such as 西安 lands
+    // between the frequent characters and the rare ones instead of behind all
+    // of them. It never takes the lead from the syllable's most frequent
+    // characters: none of them is ever passed, whatever its own score order.
+    // A split word that was chosen repeatedly is placed by `earned_max` instead.
+    let top_weight = singles
+        .iter()
+        .map(|index| choices[*index].weight)
+        .max()
+        .unwrap_or(0);
+    let top_end = singles
+        .iter()
+        .rposition(|index| choices[*index].weight == top_weight)
+        .unwrap_or(0);
+    let mut merged: Vec<usize> = Vec::with_capacity(singles.len() + splits_len);
+    let mut pending = promoted.into_iter();
+    let mut next_split = pending.next();
+    for (rank, index) in singles.iter().enumerate() {
+        if rank > top_end {
+            let scaled = choices[*index]
+                .weight
+                .saturating_mul(SPLIT_WORD_WEIGHT_SCALE);
+            while let Some((split, weight)) = next_split {
+                if weight <= scaled {
+                    break;
+                }
+                merged.push(split);
+                next_split = pending.next();
+            }
+        }
+        merged.push(*index);
+    }
+    if let Some((split, _)) = next_split {
+        merged.push(split);
+    }
+    merged.extend(pending.map(|(split, _)| split));
+    merged.extend(trailing.into_iter().map(|(split, _)| split));
     // The group's leader sits just above every other complete candidate; an
     // earned split word keeps its place above the group when its own score
     // already demands it. A syllable can carry more than 64 homophones, so the
     // leader rises further when the whole group must still fit above the rest
     // in strict order.
-    let mut target = other_max + 64;
+    let baseline = other_max.unwrap_or_else(|| {
+        merged
+            .iter()
+            .map(|index| own(&choices[*index]))
+            .max()
+            .unwrap_or(0)
+    });
+    let mut target = baseline + 64;
     if let Some(earned) = earned_max {
         target = target.max(earned - 64);
     }
-    target = target.max(other_max + singles.len() as i64);
-    let mut singles = singles;
-    singles.sort_by(|a, b| {
-        b.1.cmp(&a.1).then_with(|| {
-            choices[a.0]
-                .candidate
-                .text
-                .cmp(&choices[b.0].candidate.text)
-        })
-    });
-    for (rank, (index, score)) in singles.iter().enumerate() {
-        let floor = target - rank as i64;
-        choices[*index].score = (*score).max(floor);
+    target = target.max(baseline + merged.len() as i64);
+    // The merged order *is* the result, so each member takes its rank's score
+    // instead of its own: a strong phrase bonus or a learned split word must not
+    // step back out of the frequency sequence once it is inside it.
+    for (rank, index) in merged.iter().enumerate() {
+        choices[*index].score = target - rank as i64;
     }
     if ranking.is_some() {
         // Restore the ranking order used by `rank_choices`.
@@ -1456,18 +1568,17 @@ fn favor_unsplit_syllable(
     }
     // Legacy decoding never sorts afterwards, so place the group ahead of
     // every other complete candidate in its original order.
-    let mut selected = vec![false; choices.len()];
-    for (index, _) in &singles {
-        selected[*index] = true;
-    }
     let mut placed = Vec::with_capacity(choices.len());
     let mut rest = Vec::with_capacity(choices.len());
-    for (index, choice) in choices.drain(..).enumerate() {
-        if selected[index] {
+    // Members are emitted in merged order, everyone else in original order.
+    let mut ordered: Vec<Option<Choice>> = choices.drain(..).map(Some).collect();
+    for index in &merged {
+        if let Some(choice) = ordered[*index].take() {
             placed.push(choice);
-        } else {
-            rest.push(choice);
         }
+    }
+    for choice in ordered.into_iter().flatten() {
+        rest.push(choice);
     }
     placed.extend(rest);
     *choices = placed;
@@ -1490,6 +1601,140 @@ fn rank_choices(choices: &mut [Choice], ranking: Option<(&RankingSnapshot, &str)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn single_syllable_merges_split_words_by_calibrated_frequency() {
+        let lexicon = Lexicon::builtin().unwrap();
+        let snapshot = RankingSnapshot::default();
+        let complete = |raw: &str| -> Vec<String> {
+            decode_ranked(&lexicon, raw, &snapshot, "")
+                .into_iter()
+                .filter(|c| c.consumed == raw.len() && c.abbreviated == 0)
+                .map(|c| c.candidate.text)
+                .collect()
+        };
+        // 西安 2576 competes with characters read at eight times their bucketed
+        // weight: 线 323 × 8 = 2584 stays above it, 显 316 × 8 = 2528 below it.
+        let xian = complete("xian");
+        assert_eq!(xian.first().map(String::as_str), Some("先"), "{xian:?}");
+        let xi = xian.iter().position(|text| text == "西安").expect("西安");
+        assert!((3..=4).contains(&xi), "{xian:?}");
+        let rare = xian.iter().position(|text| text == "显").expect("显");
+        assert!(xi < rare, "{xian:?}");
+        // A split word with phrase evidence is placed right after the characters
+        // it outranks, but it never passes the syllable's highest-weighted
+        // character: 提案 2882 and 图案 5932 exceed the scaled 天 340 (2720) and
+        // 团 321 (2568) and still stay behind them.
+        for (raw, first, split) in [
+            ("tian", "天", "提案"),
+            ("tuan", "团", "图案"),
+            ("nia", "㖸", "你啊"),
+            ("yue", "月", "余额"),
+            ("xian", "先", "西安"),
+        ] {
+            let list = complete(raw);
+            assert_eq!(
+                list.first().map(String::as_str),
+                Some(first),
+                "{raw}: {list:?}"
+            );
+            let position = list
+                .iter()
+                .position(|text| text == split)
+                .unwrap_or_else(|| panic!("{raw}: {split} in {list:?}"));
+            assert!(
+                (1..=5).contains(&position),
+                "{raw}: {split} at {position} of {:?}",
+                &list[..7]
+            );
+        }
+        // Below the promotion floor a split word stays behind every character of
+        // its syllable: 苏安 641, 除按 337, 骑岸 257 and 堤岸 136.
+        for (raw, split) in [
+            ("suan", "苏安"),
+            ("chuan", "除按"),
+            ("qian", "骑岸"),
+            ("dian", "堤岸"),
+        ] {
+            let choices = decode_ranked(&lexicon, raw, &snapshot, "");
+            let list: Vec<_> = choices
+                .iter()
+                .filter(|c| c.consumed == raw.len() && c.abbreviated == 0)
+                .collect();
+            let position = list
+                .iter()
+                .position(|c| c.candidate.text == split)
+                .unwrap_or_else(|| panic!("{raw}: {split} missing"));
+            let last_single = list
+                .iter()
+                .rposition(|c| c.candidate.comment == raw && c.candidate.text.chars().count() == 1)
+                .expect("singles");
+            assert!(
+                last_single < position,
+                "{raw}: {split} at {position}, singles end at {last_single}"
+            );
+        }
+        // Invariant: no split word outranks the syllable's highest-weighted
+        // character. Only a repeatedly chosen split word may, and
+        // `only_a_repeatedly_chosen_split_word_outranks_the_syllable` guards it.
+        for raw in [
+            "xian", "tian", "tuan", "nia", "yue", "suan", "dian", "qian", "chuan", "jian", "jiang",
+            "liang",
+        ] {
+            let choices = decode_ranked(&lexicon, raw, &snapshot, "");
+            let list: Vec<_> = choices
+                .iter()
+                .filter(|c| c.consumed == raw.len() && c.abbreviated == 0)
+                .collect();
+            let single =
+                |c: &&Choice| c.candidate.comment == raw && c.candidate.text.chars().count() == 1;
+            let top = list
+                .iter()
+                .filter(|c| single(c))
+                .map(|c| c.weight)
+                .max()
+                .unwrap_or_else(|| panic!("{raw}: no single character"));
+            let top_end = list
+                .iter()
+                .rposition(|c| single(c) && c.weight == top)
+                .expect("top character");
+            assert!(
+                single(&&list[0]),
+                "{raw}: {} leads instead of a character",
+                list[0].candidate.text
+            );
+            if let Some(split) = list.iter().position(|c| {
+                c.candidate.comment.contains('\'') && c.candidate.comment.replace('\'', "") == raw
+            }) {
+                assert!(
+                    top_end < split,
+                    "{raw}: {:?} leads before a weight-{top} character",
+                    &list[..=split]
+                        .iter()
+                        .map(|c| c.candidate.text.as_str())
+                        .collect::<Vec<_>>()
+                );
+            }
+        }
+        // Homophones of one syllable keep their own frequency order, so the
+        // merged sequence never reshuffles characters among themselves.
+        for (raw, first) in [
+            ("dian", "点"),
+            ("qian", "前"),
+            ("chuan", "传"),
+            ("jian", "见"),
+            ("jiang", "将"),
+            ("liang", "两"),
+        ] {
+            assert_eq!(
+                complete(raw).first().map(String::as_str),
+                Some(first),
+                "{raw}"
+            );
+        }
+        // An explicit separator keeps the split word first.
+        assert_eq!(complete("di'an").first().map(String::as_str), Some("堤岸"));
+    }
 
     #[test]
     fn personal_links_never_release_but_explicit_pins_do() {
@@ -1612,31 +1857,38 @@ mod tests {
                 let choices = decode_ranked(&lexicon, raw, &snapshot, prefix);
                 let complete: Vec<_> = choices.iter().filter(|c| c.consumed == raw.len()).collect();
                 assert_eq!(complete[0].candidate.text, first, "{prefix}/{raw}");
-                let last_single = complete
-                    .iter()
-                    .rposition(|c| {
-                        c.candidate.comment == raw && c.candidate.text.chars().count() == 1
-                    })
-                    .unwrap_or_else(|| {
-                        panic!(
-                            "{prefix}/{raw}: {:?}",
-                            complete
-                                .iter()
-                                .map(|c| (&c.candidate.text, &c.candidate.comment))
-                                .collect::<Vec<_>>()
-                        )
-                    });
-                if let Some(split) = complete
-                    .iter()
-                    .position(|c| c.candidate.comment.contains('\''))
-                {
+                // A split word competes with the syllable's characters at
+                // SPLIT_WORD_WEIGHT_SCALE: 西安 2576 (≈ 线 323 × 8) joins the
+                // first page, while 堤岸 136, 骑岸 257 and 除按 337 stay behind
+                // the common characters of their syllable.
+                let listed = || {
+                    complete
+                        .iter()
+                        .map(|c| (&c.candidate.text, &c.candidate.comment))
+                        .collect::<Vec<_>>()
+                };
+                for (index, c) in complete.iter().enumerate() {
+                    if !c.candidate.comment.contains('\'') || c.candidate.text == "西安" {
+                        continue;
+                    }
                     assert!(
-                        last_single < split,
-                        "{prefix}/{raw}: {:?}",
+                        index >= 7,
+                        "{prefix}/{raw}: {} reached the first page: {:?}",
+                        c.candidate.text,
+                        listed()
+                    );
+                }
+                if raw == "xian" {
+                    let position = |text: &str| {
                         complete
                             .iter()
-                            .map(|c| (&c.candidate.text, &c.candidate.comment))
-                            .collect::<Vec<_>>()
+                            .position(|c| c.candidate.text == text)
+                            .unwrap_or_else(|| panic!("{prefix}/{raw}: {text}: {:?}", listed()))
+                    };
+                    assert!(
+                        position("线") < position("西安") && position("西安") < position("显"),
+                        "{prefix}/{raw}: {:?}",
+                        listed()
                     );
                 }
             }

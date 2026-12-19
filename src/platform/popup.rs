@@ -72,7 +72,8 @@ mod windows_impl {
         DeleteObject, DrawTextW, EndPaint, FillRect, GetDC, GetMonitorInfoW, GetSysColor,
         GetTextExtentPoint32W, IntersectClipRect, InvalidateRect, MonitorFromRect,
         MonitorFromWindow, ReleaseDC, RestoreDC, SaveDC, SelectObject, SetBkMode,
-        SetDIBitsToDevice, SetRectRgn, SetTextColor, SetWindowRgn, BITMAPINFO, BITMAPINFOHEADER,
+        SetDIBitsToDevice, SetRectRgn, SetTextColor, SetViewportOrgEx, SetWindowRgn, BITMAPINFO,
+        BITMAPINFOHEADER,
         BI_RGB, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, COLOR_HIGHLIGHT, COLOR_HIGHLIGHTTEXT,
         COLOR_WINDOW, COLOR_WINDOWTEXT, DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS, DT_LEFT,
         DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, FF_DONTCARE, FW_NORMAL, HBRUSH, HDC, HFONT,
@@ -111,11 +112,18 @@ mod windows_impl {
 
     const WAVING_CAT_BGRA: &[u8] = include_bytes!("../../assets/waving-cat.bgra");
     const SILVER_CAT_BGRA: &[u8] = include_bytes!("../../assets/silver-cat.bgra");
-    const CAT_ART_WIDTH: i32 = 192;
-    const WAVING_CAT_ART_HEIGHT: i32 = 160;
-    const SILVER_CAT_ART_HEIGHT: i32 = 112;
-    /// Logical pixels the artwork's bottom edge reaches into the candidate bar,
-    /// so its visible paws rest on the bar's top edge. The overlapped rows stay
+    /// Source pixel size of each embedded artwork. The waving cat keeps its
+    /// original 192x160; the silver cat is rendered from its vector original at
+    /// twice the logical artwork it is drawn as, 384x192 for 192x96 logical.
+    const WAVING_CAT_ART_SIZE: (i32, i32) = (192, 160);
+    const SILVER_CAT_ART_SIZE: (i32, i32) = (384, 192);
+    /// Row of the silver cat asset where the cat's body bottom edge sits. The
+    /// rows below it are the paw band that presses into the candidate bar, so
+    /// the body edge itself lands on the bar's top edge.
+    const SILVER_CAT_BODY_BOTTOM: i32 = 180;
+    /// Logical pixels the silver cat's paws reach into the candidate bar when
+    /// the artwork is drawn above the standard 60 logical pixel rise, which is
+    /// the band the asset geometry below reproduces. The overlapped rows stay
     /// inside the 8 logical pixel top inset and can never reach candidate text.
     const CAT_PAW_OVERLAP: i32 = 4;
     /// Artwork coverage at which a pixel joins the window region. The region is
@@ -185,11 +193,12 @@ mod windows_impl {
             (Skin::StarFerry, true) => [0x191e3d, 0xe3ebff, 0xb4bfff, 0x131d4d],
             (Skin::ApricotLetter, false) => [0xfff5df, 0x492c20, 0x9c4319, 0xfffbef],
             (Skin::ApricotLetter, true) => [0x38251e, 0xffebd4, 0xffbb79, 0x462418],
-            (Skin::WavingCat, false) | (Skin::SilverCat, false) => {
-                [0xf7fbff, 0x294259, 0x396f95, 0xffffff]
-            }
+            (Skin::WavingCat, false) => [0xf7fbff, 0x294259, 0x396f95, 0xffffff],
             (Skin::WavingCat, true) => [0x18293b, 0xe2f1ff, 0xa3d6f5, 0x123452],
-            (Skin::SilverCat, true) => [0x272b35, 0xf2f3f5, 0xa7c7df, 0x222833],
+            // 银绒花影: pale lavender. The highlight is darker than the other
+            // skins' so its white label keeps the 4.5 contrast ratio.
+            (Skin::SilverCat, false) => [0xf4eefc, 0x3c2f5a, 0x7d5ed0, 0xffffff],
+            (Skin::SilverCat, true) => [0x2b2440, 0xece7f6, 0xab8ce8, 0x221b33],
         }
         .map(|rgb: u32| rgb.swap_bytes() >> 8);
         PopupPalette {
@@ -243,6 +252,29 @@ mod windows_impl {
             label.push_str(" 〔补〕");
         }
         label
+    }
+
+    /// Height of the candidate bar itself, in device pixels: the top inset that
+    /// also holds the artwork, one candidate line and the bottom margin.
+    fn bar_height(dpi: u32) -> i32 {
+        scaled(8, dpi) + scaled(30, dpi) + scaled(BOTTOM_MARGIN, dpi)
+    }
+
+    /// Rows reserved above the candidate bar for the skin artwork. The popup
+    /// and the settings preview take this decision from the same place, so a
+    /// preview can never reserve a band the popup would not paint: the artwork
+    /// needs a popup wide enough for it and at least 32 logical pixels of rise,
+    /// and never takes more than 60.
+    fn popup_cat_rise(width: i32, height: i32, dpi: u32, skin: Skin) -> i32 {
+        if !matches!(skin, Skin::WavingCat | Skin::SilverCat) || width < scaled(100, dpi) {
+            return 0;
+        }
+        let rise = (height.max(1) - bar_height(dpi)).min(scaled(60, dpi));
+        if rise >= scaled(32, dpi) {
+            rise
+        } else {
+            0
+        }
     }
 
     impl PopupLayout {
@@ -319,22 +351,7 @@ mod windows_impl {
             skin: Skin,
         ) -> Self {
             let total_width = bounds.width.max(1);
-            let cat_rise = if matches!(skin, Skin::WavingCat | Skin::SilverCat)
-                && total_width >= scaled(100, dpi)
-            {
-                (bounds.height.max(1)
-                    - scaled(8, dpi)
-                    - scaled(30, dpi)
-                    - scaled(BOTTOM_MARGIN, dpi))
-                .min(scaled(60, dpi))
-            } else {
-                0
-            };
-            let cat_rise = if cat_rise >= scaled(32, dpi) {
-                cat_rise
-            } else {
-                0
-            };
+            let cat_rise = popup_cat_rise(total_width, bounds.height, dpi, skin);
             let height = bounds.height.max(1).saturating_sub(cat_rise).max(1);
             let settings_width = scaled(32, dpi).min((total_width - 1).max(0));
             let page_width = if snapshot.page > 0
@@ -2296,6 +2313,7 @@ mod windows_impl {
         width: i32,
         height: i32,
         source: &'static [u8],
+        source_width: i32,
         source_height: i32,
         /// Measured per asset: the waving cat bytes are premultiplied, the
         /// silver cat bytes are straight alpha.
@@ -2311,6 +2329,7 @@ mod windows_impl {
                 self.top,
                 self.width,
                 self.height,
+                self.source_width,
                 self.source_height,
                 self.premultiplied,
             ) == (
@@ -2318,6 +2337,7 @@ mod windows_impl {
                 other.top,
                 other.width,
                 other.height,
+                other.source_width,
                 other.source_height,
                 other.premultiplied,
             ) && std::ptr::eq(self.source.as_ptr(), other.source.as_ptr())
@@ -2421,14 +2441,14 @@ mod windows_impl {
             true
         }
 
-        fn copy_to(&self, target: HDC) -> bool {
+        fn copy_to_at(&self, target: HDC, x: i32, y: i32) -> bool {
             // SAFETY: Both DCs live for this call. The source is the full,
             // initialized client bitmap, never a capture of the desktop.
             unsafe {
                 BitBlt(
                     target,
-                    0,
-                    0,
+                    x,
+                    y,
                     self.client.right,
                     self.client.bottom,
                     self.dc,
@@ -2531,22 +2551,68 @@ mod windows_impl {
     }
 
     /// Source colour and coverage of one artwork pixel. Both the painter and
-    /// the window region scale the asset through this one function.
+    /// the window region scale the asset through this one function. The asset
+    /// is several times the size it is drawn at, so a drawn pixel is the area
+    /// average of every source pixel it covers: point sampling a 384x192
+    /// artwork onto 128x64 rows would drop most strokes and saw the outline.
     fn cat_pixel(art: &CatArt, column: i32, row: i32) -> (u32, u32) {
-        let sy = (row * art.source_height / art.height).min(art.source_height - 1) as usize;
-        let sx = (column * CAT_ART_WIDTH / art.width).min(CAT_ART_WIDTH - 1) as usize;
-        let i = (sy * CAT_ART_WIDTH as usize + sx) * 4;
-        let rgb = u32::from(art.source[i])
-            | (u32::from(art.source[i + 1]) << 8)
-            | (u32::from(art.source[i + 2]) << 16);
-        (rgb, u32::from(art.source[i + 3]))
+        if column < 0
+            || row < 0
+            || column >= art.width
+            || row >= art.height
+            || art.source_width <= 0
+            || art.source_height <= 0
+        {
+            return (0, 0);
+        }
+        let (sw, sh) = (art.source_width, art.source_height);
+        let x0 = (column * sw / art.width).min(sw - 1);
+        let x1 = ((column + 1) * sw / art.width).clamp(x0 + 1, sw);
+        let y0 = (row * sh / art.height).min(sh - 1);
+        let y1 = ((row + 1) * sh / art.height).clamp(y0 + 1, sh);
+        let (mut alpha_sum, mut count) = (0u64, 0u64);
+        let mut sums = [0u64; 3];
+        for sy in y0..y1 {
+            for sx in x0..x1 {
+                let i = ((sy * sw + sx) * 4) as usize;
+                let alpha = u64::from(art.source[i + 3]);
+                alpha_sum += alpha;
+                // Straight alpha averages the colour over the coverage it was
+                // stored with; premultiplied alpha already carries it.
+                let weight = if art.premultiplied { 1 } else { alpha };
+                sums[0] += u64::from(art.source[i]) * weight;
+                sums[1] += u64::from(art.source[i + 1]) * weight;
+                sums[2] += u64::from(art.source[i + 2]) * weight;
+                count += 1;
+            }
+        }
+        if count == 0 {
+            return (0, 0);
+        }
+        let alpha = ((alpha_sum + count / 2) / count).min(255) as u32;
+        let channel = |sum: u64| -> u32 {
+            let value = if art.premultiplied {
+                (sum + count / 2) / count
+            } else if alpha_sum == 0 {
+                0
+            } else {
+                (sum + alpha_sum / 2) / alpha_sum
+            };
+            value.min(255) as u32
+        };
+        let rgb = channel(sums[0]) | (channel(sums[1]) << 8) | (channel(sums[2]) << 16);
+        (rgb, alpha)
     }
 
     /// Whether the artwork shows at one client pixel. The window region, the
     /// painted artwork and the composited preview frame all use this threshold,
     /// so the three can never disagree about where the cat is.
     fn art_covers(art: &CatArt, x: i32, y: i32) -> bool {
-        if art.width <= 0 || art.height <= 0 || art.source_height <= 0 {
+        if art.width <= 0
+            || art.height <= 0
+            || art.source_width <= 0
+            || art.source_height <= 0
+        {
             return false;
         }
         let column = x - art.left;
@@ -2564,7 +2630,12 @@ mod windows_impl {
     /// the bar blend over the bar colour the paws rest on. Each asset keeps its
     /// own alpha convention; mixing them up would darken the soft edges.
     fn paint_cat_art(hdc: HDC, art: &CatArt, bar_top: i32, background: u32) -> bool {
-        if art.width <= 0 || art.height <= 0 || art.source_height <= 0 || hdc.is_invalid() {
+        if art.width <= 0
+            || art.height <= 0
+            || art.source_width <= 0
+            || art.source_height <= 0
+            || hdc.is_invalid()
+        {
             return false;
         }
         let (width, height) = (art.width, art.height);
@@ -3190,55 +3261,134 @@ mod windows_impl {
     }
 
     /// Places the skin artwork above the candidate bar. Both cats scale by
-    /// their own asset aspect; the silver cat's paws reach
-    /// `CAT_PAW_OVERLAP` logical pixels into the bar, the waving cat keeps its
-    /// original placement.
+    /// their own asset aspect, and a popup too narrow for the full artwork
+    /// shrinks it in both directions instead of squashing it. The silver cat's
+    /// asset carries its paw band below the body bottom edge, so the artwork is
+    /// placed with that edge exactly on the bar's top edge and only the paw
+    /// band reaches into the bar; the waving cat keeps its own bottom edge on
+    /// the bar.
     fn cat_art(skin: Skin, dpi: u32, layout: &PopupLayout) -> Option<CatArt> {
         if layout.cat_rise <= 0 || !matches!(skin, Skin::WavingCat | Skin::SilverCat) {
             return None;
         }
-        let (source, source_height, overlap, premultiplied) = match skin {
+        let (source, (source_width, source_height), body_bottom, premultiplied) = match skin {
             // Measured: the waving cat bytes are premultiplied alpha, the
             // silver cat bytes are straight alpha.
-            Skin::WavingCat => (WAVING_CAT_BGRA, WAVING_CAT_ART_HEIGHT, 0, true),
+            Skin::WavingCat => (
+                WAVING_CAT_BGRA,
+                WAVING_CAT_ART_SIZE,
+                WAVING_CAT_ART_SIZE.1,
+                true,
+            ),
             Skin::SilverCat => (
                 SILVER_CAT_BGRA,
-                SILVER_CAT_ART_HEIGHT,
-                scaled(CAT_PAW_OVERLAP, dpi),
+                SILVER_CAT_ART_SIZE,
+                SILVER_CAT_BODY_BOTTOM,
                 false,
             ),
             _ => return None,
         };
-        if source.len() != (CAT_ART_WIDTH * source_height * 4) as usize {
+        // The standard rise reproduces the documented `CAT_PAW_OVERLAP` band.
+        debug_assert_eq!(
+            silver_paw_overlap(scaled(60, dpi)),
+            scaled(CAT_PAW_OVERLAP, dpi)
+        );
+        if source.len() != (source_width * source_height * 4) as usize {
             return None;
         }
-        let height = layout.cat_rise.saturating_add(overlap);
-        let width = (height * CAT_ART_WIDTH / source_height).max(1);
         let right = layout.viewport.right - scaled(8, dpi);
-        let left = (right - width).max(layout.viewport.left);
-        let width = right.saturating_sub(left);
-        if width <= 0 || height <= 0 {
+        let available = right.saturating_sub(layout.viewport.left);
+        if available <= 0 {
+            return None;
+        }
+        // At full size the artwork draws its paw band below the body bottom
+        // edge into the bar; a narrower viewport shrinks the artwork with its
+        // aspect ratio, which narrows that band in proportion.
+        let paw_rows = source_height - body_bottom;
+        let overlap = if paw_rows > 0 {
+            silver_paw_overlap(layout.cat_rise)
+        } else {
+            0
+        };
+        let full_height = layout.cat_rise.saturating_add(overlap);
+        let mut height = full_height;
+        let mut width = (height * source_width / source_height).max(1);
+        if width > available {
+            height = (available * source_height / source_width).max(1);
+            width = (height * source_width / source_height).max(1);
+        }
+        // Where the asset's body bottom row lands in the drawn artwork, so the
+        // edge stays on the bar's top edge at every size.
+        let top = layout.cat_rise - ((height * body_bottom + source_height / 2) / source_height);
+        let left = right.saturating_sub(width);
+        if width <= 0 || height <= 0 || top < 0 || left < layout.viewport.left {
             return None;
         }
         Some(CatArt {
             left,
-            top: 0,
+            top,
             width,
             height,
             source,
+            source_width,
             source_height,
             premultiplied,
+        })
+    }
+
+    /// Rows the silver cat's paw band reaches into the candidate bar. The asset
+    /// keeps the body bottom edge at row `SILVER_CAT_BODY_BOTTOM` and the paw
+    /// band below it, so the band is the same fraction of the artwork however
+    /// tall the rise is: scaling it onto the bar keeps the body's bottom edge
+    /// on the bar's top edge at any DPI and any rise.
+    fn silver_paw_overlap(cat_rise: i32) -> i32 {
+        if cat_rise <= 0 {
+            return 0;
+        }
+        let paw_rows = SILVER_CAT_ART_SIZE.1 - SILVER_CAT_BODY_BOTTOM;
+        ((cat_rise * paw_rows + SILVER_CAT_BODY_BOTTOM / 2) / SILVER_CAT_BODY_BOTTOM).max(1)
+    }
+
+    /// Backdrop of the settings preview control: the dialog's white content
+    /// panel, never a skin's own background.
+    const PREVIEW_BACKDROP: u32 = 0x00ff_ffff;
+
+    /// The candidate window a preview control shows: the artwork rise plus the
+    /// candidate bar, centred in the control. The control is taller than the
+    /// window it previews, and its unused rows keep the dialog backdrop instead
+    /// of a band of skin background.
+    fn preview_window(client: RECT, dpi: u32, skin: Skin) -> Option<RECT> {
+        let (width, height) = (client.right - client.left, client.bottom - client.top);
+        if width <= 0 || height <= 0 {
+            return None;
+        }
+        // The rise the popup itself would reserve at this size.
+        let rise = popup_cat_rise(width, height, dpi, skin);
+        let window = (rise + bar_height(dpi)).min(height);
+        let top = client.top + (height - window) / 2;
+        Some(RECT {
+            left: client.left,
+            top,
+            right: client.right,
+            bottom: top + window,
         })
     }
 
     pub(crate) fn paint_skin_preview(hdc: HDC, client: RECT, dpi: u32, theme: Theme, skin: Skin) {
         if let Some(mut frame) = FrameSurface::try_new(client) {
             if let Some(composition) = paint_sample(frame.dc, client, dpi, theme, skin) {
-                if frame.finish(composition, Some(0xffffff)) && frame.copy_to(hdc) {
+                // The composited frame turns everything the candidate window
+                // does not cover into the dialog backdrop, so the control never
+                // paints a band of skin background below its bar.
+                if frame.finish(composition, Some(PREVIEW_BACKDROP))
+                    && frame.copy_to_at(hdc, client.left, client.top)
+                {
                     return;
                 }
             }
         }
+        // Failure path: paint the preview straight onto the control's DC.
+        fill_rect(hdc, &client, COLORREF(PREVIEW_BACKDROP));
         let _ = paint_sample(hdc, client, dpi, theme, skin);
     }
 
@@ -3264,12 +3414,58 @@ mod windows_impl {
         skin: Skin,
     ) -> Option<FrameComposition> {
         let (skin, palette) = Appearance { theme, skin }.resolve();
-        fill_rect(hdc, &client, COLORREF(palette.background));
+        // The control is taller than the candidate window it previews: the
+        // window is drawn at its own height in the middle of the control and
+        // the rows around it stay the dialog backdrop.
+        let window = preview_window(client, dpi, skin)?;
+        let local = RECT {
+            left: 0,
+            top: 0,
+            right: window.right - window.left,
+            bottom: window.bottom - window.top,
+        };
+        // The dialog backdrop first: the candidate window covers only its own
+        // rows, and every other row of the control keeps this colour through
+        // the compositor instead of a band of skin background.
+        fill_rect(hdc, &client, COLORREF(PREVIEW_BACKDROP));
+        let saved = unsafe { SaveDC(hdc) };
+        if saved == 0 {
+            return None;
+        }
+        // The layout works in window coordinates; the DC is shifted to match.
+        unsafe {
+            let _ = SetViewportOrgEx(hdc, window.left, window.top, None);
+        }
+        let painted = paint_preview_window(hdc, local, dpi, palette, skin);
+        let _ = unsafe { RestoreDC(hdc, saved) };
+        let composition = painted?;
+        // Report the composition in the control's coordinates, which is what
+        // the frame compositor works in.
+        Some(FrameComposition {
+            dpi: composition.dpi,
+            bar_top: window.top + composition.bar_top,
+            art: composition.art.map(|art| CatArt {
+                left: art.left + window.left,
+                top: art.top + window.top,
+                ..art
+            }),
+        })
+    }
+
+    /// Paints one candidate window into `window`, the DC's own coordinates.
+    fn paint_preview_window(
+        hdc: HDC,
+        window: RECT,
+        dpi: u32,
+        palette: PopupPalette,
+        skin: Skin,
+    ) -> Option<FrameComposition> {
+        fill_rect(hdc, &window, COLORREF(palette.background));
         let Some(_font) = PaintFont::new(hdc, dpi) else {
             return None;
         };
         let sample = preview_sample();
-        let bounds = PopupSize::new(client.right, client.bottom);
+        let bounds = PopupSize::new(window.right, window.bottom);
         let layout = PopupLayout::for_paint_dc(&sample, dpi, bounds, None, Some(hdc), skin);
         let composition = layout_composition(skin, dpi, &layout);
         unsafe {
@@ -4822,7 +5018,7 @@ mod windows_impl {
                             );
                         }
                         let back_buffer = FrameSurface::new(popup.hwnd);
-                        assert!(surface.copy_to(back_buffer.dc), "opaque candidate copy failed");
+                        assert!(surface.copy_to_at(back_buffer.dc, 0, 0), "opaque candidate copy failed");
                         assert!(surface.finish(composition, Some(0xf4f6f8)));
                         let button = {
                             let state = popup.state.as_ref().unwrap().borrow();
@@ -6101,6 +6297,125 @@ mod windows_impl {
             }
         }
 
+        /// A popup narrower than the artwork shrinks the cat with its aspect
+        /// ratio instead of squashing it: the drawn artwork keeps the asset's
+        /// proportions, the body bottom edge still lands on the bar's top edge
+        /// and only the (now narrower) paw band reaches into the bar.
+        #[test]
+        fn narrow_popup_scales_the_cat_instead_of_squashing_it() {
+            for (skin, name_zh) in Skin::CHOICES {
+                if !matches!(skin, Skin::WavingCat | Skin::SilverCat) {
+                    continue;
+                }
+                let (source_width, source_height, body_bottom) = match skin {
+                    Skin::SilverCat => (
+                        SILVER_CAT_ART_SIZE.0,
+                        SILVER_CAT_ART_SIZE.1,
+                        SILVER_CAT_BODY_BOTTOM,
+                    ),
+                    _ => (
+                        WAVING_CAT_ART_SIZE.0,
+                        WAVING_CAT_ART_SIZE.1,
+                        WAVING_CAT_ART_SIZE.1,
+                    ),
+                };
+                for dpi in [96, 144, 192] {
+                    // Logical content widths from just above the artwork's own
+                    // width gate up to a popup that holds the whole cat.
+                    for logical in [100, 108, 116, 124, 132, 140, 152] {
+                        let mut snapshot = long_snapshot();
+                        snapshot.candidates = ["你好", "您好"]
+                            .into_iter()
+                            .map(|word| crate::engine::Candidate::new(word, ""))
+                            .collect();
+                        snapshot.highlighted = Some(0);
+                        snapshot.page = 0;
+                        snapshot.page_count = 1;
+                        let bounds = PopupSize::new(
+                            scaled(logical, dpi) + scaled(32, dpi),
+                            scaled(60, dpi) + bar_height(dpi),
+                        );
+                        let layout =
+                            PopupLayout::new_with_skin(&snapshot, dpi, bounds, None, skin);
+                        let label = format!("{name_zh}-{dpi}-{logical}");
+                        assert_eq!(
+                            layout.cat_rise,
+                            scaled(60, dpi),
+                            "{label}: the artwork rise"
+                        );
+                        let art = cat_art(skin, dpi, &layout).expect("artwork");
+                        let left_edge = layout.viewport.left;
+                        let right_edge = layout.viewport.right - scaled(8, dpi);
+                        let available = right_edge - left_edge;
+                        assert_eq!(
+                            art.left + art.width,
+                            right_edge,
+                            "{label}: the artwork is not right aligned"
+                        );
+                        assert!(
+                            art.left >= left_edge,
+                            "{label}: the artwork left the viewport"
+                        );
+                        // The drawn artwork keeps the asset's aspect ratio: a
+                        // squashed cat would be wider for the same height.
+                        assert!(
+                            (art.width * source_height - art.height * source_width).abs()
+                                < source_height,
+                            "{label}: {}x{} is not the {source_width}x{source_height} asset's \
+                             aspect ratio",
+                            art.width,
+                            art.height
+                        );
+                        // The body bottom edge sits on the bar's top edge, so
+                        // only the paw band is inside the bar and never the 8
+                        // logical pixel text inset.
+                        let body_row =
+                            (art.height * body_bottom + source_height / 2) / source_height;
+                        assert_eq!(
+                            art.top + body_row,
+                            layout.cat_rise,
+                            "{label}: the body bottom edge left the bar top"
+                        );
+                        let inside = art.top + art.height - (art.top + body_row);
+                        assert!(
+                            (0..=scaled(CAT_PAW_OVERLAP, dpi)).contains(&inside),
+                            "{label}: {inside} artwork rows reach into the bar"
+                        );
+                        assert!(
+                            inside < scaled(8, dpi),
+                            "{label}: the artwork reached the candidate text inset"
+                        );
+                        // Full height only while the viewport can hold the full
+                        // width; otherwise both directions shrink.
+                        let expected_height = layout.cat_rise
+                            + if skin == Skin::SilverCat {
+                                silver_paw_overlap(layout.cat_rise)
+                            } else {
+                                0
+                            };
+                        let full_width = (expected_height * source_width / source_height).max(1);
+                        if full_width <= available {
+                            assert_eq!(
+                                (art.width, art.height),
+                                (full_width, expected_height),
+                                "{label}: the artwork shrank although it fits"
+                            );
+                        } else {
+                            assert!(
+                                art.width <= available && available - art.width <= 1,
+                                "{label}: the shrunk width {} does not fill {available} pixels",
+                                art.width
+                            );
+                            assert!(
+                                art.height < expected_height,
+                                "{label}: the artwork was squashed instead of shrunk"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
         #[test]
         fn settings_preview_shows_only_the_bar_and_the_skin_artwork() {
             // 614x88 is the real settings preview control at 96 DPI.
@@ -6113,68 +6428,151 @@ mod windows_impl {
                             right: scaled(614, dpi),
                             bottom: scaled(88, dpi),
                         };
-                        let mut frame = FrameSurface::try_new(client).unwrap();
-                        let composition = paint_sample(frame.dc, client, dpi, theme, skin).unwrap();
-                        assert!(frame.finish(composition, Some(0xffffff)));
+                        let window = preview_window(client, dpi, skin).unwrap();
+                        let bar = bar_height(dpi);
+                        let rise = popup_cat_rise(
+                            client.right - client.left,
+                            client.bottom - client.top,
+                            dpi,
+                            skin,
+                        );
+                        let label = format!("{skin:?} {theme_name} {dpi}");
+                        let window_size =
+                            PopupSize::new(window.right - window.left, window.bottom - window.top);
+                        // The preview draws the candidate window itself: the bar
+                        // alone without artwork, the bar plus its rise with it.
+                        assert_eq!(
+                            window_size.height,
+                            bar + rise,
+                            "{label}: the preview is not as tall as the candidate window"
+                        );
+                        if matches!(skin, Skin::WavingCat | Skin::SilverCat) {
+                            assert!(rise > 0, "{label}: a cat skin preview lost its rise");
+                        } else {
+                            assert_eq!(rise, 0, "{label}: a skin without artwork reserved a rise");
+                            assert_eq!(
+                                window_size.height,
+                                bar,
+                                "{label}: the preview is not the candidate bar alone"
+                            );
+                        }
+                        // It sits in the middle of the control and never leaves it.
+                        assert!(
+                            window.top >= client.top && window.bottom <= client.bottom,
+                            "{label}: the preview window escapes the control"
+                        );
+                        assert!(
+                            (window.top - client.top - (client.bottom - window.bottom)).abs() <= 1,
+                            "{label}: the preview window is not centred in the control"
+                        );
+                        // Painting that size is the layout a real popup of the
+                        // same size computes, so the preview cannot invent its
+                        // own bar height or rise.
+                        let sample = preview_sample();
+                        let layout =
+                            PopupLayout::new_with_skin(&sample, dpi, window_size, None, skin);
+                        let composition = layout_composition(skin, dpi, &layout);
+                        assert_eq!(
+                            layout.size.height, window_size.height,
+                            "{label}: the painted layout is not the centred window"
+                        );
+                        assert_eq!(
+                            composition.bar_top, rise,
+                            "{label}: the preview bar top is not the popup's rise"
+                        );
+                        let settled = PopupLayout::settled_with_skin(
+                            &sample,
+                            dpi,
+                            PopupSize::new(2048, 1152),
+                            None,
+                            skin,
+                        );
+                        assert_eq!(
+                            settled.size.height,
+                            bar + if rise > 0 { scaled(60, dpi) } else { 0 },
+                            "{label}: the real popup reserves a different height"
+                        );
+                        // Paint the control the way WM_DRAWITEM does.
+                        let control = FrameSurface::try_new(client).unwrap();
+                        paint_skin_preview(control.dc, client, dpi, theme, skin);
                         let (w, h) = (client.right as usize, client.bottom as usize);
-                        let pixels = frame.pixels();
+                        let pixels = control.pixels();
                         let (_, palette) = Appearance { theme, skin }.resolve();
                         // COLORREF stores red in the low byte; DIB pixels are 0x00RRGGBB.
                         let background = palette.background.swap_bytes() >> 8;
-                        let mut bar = 0;
+                        let mut bar_pixels = 0;
                         for y in 0..h {
                             for x in 0..w {
                                 let pixel = pixels[y * w + x];
-                                assert_eq!(
-                                    pixel >> 24,
-                                    255,
-                                    "{skin:?} {theme_name} {dpi}: the preview stays opaque"
-                                );
+                                assert_eq!(pixel >> 24, 255, "{label}: the preview stays opaque");
                                 let rgb = pixel & 0x00ff_ffff;
-                                let in_art = composition.art.is_some_and(|art| {
-                                    (x as i32) >= art.left
-                                        && (x as i32) < art.left + art.width
-                                        && (y as i32) >= art.top
-                                        && (y as i32) < art.top + art.height
-                                });
-                                if (y as i32) < composition.bar_top && !in_art {
-                                    // The preview backdrop, never a blank skin band.
+                                let inside = (x as i32) >= window.left
+                                    && (x as i32) < window.right
+                                    && (y as i32) >= window.top
+                                    && (y as i32) < window.bottom;
+                                if !inside {
+                                    // The dialog backdrop, never skin background:
+                                    // the rows below the preview window stay empty.
                                     assert_eq!(
-                                        rgb, 0x00ff_ffff,
-                                        "{skin:?} {theme_name} {dpi}: blank band at {x},{y}"
+                                        rgb, PREVIEW_BACKDROP,
+                                        "{label}: skin background escaped the preview at {x},{y}"
+                                    );
+                                    continue;
+                                }
+                                let row = y as i32 - window.top;
+                                let column = x as i32 - window.left;
+                                let covered = composition.art.is_some_and(|art| {
+                                    column >= art.left
+                                        && column < art.left + art.width
+                                        && row >= art.top
+                                        && row < art.top + art.height
+                                });
+                                if row < composition.bar_top && !covered {
+                                    // The window is transparent above its bar
+                                    // except for the artwork.
+                                    assert_eq!(
+                                        rgb, PREVIEW_BACKDROP,
+                                        "{label}: blank skin band above the bar at {x},{y}"
                                     );
                                 }
-                                if rgb == background {
-                                    bar += 1;
+                                if row >= composition.bar_top && rgb == background {
+                                    bar_pixels += 1;
                                 }
                             }
                         }
-                        // The candidate bar is still painted on the preview.
+                        // The candidate bar is still painted on the preview, at
+                        // the bar's own height instead of the whole control.
+                        let bar_area = window_size.width as usize
+                            * (window_size.height - composition.bar_top) as usize;
                         assert!(
-                            bar > (w * h) / 5,
-                            "{skin:?} {theme_name} {dpi}: the preview lost its candidate bar"
+                            bar_pixels > bar_area / 2,
+                            "{label}: the preview lost its candidate bar"
                         );
                         if let Some(art) = composition.art {
                             let mut artwork = 0;
-                            for y in art.top.max(0)..(art.top + art.height).min(h as i32) {
-                                for x in art.left.max(0)..(art.left + art.width).min(w as i32) {
+                            for row in art.top.max(0)..art.top + art.height {
+                                let y = window.top + row;
+                                if y >= window.bottom {
+                                    break;
+                                }
+                                for x in art.left.max(0)..(art.left + art.width).min(window.right) {
                                     if pixels[y as usize * w + x as usize] & 0x00ff_ffff
-                                        != 0x00ff_ffff
+                                        != PREVIEW_BACKDROP
                                     {
                                         artwork += 1;
                                     }
                                 }
                             }
-                            assert!(artwork > 0, "{skin:?} {theme_name} {dpi}: no artwork");
+                            assert!(artwork > 0, "{label}: no artwork on the preview");
                         } else if composition.bar_top != 0 {
-                            panic!("{skin:?}: a rise without artwork");
+                            panic!("{label}: a rise without artwork");
                         }
                         let name = if skin == Skin::FirstLight {
                             theme_name.to_owned()
                         } else {
                             format!("{name_zh}-{theme_name}")
                         };
-                        frame.save(&format!("preview-{name}-{dpi}"));
+                        control.save(&format!("preview-{name}-{dpi}"));
                     }
                 }
             }
