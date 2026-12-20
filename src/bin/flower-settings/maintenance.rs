@@ -633,7 +633,7 @@ struct LexiconUpdate {
 }
 
 /// Picks the lexicon package of the newest stable `vX.Y.Z` release. A release
-/// that publishes no `flower-lexicon-<版本>.tsv` attachment cannot update
+/// that publishes no `flower-lexicon-<版本>.bin` attachment cannot update
 /// anything and says so instead of silently using an older package.
 /// `installed` is the version recorded in the local manifest; `None` means no
 /// package has been installed yet, so the first update installs whatever the
@@ -668,7 +668,7 @@ fn select_lexicon(
     };
     let tag = release.tag_name;
     let version = tag.strip_prefix('v').ok_or(bad)?.to_owned();
-    let name = format!("flower-lexicon-{version}.tsv");
+    let name = format!("flower-lexicon-{version}.bin");
     let checksum_name = format!("{name}.sha256");
     let (mut package, mut checksum) = (None, None);
     for asset in release.assets {
@@ -737,7 +737,7 @@ pub fn run_lexicon() -> Result<(), String> {
     result
 }
 
-/// Downloads, verifies and installs `flower-lexicon-<版本>.tsv` into the current
+/// Downloads, verifies and installs `flower-lexicon-<版本>.bin` into the current
 /// user's data directory. The previously installed package is kept on any
 /// failure, and the temporary download is always removed.
 fn update_lexicon() -> Result<(), String> {
@@ -1157,8 +1157,8 @@ mod tests {
             None => println!("GitCode repository has no stable release yet"),
         }
     }
-    const LEXICON: &str = "flower-lexicon-0.6.12.tsv";
-    const LEXICON_CHECKSUM: &str = "flower-lexicon-0.6.12.tsv.sha256";
+    const LEXICON: &str = "flower-lexicon-0.6.12.bin";
+    const LEXICON_CHECKSUM: &str = "flower-lexicon-0.6.12.bin.sha256";
     /// Same attachment shape as [`listed`], plus the lexicon package that
     /// releases since 0.6.12 ship next to the installer.
     fn listed_with_lexicon() -> Vec<Release> {
@@ -1181,8 +1181,8 @@ mod tests {
                   {"browser_download_url": "https://raw.gitcode.com/axflower/flower/archive/refs/heads/v0.6.12.zip", "name": "v0.6.12.zip", "type": "source"},
                   {"browser_download_url": "https://gitcode.com/axflower/flower/releases/download/v0.6.12/flower-0.6.12-windows-x64-setup.exe", "name": "flower-0.6.12-windows-x64-setup.exe", "type": "attach", "id": 3001},
                   {"browser_download_url": "https://gitcode.com/axflower/flower/releases/download/v0.6.12/flower-0.6.12-windows-x64-setup.exe.sha256", "name": "flower-0.6.12-windows-x64-setup.exe.sha256", "type": "attach", "id": 3002},
-                  {"browser_download_url": "https://gitcode.com/axflower/flower/releases/download/v0.6.12/flower-lexicon-0.6.12.tsv", "name": "flower-lexicon-0.6.12.tsv", "type": "attach", "id": 3003},
-                  {"browser_download_url": "https://gitcode.com/axflower/flower/releases/download/v0.6.12/flower-lexicon-0.6.12.tsv.sha256", "name": "flower-lexicon-0.6.12.tsv.sha256", "type": "attach", "id": 3004}
+                  {"browser_download_url": "https://gitcode.com/axflower/flower/releases/download/v0.6.12/flower-lexicon-0.6.12.bin", "name": "flower-lexicon-0.6.12.bin", "type": "attach", "id": 3003},
+                  {"browser_download_url": "https://gitcode.com/axflower/flower/releases/download/v0.6.12/flower-lexicon-0.6.12.bin.sha256", "name": "flower-lexicon-0.6.12.bin.sha256", "type": "attach", "id": 3004}
                 ]
               },
               {"tag_name": "v0.6.13-rc", "prerelease": false, "name": "nightly", "assets": []},
@@ -1240,7 +1240,9 @@ mod tests {
         let bad = "发布信息无效，已停止更新。";
         // 最新稳定发布不带词库附件（例如当前 0.6.11）。
         let mut releases = listed_with_lexicon();
-        releases[1].assets.retain(|a| !a.name.ends_with(".tsv"));
+        releases[1]
+            .assets
+            .retain(|a| !a.name.starts_with("flower-lexicon-"));
         assert_eq!(
             select_lexicon(releases, None).err().unwrap(),
             "该版本没有提供可更新的词库。"

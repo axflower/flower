@@ -1,6 +1,6 @@
 //! 可独立升级的词库包：本地存放、清单与运行时加载。
 //!
-//! 设置程序把下载并校验过的 `flower-lexicon-<版本>.tsv` 写到
+//! 设置程序把下载并校验过的 `flower-lexicon-<版本>.bin` 写到
 //! `%LOCALAPPDATA%\Flower\lexicon\current.tsv`，旁边记录 `manifest.json`。
 //! 输入法只把该文件当作个人词典之外的额外 overlay：文件缺失、损坏或
 //! 解析失败时静默忽略，绝不让输入不可用，也不改动内置词库。

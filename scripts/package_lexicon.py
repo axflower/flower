@@ -2,7 +2,7 @@
 """把内置扩展词表打成一个可独立升级的 Flower 词库包。
 
 输入：`data/lexicon/*.tsv`（三列 TSV：读音、文本、正整数权重，与内置词表同格式）。
-输出：`flower-lexicon-<版本>.tsv` 与其侧车 `flower-lexicon-<版本>.tsv.sha256`
+输出：`flower-lexicon-<版本>.bin` 与其侧车 `flower-lexicon-<版本>.bin.sha256`
 （内容为 `<哈希>  <文件名>`）。设置页的「更新词库」按同样的文件名从 gitcode
 发布附件下载并校验，因此这里生成的名字与侧车格式必须与发布保持一致。
 
@@ -107,7 +107,7 @@ def build_package(
         raise PackagingError(
             f"词库包 {len(payload)} 字节，超过输入法读取上限 {MAX_PACKAGE_BYTES} 字节。"
         )
-    name = f"{PACKAGE_PREFIX}{version}.tsv"
+    name = f"{PACKAGE_PREFIX}{version}.bin"
     package = output_dir / name
     checksum = output_dir / f"{name}.sha256"
     if not force:
