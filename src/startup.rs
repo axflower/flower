@@ -181,7 +181,9 @@ pub fn migrate_previous(previous: &Path, current: &Path) -> Result<(), String> {
     registry::set(current, false, Some(previous))
 }
 
-#[cfg(test)]
+// The startup entry is a Windows Run value addressed by Windows absolute
+// paths; the expectations below only hold on that platform.
+#[cfg(all(test, windows))]
 mod tests {
     use super::*;
     use std::cell::{Cell, RefCell};
