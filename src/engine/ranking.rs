@@ -497,7 +497,9 @@ fn phrase_link_bonus(prefix: &str, text: &str) -> i64 {
         "再聊" | "再说" | "再见" if prefix.ends_with("明天") || prefix.ends_with("下次") => {
             640
         }
-        "呀" | "啦" | "呢" | "嘛" | "啊" | "吧"
+        // A spoken closing particle after a finished action or a standing
+        // phrase: 下班呀, 好的吧, 工作哦.
+        "呀" | "啦" | "呢" | "嘛" | "啊" | "吧" | "哦" | "噢" | "喔"
             if [
                 "下班",
                 "上班",
@@ -512,6 +514,7 @@ fn phrase_link_bonus(prefix: &str, text: &str) -> i64 {
                 "干什么",
                 "睡觉",
                 "走了",
+                "工作",
                 "好",
                 "行",
                 "对",

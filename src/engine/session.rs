@@ -728,6 +728,7 @@ impl PinyinSession {
         self.page_size = page_size;
         let selected = self.selected_identity();
         self.apply_first_page_quotas();
+        self.apply_emoji_page_quotas();
         self.rebuild_pages();
         self.restore_selected_identity(selected);
         Ok(())
@@ -1056,6 +1057,7 @@ impl PinyinSession {
         self.choices.insert(insertion, choice);
         self.rebuild_display_candidates();
         self.apply_first_page_quotas();
+        self.apply_emoji_page_quotas();
         self.rebuild_pages();
         self.restore_selected_identity(selected);
         self.snapshot(true)
@@ -1351,6 +1353,7 @@ impl PinyinSession {
         }
         self.rebuild_display_candidates();
         self.apply_first_page_quotas();
+        self.apply_emoji_page_quotas();
         self.page = 0;
         self.highlighted = if self.candidates.is_empty() {
             None
@@ -1359,6 +1362,38 @@ impl PinyinSession {
         };
         self.page_ranges.clear();
         self.rebuild_pages();
+    }
+
+    /// Keeps at most one emoticon (颜文字) candidate per candidate window page.
+    ///
+    /// Emoticons are moved next to the leading word while decoding, so several of
+    /// them can land on the first page and crowd out ordinary words. Anything past
+    /// the first emoticon of a page is dropped from the real choices; the ordinary
+    /// candidates behind it simply move up into the freed slot. Pages are still
+    /// cut by `page_size` afterwards, so each window shows one emoticon at most.
+    fn apply_emoji_page_quotas(&mut self) {
+        if !self.emoji_candidates || self.page_size == 0 || self.choices.len() <= 1 {
+            return;
+        }
+        if !self.choices.iter().any(|choice| choice.emoji) {
+            return;
+        }
+        let mut kept_choices = Vec::with_capacity(self.choices.len());
+        let mut kept_candidates = Vec::with_capacity(self.candidates.len());
+        let mut pages_with_emoji = std::collections::HashSet::new();
+        for (choice, candidate) in self.choices.drain(..).zip(self.candidates.drain(..)) {
+            if choice.emoji {
+                // The page a choice would occupy after the dropped ones are gone.
+                let page = kept_choices.len() / self.page_size;
+                if !pages_with_emoji.insert(page) {
+                    continue;
+                }
+            }
+            kept_choices.push(choice);
+            kept_candidates.push(candidate);
+        }
+        self.choices = kept_choices;
+        self.candidates = kept_candidates;
     }
 
     /// Reorder real choices only, after display deduplication. The unselected
@@ -1759,7 +1794,10 @@ impl PinyinSession {
             return true;
         };
         let exact = top.candidate.comment.replace('\'', "") == self.raw;
-        let weak = top.abbreviated > 0 || top.events.len() >= 2;
+        // A candidate that does not spell out the whole input, or that has to be
+        // read as several syllables, is weak enough to give way to a familiar
+        // repair of the whole input.
+        let weak = top.abbreviated > 0 || top.events.len() >= 2 || !exact;
         let frequency = super::spoken_ranking::bonus(&repair.candidate.text);
         let familiar = matches!(
             repair.candidate.text.as_str(),

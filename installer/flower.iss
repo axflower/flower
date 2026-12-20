@@ -100,7 +100,6 @@ Name: "{commonprograms}\Flower\Flower 设置"; Filename: "{app}\versions\{#Build
 
 [Run]
 Filename: "{app}\versions\{#BuildId}\flower-settings.exe"; Parameters: "--start-input-method"; Description: "启动 Flower"; Flags: postinstall skipifsilent runasoriginaluser; Check: CanStartFlower
-Filename: "{app}\versions\{#BuildId}\flower-settings.exe"; Parameters: "--enable-startup"; Description: "开机自启动"; Flags: postinstall unchecked skipifsilent runasoriginaluser; Check: CanStartFlower
 Filename: "{app}\versions\{#BuildId}\flower-settings.exe"; Parameters: "--set-default"; Description: "设置 Flower 为默认输入法"; Flags: postinstall skipifsilent runasoriginaluser; Check: CanStartFlower
 
 [Code]
@@ -492,6 +491,24 @@ begin
     Result := '安装目录复检未通过：路径结构不受支持或实际无法访问。请返回目录页重新选择；安装器不会修改已有目录权限。';
 end;
 
+{ Completion no longer offers a startup checkbox: a first install enables the
+  startup entry for the original (non-elevated) user. Upgrades keep migrating
+  whatever the user had chosen. Failures only reach the install log. }
+procedure EnableStartupForOriginalUser;
+var
+  ExitCode: Integer;
+begin
+  if not CanStartFlowerPayload then begin
+    Log('Flower startup entry skipped: installed payload is not runnable.');
+    Exit;
+  end;
+  if ExecAsOriginalUser(PayloadDir + '\flower-settings.exe', '--enable-startup',
+    PayloadDir, SW_HIDE, ewWaitUntilTerminated, ExitCode) then
+    Log('Flower enable-startup exit code: ' + IntToStr(ExitCode))
+  else
+    Log('Flower enable-startup could not be started.');
+end;
+
 procedure CurStepChanged(CurStep: TSetupStep);
 var
   ExitCode: Integer;
@@ -516,6 +533,8 @@ begin
       SW_HIDE, ewWaitUntilTerminated, ExitCode) then begin
       Log('Flower register exit code: ' + IntToStr(ExitCode));
       RegistrationFailed := (ExitCode <> 0) or (not OwnedRegistrationComplete);
+      { A first install enables startup for the invoking user without asking. }
+      if not RegistrationFailed then EnableStartupForOriginalUser;
     end;
   end;
   if RegistrationFailed then begin
@@ -534,6 +553,29 @@ begin
   if (CurPageID = wpFinished) and RegistrationFailed then
     WizardForm.FinishedLabel.Caption :=
       'Flower 注册失败。文件和卸载入口已保留，不能将本次安装视为成功。请查看安装日志并修复或卸载后重试。';
+end;
+
+{ The stock "Browse..." button stays on the page; it opens Inno's own folder
+  dialog, which carries the "New folder" button. Whatever the user creates or
+  picks there only fills the destination box: NextButtonClick still runs the
+  unchanged SafeInstallPath / InstallRootAvailable checks on it. }
+procedure BrowseDirectoryClick(Sender: TObject);
+var
+  Directory: String;
+begin
+  Directory := WizardDirValue;
+  if not BrowseForFolder('请选择 Flower 的安装位置：', Directory, True) then Exit;
+  Directory := RemoveBackslashUnlessRoot(Directory);
+  if Directory = '' then Exit;
+  { Inno refreshes its disk-space label and Next button from DirEdit; keep Next
+    enabled explicitly so a stale page state cannot block leaving here. }
+  WizardForm.DirEdit.Text := Directory;
+  WizardForm.NextButton.Enabled := True;
+end;
+
+procedure InitializeWizard;
+begin
+  WizardForm.DirBrowseButton.OnClick := @BrowseDirectoryClick;
 end;
 
 function GetCustomSetupExitCode: Integer;

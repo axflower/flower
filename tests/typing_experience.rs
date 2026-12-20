@@ -947,3 +947,104 @@ fn sentence_fallback_survives_the_composition_gate() {
         );
     }
 }
+
+#[test]
+fn meaningless_concatenations_are_never_offered() {
+    // 用户反例的三族同音拼接：xīwàngshìba（希望是罢）、cíku bā o（词库罢哦）、
+    // lóng què shí huì（龙确实会）。事件数、句末语气词和简拼都不再单独放行，
+    // 这些文本不得出现在任何候选里。
+    for (raw, rejected) in [
+        (
+            "xiwangshiba",
+            &[
+                "希望是罢",
+                "希望是把",
+                "希望是八",
+                "希望是爸",
+                "希望是拔",
+                "希望是巴",
+                "希望事罢",
+                "希望世罢",
+                "希望士罢",
+                "西望是罢",
+                "希忘是罢",
+            ][..],
+        ),
+        (
+            "cikubao",
+            &[
+                "词库罢哦",
+                "词库把哦",
+                "词库吧哦",
+                "词库八哦",
+                "词库爸哦",
+                "词库巴哦",
+                "词库罢噢",
+                "词库把噢",
+                "词库罢喔",
+                "词库把喔",
+                "此库罢哦",
+                "次库罢哦",
+            ][..],
+        ),
+        (
+            "longqueshui",
+            &[
+                "龙确实会",
+                "隆确实会",
+                "笼确实会",
+                "聋确实会",
+                "拢确实会",
+                "龙缺水",
+                "隆缺水",
+                "笼缺水",
+                "龙缺谁",
+            ][..],
+        ),
+    ] {
+        let r = type_raw(raw, 7);
+        let all = r.session().candidates();
+        assert!(!all.is_empty(), "{raw}: no candidates at all");
+        for word in rejected {
+            assert!(!all.iter().any(|c| c.text == *word), "{raw}: kept {word}");
+        }
+    }
+}
+
+#[test]
+fn real_sentences_and_pairs_survive_the_tightened_gate() {
+    for (raw, expected) in [
+        ("wan'dian'hui", "晚点回"),
+        ("deng'dai'yan'shou", "等待验收"),
+        ("yi'wan'cheng'chu'gao", "已完成初稿"),
+        ("qing'yu'yi'que'ren", "请予以确认"),
+        ("dao'lou'xia'gei'wo'da'dian'hua", "到楼下给我打电话"),
+        ("ni'wan'shang'ji'dian'dao", "你晚上几点到"),
+        ("wo'yao'mai'cai", "我要买菜"),
+        ("wo'men'zou'ba", "我们走吧"),
+        ("jian'wang'qiu", "捡网球"),
+        ("ta'jian'wang'qiu", "他捡网球"),
+        ("ta'jian'wang'qiu", "她捡网球"),
+        ("wo'shi'zhong'guo'ren", "我是中国人"),
+        ("xue'xi'ying'yu", "学习英语"),
+        ("kan'wan'dian'ying", "看完电影"),
+        ("da'kai'dian'nao", "打开电脑"),
+        ("ming'tian'gong'zuo", "明天工作"),
+        ("gong'zuo'o", "工作哦"),
+    ] {
+        let r = type_raw(raw, 7);
+        let all = r.session().candidates();
+        assert!(
+            all.iter().any(|c| c.text == expected),
+            "{raw}: lost {expected}"
+        );
+    }
+    let r = type_raw("wo'shi'zhong'guo'ren", 7);
+    assert!(
+        !r.session()
+            .candidates()
+            .iter()
+            .any(|c| c.text == "卧室中国人"),
+        "kept 卧室中国人"
+    );
+}

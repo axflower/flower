@@ -120,3 +120,49 @@
   plain 历史下引擎拼接只剩 34 条，全部在动宾表内。
 - native 测试并行执行会互相抢焦点，验收统一用 `--test-threads=1`。
 - 真机 TSF 输入与真实用户词库路径上的迁移仍需在实机复验。
+
+## 决策五：0.6.14 的拼接收紧（语气词须有前文、简拼不再豁免）
+
+- `sentence_shaped` 去掉「裸句末语气词」这一条：语气词不再是句子形状的理由
+  （`词库|罢|哦` 就是靠它混进来的）；`工作|哦` 改由 `closes_with_word` 认可。
+  「事件数 ≥ 3」保留：真正常用语的修补读音是逐词拼出来的（`学|如|逆水行舟`），
+  删掉会把它们一并删掉。
+- `closes_with_word`：
+  - 句末语气词必须被前一个事件认可——有相邻对语义证据、前事件本身是 ≥2 字整词，
+    或该语气词是已收录的对象词；
+  - 单字收尾白名单补 `见`、`后`（`一会儿|见`、`在受到|伤害|后`），单字收尾同样
+    要求前邻对带 `pair_evidence`。
+- 句级兜底补 `closes_with_word`，去重键从「末事件的文本」改成「末事件（读音, 文本）」：
+  读音不同的收尾不再互相顶掉（`龙|确实|会` 与 `龙|缺水`）。
+- 简拼（`abbreviated != 0`）不再免检：同样要 `pairs_supported && closes_with_word`，
+  并且首事件必须是整词（≥2 字）或 `sentence_shaped`（`longqueshui` 被缩写成
+  `龙|确实|会` 正是这条路放出来的）。整词简拼是单事件，在 `whole_word` 就已经放行。
+- `latin_free`：拼接里的每个事件都必须是汉字，英文词条不能充当中文短语的一环
+  （`金塔|in` 这类候选不再存在）。
+- `script_pure`：混着拉丁字母和汉字的候选只能是词表整行（`QQ空间`、`wifi密码`），
+  不能是拼接——`chatgpt` 的首字母解读造出的 `chat|光谱图`、`chat|高频头` 不再出现。
+  纯拉丁词（hello、ChatGPT、Excel）和纯汉字候选不受这条限制。
+- `whole_word`：只有一个事件、且事件文本等于候选文本（没有事件时也算，如英文词与
+  颜文字）才叫整词。`covered` / `remain` 的「已有整词覆盖」判定改用它，「只有一个
+  事件但不是整词」的候选要照常过门槛。
+- 拼写修复 `prefer_repair` 的 `weak` 增补「首候选没有把 raw 拼满（`comment` 去掉
+  分隔符后 ≠ raw）」：`jintain` 里只读 `/jin'tai/` 的 `金台` 属于没拼满的弱候选，
+  让位给 `今天`；`jintian` 的 `今天` 拼满了，照旧不让位。
+- 语气词规则加 `哦` / `噢` / `喔`，既有短语表补 `工作`（`工作哦`）。
+
+## 决策六：0.6.14 的回归入口
+
+- `tests/typing_experience.rs::meaningless_concatenations_are_never_offered`：44 条
+  禁止文本，覆盖 `希望是罢/把/八/爸/拔/巴`、`词库罢哦/把哦/吧哦/八哦/爸哦/巴哦/罢噢/
+  把噢/罢喔/把喔`、`龙|隆|笼|聋|拢 确实会`、`龙/隆/笼 缺水`、`龙缺谁` 等，断言它们
+  不出现在任何候选里。
+- `tests/typing_experience.rs::real_sentences_and_pairs_survive_the_tightened_gate`：
+  17 条保住清单（晚点回、等待验收、已完成初稿、请予以确认、到楼下给我打电话、
+  你晚上几点到、我要买菜、我们走吧、捡网球、他/她捡网球、我是中国人、学习英语、
+  看完电影、打开电脑、明天工作、工作哦），并要求 `wo'shi'zhong'guo'ren` 不出现
+  `卧室中国人`。
+- `transpositions_and_repeated_keys_have_a_safe_default` 守住 `jintain` / `shagnhai` /
+  `minngtian` / `nihoa` / `meiwnti` 的首候选仍是拼写修复。
+- `tests/latin_and_emoticon_candidates.rs::english_words_never_invent_a_latin_han_composition`
+  守住输入 `chatgpt` / `school` / `computer` / `teacher` / `student` 时不会出现
+  拉丁字母与汉字混排的拼接。

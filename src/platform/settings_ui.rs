@@ -7,14 +7,15 @@ use std::cell::RefCell;
 use std::ffi::c_void;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicIsize, Ordering},
     mpsc, Arc,
 };
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use windows::core::{Error as WindowsError, PCWSTR};
 use windows::Win32::Foundation::{
-    COLORREF, FALSE, HINSTANCE, HWND, LPARAM, LRESULT, RECT, TRUE, WPARAM,
+    COLORREF, FALSE, HINSTANCE, HMODULE, HWND, LPARAM, LRESULT, RECT, TRUE, WPARAM,
 };
 use windows::Win32::Graphics::Gdi::{
     CreateFontW, DeleteObject, GetSysColorBrush, SetBkMode, SetTextColor, UpdateWindow,
@@ -22,22 +23,29 @@ use windows::Win32::Graphics::Gdi::{
     FF_DONTCARE, FW_NORMAL, HDC, HFONT, HGDIOBJ, OUT_DEFAULT_PRECIS, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForSystem, GetDpiForWindow};
-use windows::Win32::UI::Input::KeyboardAndMouse::{SetFocus, VK_ESCAPE, VK_RETURN};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    EnableWindow, SendInput, SetFocus, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT,
+    KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, VIRTUAL_KEY, VK_ESCAPE, VK_RETURN,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetDlgCtrlID, GetMessageW,
-    GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, IsDialogMessageW, IsWindow,
-    LoadCursorW, MessageBoxW, MoveWindow, PostMessageW, PostQuitMessage, RegisterClassExW,
-    SendMessageW, SetDlgItemTextW, SetWindowLongPtrW, ShowWindow, TranslateMessage,
-    UnregisterClassW, BN_CLICKED, CBS_DROPDOWNLIST, CB_ADDSTRING, CB_ERR, CB_GETDROPPEDSTATE,
-    CB_SETCURSEL, CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, ES_AUTOHSCROLL, ES_NUMBER,
-    GWLP_USERDATA, HMENU, IDCANCEL, IDC_ARROW, IDOK, IDYES, MB_ICONERROR, MB_OK, MB_YESNO, MSG,
-    SW_SHOWNORMAL, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DPICHANGED,
-    WM_KEYDOWN, WM_NCCREATE, WM_NCDESTROY, WM_SYSCOLORCHANGE, WNDCLASSEXW, WS_CAPTION, WS_CHILD,
-    WS_EX_CONTROLPARENT, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
-    WS_VSCROLL,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClassNameW, GetDlgCtrlID,
+    GetForegroundWindow, GetMessageW, GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW,
+    GetWindowThreadProcessId, IsDialogMessageW, IsIconic, IsWindow, IsWindowVisible, LoadCursorW,
+    MessageBoxW, MoveWindow, PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassExW,
+    SendMessageW, SetDlgItemTextW, SetForegroundWindow, SetWindowLongPtrW, SetWindowTextW,
+    ShowWindow, TranslateMessage, UnregisterClassW, BN_CLICKED, CBS_DROPDOWNLIST, CB_ADDSTRING,
+    CB_ERR, CB_GETCURSEL, CB_GETDROPPEDSTATE, CB_SETCURSEL, CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW,
+    CW_USEDEFAULT, ES_AUTOHSCROLL, ES_NUMBER, EVENT_SYSTEM_FOREGROUND, GWLP_USERDATA, GWL_EXSTYLE,
+    HMENU, IDCANCEL, IDC_ARROW, IDOK, IDYES, MB_ICONERROR, MB_OK, MB_YESNO, MSG, PM_REMOVE,
+    SW_HIDE, SW_SHOW, SW_SHOWNORMAL, WINEVENT_OUTOFCONTEXT, WM_CLOSE, WM_COMMAND, WM_CREATE,
+    WM_CTLCOLORSTATIC, WM_DESTROY, WM_DPICHANGED, WM_KEYDOWN, WM_NCCREATE, WM_NCDESTROY,
+    WM_SYSCOLORCHANGE, WNDCLASSEXW, WS_CAPTION, WS_CHILD, WS_EX_CONTROLPARENT, WS_EX_TOOLWINDOW,
+    WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 
+use crate::platform::symbol_ui::{SymbolCategory, SymbolPaging};
 use crate::settings::{
     parse_candidate_page_size_input, Settings, SettingsStore, Skin, Theme, WritingShortcut,
     WritingShortcuts, MAX_CANDIDATE_PAGE_SIZE, MIN_CANDIDATE_PAGE_SIZE,
@@ -111,7 +119,92 @@ const CATEGORY_ID: i32 = 400;
 const DRAFT_SHORTCUT_ID: i32 = 410;
 const RESET_SHORTCUTS_ID: i32 = 412;
 const EXPAND_SHORTCUT_ID: i32 = 413;
-const SHORTCUT_IDS: [i32; 3] = [DRAFT_SHORTCUT_ID, 411, EXPAND_SHORTCUT_ID];
+const SYMBOL_SHORTCUT_ID: i32 = 414;
+const SYMBOL_CATEGORY_ID: i32 = 415;
+const SYMBOL_PREV_ID: i32 = 417;
+const SYMBOL_NEXT_ID: i32 = 418;
+const SYMBOL_PAGE_LABEL_ID: i32 = 419;
+const SYMBOL_CELL_ID_BASE: i32 = 500;
+const SYMBOL_CELL_ID_LAST: i32 = SYMBOL_CELL_ID_BASE + SYMBOL_CELLS as i32 - 1;
+const SYMBOL_COLUMNS: usize = 8;
+const SYMBOL_ROWS: usize = 5;
+const SYMBOL_CELLS: usize = SYMBOL_COLUMNS * SYMBOL_ROWS;
+/// Page index of the「特殊符号」category: the only page with the symbol grid.
+const SYMBOL_CATEGORY_INDEX: usize = 4;
+const SYMBOL_SHORTCUT_LABEL_ID: i32 = 425;
+const SYMBOL_CATEGORY_LABEL_ID: i32 = 426;
+const SYMBOL_HINT_ID: i32 = 427;
+const SHORTCUT_IDS: [i32; 4] = [
+    DRAFT_SHORTCUT_ID,
+    411,
+    EXPAND_SHORTCUT_ID,
+    SYMBOL_SHORTCUT_ID,
+];
+const CATEGORY_CAPTIONS: [&str; 5] = ["常规", "AI 功能", "快捷键", "词库与学习", "特殊符号"];
+
+/// Selection and paging state of the settings symbol grid.
+///
+/// The grid is a fixed 8 x 5 page of owner-drawn buttons, so the rules stay
+/// pure and are unit tested without a window station.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+struct SymbolGrid {
+    /// Index into `symbol_ui::categories()`.
+    category: usize,
+    page: usize,
+    /// Page-local cell index of the highlighted symbol.
+    selected: Option<usize>,
+}
+
+impl SymbolGrid {
+    fn paging(&self, item_count: usize) -> SymbolPaging {
+        SymbolPaging::new(item_count, SYMBOL_CELLS, self.page)
+    }
+
+    /// A different category reopens on its first page without a highlight.
+    fn select_category(&mut self, category: usize) {
+        if self.category != category {
+            self.category = category;
+            self.page = 0;
+            self.selected = None;
+        }
+    }
+
+    /// Keeps a stale page or highlight inside a shrunken item list.
+    fn clamp(&mut self, item_count: usize) {
+        let paging = self.paging(item_count);
+        self.page = paging.page;
+        if self.selected.is_some_and(|cell| cell >= paging.visible()) {
+            self.selected = None;
+        }
+    }
+
+    /// Turns one page; reports whether a page exists in that direction.
+    fn turn_page(&mut self, item_count: usize, forward: bool) -> bool {
+        let paging = self.paging(item_count);
+        let target = if forward {
+            paging.next()
+        } else {
+            paging.previous()
+        };
+        match target {
+            Some(page) => {
+                self.page = page;
+                self.selected = None;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Highlights one page-local cell of the current page.
+    fn select_cell(&mut self, item_count: usize, cell: usize) -> bool {
+        if cell >= self.paging(item_count).visible() {
+            return false;
+        }
+        self.selected = Some(cell);
+        true
+    }
+}
 
 fn select_shortcuts(c: SettingsControls, shortcuts: WritingShortcuts) {
     for (control, value) in c.shortcuts.into_iter().zip([
@@ -119,25 +212,33 @@ fn select_shortcuts(c: SettingsControls, shortcuts: WritingShortcuts) {
         Some(shortcuts.polish),
         shortcuts.expand,
     ]) {
-        let text = wide_null(&value.map_or_else(|| "未设置".into(), |s| s.label()));
-        unsafe {
-            SetWindowLongPtrW(
-                control,
-                GWLP_USERDATA,
-                value.map_or(0, |s| {
-                    s.key as crate::platform::WindowLong
-                        | ((s.modifiers as crate::platform::WindowLong) << 16)
-                }),
-            );
-            let _ = windows::Win32::UI::WindowsAndMessaging::SetWindowTextW(
-                control,
-                PCWSTR(text.as_ptr()),
-            );
-        }
+        show_shortcut_control(control, value);
     }
 }
 
-fn category_controls(c: SettingsControls) -> [Vec<HWND>; 4] {
+/// The special symbol chord is `None` when disabled, stored as an empty
+/// GWLP_USERDATA exactly like a disabled expansion chord.
+fn select_symbol_shortcut(c: SettingsControls, symbol: Option<WritingShortcut>) {
+    show_shortcut_control(c.shortcuts[3], symbol);
+}
+
+fn show_shortcut_control(control: HWND, value: Option<WritingShortcut>) {
+    let text = wide_null(&value.map_or_else(|| "未设置".into(), |s| s.label()));
+    unsafe {
+        SetWindowLongPtrW(
+            control,
+            GWLP_USERDATA,
+            value.map_or(0, |s| {
+                s.key as crate::platform::WindowLong
+                    | ((s.modifiers as crate::platform::WindowLong) << 16)
+            }),
+        );
+        let _ =
+            windows::Win32::UI::WindowsAndMessaging::SetWindowTextW(control, PCWSTR(text.as_ptr()));
+    }
+}
+
+fn category_controls(c: SettingsControls) -> [Vec<HWND>; 5] {
     [
         vec![
             c.headings[2],
@@ -193,11 +294,24 @@ fn category_controls(c: SettingsControls) -> [Vec<HWND>; 4] {
             c.word_action,
             c.word_apply,
         ],
+        vec![
+            c.headings[6],
+            c.shortcut_labels[3],
+            c.shortcuts[3],
+            c.symbol_hint,
+            c.symbol_category_label,
+            c.symbol_category,
+            c.symbol_prev,
+            c.symbol_next,
+            c.symbol_page_label,
+        ]
+        .into_iter()
+        .chain(c.symbol_cells.into_iter().filter(|cell| !cell.is_invalid()))
+        .collect(),
     ]
 }
 
 fn show_category(state: &RefCell<SettingsUiState>, category: usize) {
-    use windows::Win32::UI::WindowsAndMessaging::{SW_HIDE, SW_SHOW};
     state.borrow_mut().controls.category = category;
     let c = state.borrow().controls;
     for (index, controls) in category_controls(c).into_iter().enumerate() {
@@ -207,11 +321,13 @@ fn show_category(state: &RefCell<SettingsUiState>, category: usize) {
             }
         }
     }
+    // The symbol grid hides the cells the current page does not fill, so the
+    // page has to be rebuilt after every switch into it.
+    if category == SYMBOL_CATEGORY_INDEX {
+        refresh_symbol_grid(state);
+    }
     // Selection is painted separately; keep accessible captions stable.
-    for (index, caption) in ["常规", "AI 功能", "快捷键", "词库与学习"]
-        .into_iter()
-        .enumerate()
-    {
+    for (index, caption) in CATEGORY_CAPTIONS.into_iter().enumerate() {
         let text = wide_null(caption);
         unsafe {
             let _ = windows::Win32::UI::WindowsAndMessaging::SetWindowTextW(
@@ -292,7 +408,7 @@ fn paint_button(item: &windows::Win32::UI::Controls::DRAWITEMSTRUCT) {
         let saved = SaveDC(item.hDC);
         SelectObject(item.hDC, GetStockObject(DC_BRUSH));
         SelectObject(item.hDC, GetStockObject(DC_PEN));
-        let active_category = if (CATEGORY_ID as u32..CATEGORY_ID as u32 + 4).contains(&item.CtlID)
+        let active_category = if (CATEGORY_ID as u32..CATEGORY_ID as u32 + 5).contains(&item.CtlID)
         {
             windows::Win32::UI::WindowsAndMessaging::GetParent(item.hwndItem)
                 .ok()
@@ -304,7 +420,8 @@ fn paint_button(item: &windows::Win32::UI::Controls::DRAWITEMSTRUCT) {
         } else {
             false
         };
-        let nav = (400..=403).contains(&item.CtlID);
+        // All five category buttons share the tab look, including 特殊符号.
+        let nav = (CATEGORY_ID as u32..=CATEGORY_ID as u32 + 4).contains(&item.CtlID);
         let primary = item.CtlID == SAVE_BUTTON_ID as u32;
         let disabled = item.itemState.0 & ODS_DISABLED.0 != 0;
         let pressed = item.itemState.0 & ODS_SELECTED.0 != 0;
@@ -385,6 +502,84 @@ fn paint_button(item: &windows::Win32::UI::Controls::DRAWITEMSTRUCT) {
         );
         if item.itemState.0 & ODS_FOCUS.0 != 0 {
             let inset = scaled(4, dpi);
+            let focus = RECT {
+                left: r.left + inset,
+                top: r.top + inset,
+                right: r.right - inset,
+                bottom: r.bottom - inset,
+            };
+            let _ = DrawFocusRect(item.hDC, &focus);
+        }
+        let _ = RestoreDC(item.hDC, saved);
+    }
+}
+
+/// Owner-drawn symbol cell: a rounded tile that turns into an accent tile when
+/// the symbol it shows was the last one clicked.
+fn paint_symbol_cell(item: &windows::Win32::UI::Controls::DRAWITEMSTRUCT, selected: bool) {
+    use windows::Win32::Graphics::Gdi::*;
+    use windows::Win32::UI::Controls::{ODS_DISABLED, ODS_FOCUS, ODS_SELECTED};
+    unsafe {
+        let saved = SaveDC(item.hDC);
+        SelectObject(item.hDC, GetStockObject(DC_BRUSH));
+        SelectObject(item.hDC, GetStockObject(DC_PEN));
+        let r = item.rcItem;
+        let dpi = GetDpiForWindow(item.hwndItem).max(BASE_DPI);
+        let disabled = item.itemState.0 & ODS_DISABLED.0 != 0;
+        let pressed = item.itemState.0 & ODS_SELECTED.0 != 0;
+        SetDCBrushColor(item.hDC, WHITE);
+        FillRect(item.hDC, &r, HBRUSH(GetStockObject(DC_BRUSH).0));
+        let fill = if disabled {
+            BACKGROUND
+        } else if selected {
+            COLORREF(0x00e7ede0)
+        } else if pressed {
+            BORDER
+        } else {
+            WHITE
+        };
+        SetDCBrushColor(item.hDC, fill);
+        SetDCPenColor(item.hDC, if selected { ACCENT } else { BORDER });
+        let _ = RoundRect(
+            item.hDC,
+            r.left,
+            r.top,
+            r.right,
+            r.bottom,
+            scaled(8, dpi),
+            scaled(8, dpi),
+        );
+        SetBkMode(item.hDC, TRANSPARENT);
+        SetTextColor(
+            item.hDC,
+            if disabled {
+                MUTED
+            } else if selected {
+                ACCENT
+            } else {
+                TEXT
+            },
+        );
+        let font = SendMessageW(
+            item.hwndItem,
+            windows::Win32::UI::WindowsAndMessaging::WM_GETFONT,
+            WPARAM(0),
+            LPARAM(0),
+        );
+        if font.0 != 0 {
+            SelectObject(item.hDC, HGDIOBJ(font.0 as *mut c_void));
+        }
+        let mut text = [0u16; 128];
+        let length = GetWindowTextW(item.hwndItem, &mut text) as usize;
+        let mut text_rect = r;
+        DrawTextW(
+            item.hDC,
+            &mut text[..length],
+            &mut text_rect,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+        );
+        if item.itemState.0 & ODS_FOCUS.0 != 0 {
+            let inset = scaled(3, dpi);
             let focus = RECT {
                 left: r.left + inset,
                 top: r.top + inset,
@@ -528,6 +723,7 @@ pub fn run_settings_app() -> Result<(), String> {
         dictionary_ready: false,
         initial_dictionary: None,
         initial_started: false,
+        foreground_hook: None,
         #[cfg(test)]
         initial_loader: None,
     }));
@@ -754,8 +950,12 @@ fn settings_key_route(
             | DRAFT_SHORTCUT_ID
             | 411
             | EXPAND_SHORTCUT_ID
+            | SYMBOL_SHORTCUT_ID
             | RESET_SHORTCUTS_ID
-            | 400..=403) => id,
+            | SYMBOL_PREV_ID
+            | SYMBOL_NEXT_ID
+            | SYMBOL_CELL_ID_BASE..=SYMBOL_CELL_ID_LAST
+            | 400..=404) => id,
             _ => SAVE_BUTTON_ID,
         }
     };
@@ -776,6 +976,9 @@ fn capture_shortcut(hwnd: HWND, state: &RefCell<SettingsUiState>, message: &MSG)
         state.borrow_mut().controls.recording = None;
         if let Ok(values) = read_shortcuts(c) {
             select_shortcuts(c, values);
+        }
+        if let Ok(symbol) = read_symbol_shortcut(c) {
+            select_symbol_shortcut(c, symbol);
         }
     };
     if unsafe { GetFocus() } != c.shortcuts[index] {
@@ -814,6 +1017,12 @@ fn capture_shortcut(hwnd: HWND, state: &RefCell<SettingsUiState>, message: &MSG)
         state.borrow_mut().controls.pending_modifiers |= mods;
         return true;
     }
+    // The symbol chord may be switched off: Backspace or Delete clears it.
+    if index == 3 && down && !modifier && matches!(key, 0x08 | 0x2e) {
+        restore();
+        select_symbol_shortcut(c, None);
+        return true;
+    }
     let value = if modifier && !down && mods == 0 && c.pending_modifiers != 0 {
         Some(WritingShortcut::new(0, c.pending_modifiers))
     } else if !modifier && down {
@@ -826,20 +1035,33 @@ fn capture_shortcut(hwnd: HWND, state: &RefCell<SettingsUiState>, message: &MSG)
             restore();
             return true;
         };
+        let Ok(mut symbol) = read_symbol_shortcut(c) else {
+            restore();
+            return true;
+        };
         restore();
         match index {
             0 => values.draft = value,
             1 => values.polish = value,
             2 => values.expand = Some(value),
+            3 => symbol = Some(value),
             _ => return true,
         }
-        if values.is_valid() && value.modifiers != crate::settings::SHORTCUT_CTRL {
+        if values.is_valid()
+            && values.allows_symbol(symbol)
+            && value.modifiers != crate::settings::SHORTCUT_CTRL
+        {
             select_shortcuts(c, values);
+            select_symbol_shortcut(c, symbol);
         } else {
             let text = wide_null("组合不支持、为系统保留或与另一功能冲突；原值未更改。");
             unsafe {
                 let _ = windows::Win32::UI::WindowsAndMessaging::SetWindowTextW(
                     c.shortcut_hint,
+                    PCWSTR(text.as_ptr()),
+                );
+                let _ = windows::Win32::UI::WindowsAndMessaging::SetWindowTextW(
+                    c.symbol_hint,
                     PCWSTR(text.as_ptr()),
                 );
             }
@@ -887,24 +1109,33 @@ struct SettingsUiState {
     dictionary_ready: bool,
     initial_dictionary: Option<InitialDictionaryLoad>,
     initial_started: bool,
+    foreground_hook: Option<HWINEVENTHOOK>,
     #[cfg(test)]
     initial_loader: Option<Box<dyn FnOnce() -> DictionaryResult + Send>>,
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy)]
 struct SettingsControls {
     recording: Option<usize>,
     pending_modifiers: u8,
     category: usize,
     scroll_x: i32,
     scroll_y: i32,
-    categories: [HWND; 4],
+    categories: [HWND; 5],
     maintenance: [HWND; 2],
     shortcut_title: HWND,
-    shortcuts: [HWND; 3],
-    shortcut_labels: [HWND; 3],
+    shortcuts: [HWND; 4],
+    shortcut_labels: [HWND; 4],
     reset_shortcuts: HWND,
     shortcut_hint: HWND,
+    symbol_hint: HWND,
+    symbol_category_label: HWND,
+    symbol_category: HWND,
+    symbol_prev: HWND,
+    symbol_next: HWND,
+    symbol_page_label: HWND,
+    symbol_cells: [HWND; SYMBOL_CELLS],
+    symbols: SymbolGrid,
     online_settings: HWND,
     online_ai: HWND,
     online_ai_hint: HWND,
@@ -938,7 +1169,69 @@ struct SettingsControls {
     ai_scope_compatibility: HWND,
     ai_correction_hint: HWND,
     learning_hint: HWND,
-    headings: [HWND; 6],
+    headings: [HWND; 7],
+}
+
+impl Default for SettingsControls {
+    fn default() -> Self {
+        // An array of forty handles has no derived `Default`.
+        Self {
+            recording: None,
+            pending_modifiers: 0,
+            category: 0,
+            scroll_x: 0,
+            scroll_y: 0,
+            categories: [HWND::default(); 5],
+            maintenance: [HWND::default(); 2],
+            shortcut_title: HWND::default(),
+            shortcuts: [HWND::default(); 4],
+            shortcut_labels: [HWND::default(); 4],
+            reset_shortcuts: HWND::default(),
+            shortcut_hint: HWND::default(),
+            symbol_hint: HWND::default(),
+            symbol_category_label: HWND::default(),
+            symbol_category: HWND::default(),
+            symbol_prev: HWND::default(),
+            symbol_next: HWND::default(),
+            symbol_page_label: HWND::default(),
+            symbol_cells: [HWND::default(); SYMBOL_CELLS],
+            symbols: SymbolGrid::default(),
+            online_settings: HWND::default(),
+            online_ai: HWND::default(),
+            online_ai_hint: HWND::default(),
+            model_api_settings: HWND::default(),
+            restore_send_confirmation: HWND::default(),
+            script_combo: HWND::default(),
+            page_edit: HWND::default(),
+            skin_label: HWND::default(),
+            skin_combo: HWND::default(),
+            skin_preview: HWND::default(),
+            enter_literal: HWND::default(),
+            arrows_edit: HWND::default(),
+            script_shortcut: HWND::default(),
+            theme_combo: HWND::default(),
+            save_button: HWND::default(),
+            cancel_button: HWND::default(),
+            notice: HWND::default(),
+            labels: [HWND::default(); 4],
+            learning: HWND::default(),
+            clear_learning: HWND::default(),
+            emoji_candidates: HWND::default(),
+            update_lexicon: HWND::default(),
+            domain_combo: HWND::default(),
+            domain_enabled: HWND::default(),
+            dictionary_status: HWND::default(),
+            word_label: HWND::default(),
+            word_edit: HWND::default(),
+            word_action: HWND::default(),
+            word_apply: HWND::default(),
+            ai_correction: HWND::default(),
+            ai_scope_compatibility: HWND::default(),
+            ai_correction_hint: HWND::default(),
+            learning_hint: HWND::default(),
+            headings: [HWND::default(); 7],
+        }
+    }
 }
 
 unsafe extern "system" fn settings_window_proc(
@@ -1039,7 +1332,7 @@ unsafe fn handle_settings_message(
                         MB_OK | MB_ICONERROR,
                     );
                 }
-            } else if (CATEGORY_ID..CATEGORY_ID + 4).contains(&control_id)
+            } else if (CATEGORY_ID..CATEGORY_ID + 5).contains(&control_id)
                 && notification == BN_CLICKED
             {
                 if let Some(state) = unsafe { settings_state_pointer(hwnd).as_ref() } {
@@ -1070,6 +1363,10 @@ unsafe fn handle_settings_message(
                 if let Some(state) = unsafe { settings_state_pointer(hwnd).as_ref() } {
                     state.borrow_mut().controls.recording = None;
                     select_shortcuts(state.borrow().controls, WritingShortcuts::default());
+                    select_symbol_shortcut(
+                        state.borrow().controls,
+                        Some(crate::settings::DEFAULT_SYMBOL_SHORTCUT),
+                    );
                 }
             } else if control_id == 392 && notification == BN_CLICKED {
                 if let Some(state) = unsafe { settings_state_pointer(hwnd).as_ref() } {
@@ -1133,6 +1430,24 @@ unsafe fn handle_settings_message(
                         refresh_dictionary(hwnd, state);
                     }
                 }
+            } else if control_id == SYMBOL_CATEGORY_ID
+                && notification == windows::Win32::UI::WindowsAndMessaging::CBN_SELCHANGE
+            {
+                if let Some(state) = unsafe { settings_state_pointer(hwnd).as_ref() } {
+                    refresh_symbol_grid(state);
+                }
+            } else if matches!(control_id, SYMBOL_PREV_ID | SYMBOL_NEXT_ID)
+                && notification == BN_CLICKED
+            {
+                if let Some(state) = unsafe { settings_state_pointer(hwnd).as_ref() } {
+                    turn_symbol_page(state, control_id == SYMBOL_NEXT_ID);
+                }
+            } else if (SYMBOL_CELL_ID_BASE..=SYMBOL_CELL_ID_LAST).contains(&control_id)
+                && notification == BN_CLICKED
+            {
+                if let Some(state) = unsafe { settings_state_pointer(hwnd).as_ref() } {
+                    click_symbol_cell(hwnd, state, (control_id - SYMBOL_CELL_ID_BASE) as usize);
+                }
             }
             LRESULT(0)
         }
@@ -1180,6 +1495,20 @@ unsafe fn handle_settings_message(
                             );
                         }
                     }
+                } else if (SYMBOL_CELL_ID_BASE as u32..=SYMBOL_CELL_ID_LAST as u32)
+                    .contains(&item.CtlID)
+                {
+                    let cell = (item.CtlID as i32 - SYMBOL_CELL_ID_BASE) as usize;
+                    let selected = settings_state_pointer(hwnd)
+                        .as_ref()
+                        .and_then(|state| {
+                            state
+                                .try_borrow()
+                                .ok()
+                                .map(|state| state.controls.symbols.selected == Some(cell))
+                        })
+                        .unwrap_or(false);
+                    paint_symbol_cell(item, selected);
                 } else {
                     paint_button(item);
                 }
@@ -1190,11 +1519,12 @@ unsafe fn handle_settings_message(
         WM_CTLCOLORSTATIC | windows::Win32::UI::WindowsAndMessaging::WM_CTLCOLORBTN => {
             let hdc = HDC(wparam.0 as *mut c_void);
             let id = unsafe { GetDlgCtrlID(HWND(lparam.0 as *mut c_void)) };
-            let background = if matches!(id, 200 | 201 | 400..=403) {
-                BACKGROUND
-            } else {
-                WHITE
-            };
+            let background =
+                if matches!(id, 200 | 201) || (CATEGORY_ID..=CATEGORY_ID + 4).contains(&id) {
+                    BACKGROUND
+                } else {
+                    WHITE
+                };
             unsafe {
                 SetBkMode(hdc, TRANSPARENT);
                 SetTextColor(
@@ -1264,6 +1594,7 @@ unsafe fn handle_settings_message(
                     let _ =
                         windows::Win32::UI::WindowsAndMessaging::KillTimer(hwnd, DICTIONARY_TIMER);
                 }
+                stop_foreground_tracker(state);
                 state.borrow_mut().dictionary_ready = false;
                 state.borrow_mut().initial_dictionary.take();
             }
@@ -1335,6 +1666,7 @@ fn initialize_controls(hwnd: HWND, state: &RefCell<SettingsUiState>) -> Result<(
         "AI 功能".to_owned(),
         "词库与学习".to_owned(),
         "专业词库".to_owned(),
+        "特殊符号".to_owned(),
     ]
     .iter()
     .enumerate()
@@ -1831,10 +2163,7 @@ fn initialize_controls(hwnd: HWND, state: &RefCell<SettingsUiState>) -> Result<(
         }
     }
 
-    for (index, caption) in ["常规", "AI 功能", "快捷键", "词库与学习"]
-        .into_iter()
-        .enumerate()
-    {
+    for (index, caption) in CATEGORY_CAPTIONS.into_iter().enumerate() {
         let text = wide_null(caption);
         let control = create_control(
             hwnd,
@@ -1873,7 +2202,10 @@ fn initialize_controls(hwnd: HWND, state: &RefCell<SettingsUiState>) -> Result<(
         433,
     )?;
     state.borrow_mut().controls.shortcut_title = title;
-    for (index, caption) in ["AI 帮写", "AI 润色", "AI 扩写"].into_iter().enumerate() {
+    for (index, caption) in ["AI 帮写", "AI 润色", "AI 扩写", "特殊符号"]
+        .into_iter()
+        .enumerate()
+    {
         let text = wide_null(caption);
         let label = create_control(
             hwnd,
@@ -1881,7 +2213,7 @@ fn initialize_controls(hwnd: HWND, state: &RefCell<SettingsUiState>) -> Result<(
             windows::core::w!("STATIC"),
             PCWSTR(text.as_ptr()),
             WS_CHILD.0 | WS_VISIBLE.0,
-            [420, 421, 423][index],
+            [420, 421, 423, SYMBOL_SHORTCUT_LABEL_ID][index],
         )?;
         let combo = create_control(
             hwnd,
@@ -1914,6 +2246,90 @@ fn initialize_controls(hwnd: HWND, state: &RefCell<SettingsUiState>) -> Result<(
         WS_CHILD.0 | WS_VISIBLE.0, 422)?;
     state.borrow_mut().controls.shortcut_hint = hint;
     select_shortcuts(state.borrow().controls, settings.writing_shortcuts);
+    // 「特殊符号」页：快捷键录制 + 分类下拉 + 可直接点击的 8 x 5 符号网格。
+    let symbol_hint = create_control(
+        hwnd,
+        instance,
+        windows::core::w!("STATIC"),
+        windows::core::w!("点击上方按键录制组合，按 Esc 取消，按 Backspace 或 Delete 停用。\n点下方符号即插入到刚才打字的光标处；输入时也可按快捷键呼出符号面板。"),
+        WS_CHILD.0 | WS_VISIBLE.0,
+        SYMBOL_HINT_ID,
+    )?;
+    update_controls(state, |controls| controls.symbol_hint = symbol_hint)?;
+    let symbol_category_label = create_control(
+        hwnd,
+        instance,
+        windows::core::w!("STATIC"),
+        windows::core::w!("符号分类"),
+        WS_CHILD.0 | WS_VISIBLE.0,
+        SYMBOL_CATEGORY_LABEL_ID,
+    )?;
+    update_controls(state, |controls| {
+        controls.symbol_category_label = symbol_category_label
+    })?;
+    let symbol_category = create_control(
+        hwnd,
+        instance,
+        windows::core::w!("COMBOBOX"),
+        PCWSTR::null(),
+        WS_CHILD.0 | WS_VISIBLE.0 | WS_TABSTOP.0 | WS_VSCROLL.0 | CBS_DROPDOWNLIST as u32,
+        SYMBOL_CATEGORY_ID,
+    )?;
+    update_controls(state, |controls| controls.symbol_category = symbol_category)?;
+    let symbol_prev = create_control(
+        hwnd,
+        instance,
+        windows::core::w!("BUTTON"),
+        windows::core::w!("上一页"),
+        WS_CHILD.0
+            | WS_VISIBLE.0
+            | WS_TABSTOP.0
+            | windows::Win32::UI::WindowsAndMessaging::BS_OWNERDRAW as u32,
+        SYMBOL_PREV_ID,
+    )?;
+    update_controls(state, |controls| controls.symbol_prev = symbol_prev)?;
+    let symbol_next = create_control(
+        hwnd,
+        instance,
+        windows::core::w!("BUTTON"),
+        windows::core::w!("下一页"),
+        WS_CHILD.0
+            | WS_VISIBLE.0
+            | WS_TABSTOP.0
+            | windows::Win32::UI::WindowsAndMessaging::BS_OWNERDRAW as u32,
+        SYMBOL_NEXT_ID,
+    )?;
+    update_controls(state, |controls| controls.symbol_next = symbol_next)?;
+    let symbol_page_label = create_control(
+        hwnd,
+        instance,
+        windows::core::w!("STATIC"),
+        windows::core::w!("1/1"),
+        WS_CHILD.0 | WS_VISIBLE.0,
+        SYMBOL_PAGE_LABEL_ID,
+    )?;
+    update_controls(state, |controls| {
+        controls.symbol_page_label = symbol_page_label
+    })?;
+    for cell in 0..SYMBOL_CELLS {
+        let button = create_control(
+            hwnd,
+            instance,
+            windows::core::w!("BUTTON"),
+            PCWSTR::null(),
+            WS_CHILD.0
+                | WS_VISIBLE.0
+                | WS_TABSTOP.0
+                | windows::Win32::UI::WindowsAndMessaging::BS_OWNERDRAW as u32,
+            SYMBOL_CELL_ID_BASE + cell as i32,
+        )?;
+        update_controls(state, |controls| controls.symbol_cells[cell] = button)?;
+    }
+    select_symbol_shortcut(state.borrow().controls, settings.symbol_shortcut);
+    fill_symbol_categories(state)?;
+    // Remembers the window the user was last editing so a clicked symbol can
+    // be typed into it from this separate settings process.
+    state.borrow_mut().foreground_hook = start_foreground_tracker();
     replace_font(state, dpi).map_err(|error| format!("无法创建设置窗口字体：{error}"))?;
     layout_controls(state, dpi);
     show_category(state, 0);
@@ -2135,19 +2551,21 @@ fn scroll_settings(hwnd: HWND, state: &RefCell<SettingsUiState>, message: u32, w
 }
 
 fn control_layout(c: SettingsControls) -> Vec<(HWND, [i32; 4])> {
-    vec![
+    let mut layout = vec![
         (c.headings[0], [36, 28, 136, 36]),
         (c.headings[1], [36, 464, 136, 26]),
         (c.categories[0], [28, 94, 132, 42]),
         (c.categories[1], [28, 146, 132, 42]),
         (c.categories[2], [28, 198, 132, 42]),
         (c.categories[3], [28, 250, 132, 42]),
+        (c.categories[4], [28, 302, 132, 42]),
         (c.maintenance[0], [28, 352, 132, 38]),
         (c.maintenance[1], [28, 404, 132, 38]),
         (c.shortcut_title, [216, 30, 440, 34]),
         (c.headings[2], [216, 30, 440, 34]),
         (c.headings[3], [216, 30, 440, 34]),
         (c.headings[4], [216, 30, 440, 34]),
+        (c.headings[6], [216, 30, 440, 34]),
         (c.shortcut_labels[0], [218, 110, 150, 30]),
         (c.shortcut_labels[1], [218, 170, 150, 30]),
         (c.shortcut_labels[2], [218, 230, 150, 30]),
@@ -2190,9 +2608,43 @@ fn control_layout(c: SettingsControls) -> Vec<(HWND, [i32; 4])> {
         (c.word_edit, [216, 398, 304, 36]),
         (c.word_action, [536, 398, 182, 130]),
         (c.word_apply, [734, 396, 94, 38]),
+        (c.shortcut_labels[3], [218, 84, 150, 30]),
+        (c.shortcuts[3], [402, 80, 428, 40]),
+        (c.symbol_hint, [218, 126, 612, 40]),
+        (c.symbol_category_label, [218, 176, 110, 26]),
+        (c.symbol_category, [402, 172, 240, 112]),
+        (c.symbol_prev, [648, 176, 58, 28]),
+        (c.symbol_page_label, [712, 176, 56, 26]),
+        (c.symbol_next, [774, 176, 62, 28]),
+    ];
+    for (cell, control) in c.symbol_cells.iter().enumerate() {
+        layout.push((*control, symbol_cell_rect(cell)));
+    }
+    // The footer stays the last three entries of the layout table.
+    layout.extend([
         (c.notice, [216, 478, 378, 50]),
         (c.cancel_button, [612, 474, 100, 38]),
         (c.save_button, [728, 474, 100, 38]),
+    ]);
+    layout
+}
+
+const SYMBOL_GRID_LEFT: i32 = 218;
+const SYMBOL_GRID_TOP: i32 = 210;
+const SYMBOL_CELL_WIDTH: i32 = 73;
+const SYMBOL_CELL_HEIGHT: i32 = 45;
+const SYMBOL_CELL_GAP: i32 = 4;
+
+/// Logical rect of one page-local symbol cell at 96 DPI: the same 8 x 5 page
+/// the picker panel uses, fitted into the settings content column.
+fn symbol_cell_rect(cell: usize) -> [i32; 4] {
+    let column = (cell % SYMBOL_COLUMNS) as i32;
+    let row = (cell / SYMBOL_COLUMNS) as i32;
+    [
+        SYMBOL_GRID_LEFT + column * (SYMBOL_CELL_WIDTH + SYMBOL_CELL_GAP),
+        SYMBOL_GRID_TOP + row * (SYMBOL_CELL_HEIGHT + SYMBOL_CELL_GAP),
+        SYMBOL_CELL_WIDTH,
+        SYMBOL_CELL_HEIGHT,
     ]
 }
 
@@ -2223,14 +2675,22 @@ fn replace_font(state: &RefCell<SettingsUiState>, dpi: u32) -> Result<(), Window
         controls.categories[1],
         controls.categories[2],
         controls.categories[3],
+        controls.categories[4],
         controls.shortcuts[0],
         controls.shortcuts[1],
         controls.shortcuts[2],
+        controls.shortcuts[3],
         controls.shortcut_labels[0],
         controls.shortcut_labels[1],
         controls.shortcut_labels[2],
+        controls.shortcut_labels[3],
         controls.reset_shortcuts,
         controls.shortcut_hint,
+        controls.symbol_hint,
+        controls.symbol_category_label,
+        controls.symbol_category,
+        controls.symbol_prev,
+        controls.symbol_next,
         controls.online_settings,
         controls.online_ai,
         controls.online_ai_hint,
@@ -2326,7 +2786,21 @@ fn replace_font(state: &RefCell<SettingsUiState>, dpi: u32) -> Result<(), Window
         controls.ai_correction_hint,
         controls.learning_hint,
         controls.dictionary_status,
+        controls.symbol_page_label,
     ] {
+        unsafe {
+            SendMessageW(
+                control,
+                windows::Win32::UI::WindowsAndMessaging::WM_SETFONT,
+                WPARAM(hint_font.0 as usize),
+                LPARAM(1),
+            );
+        }
+    }
+    for control in controls.symbol_cells {
+        if control.is_invalid() {
+            continue;
+        }
         unsafe {
             SendMessageW(
                 control,
@@ -2958,6 +3432,7 @@ fn read_form(state: &RefCell<SettingsUiState>) -> Result<Settings, String> {
         candidate_layout_version: 1,
         writing_send_consent: state.borrow().settings.writing_send_consent.clone(),
         writing_shortcuts: read_shortcuts(controls)?,
+        symbol_shortcut: read_symbol_shortcut(controls)?,
         online_polish: state.borrow().settings.online_polish.clone(),
         model_api: state.borrow().settings.model_api.clone(),
         chinese_script: match unsafe {
@@ -3008,6 +3483,378 @@ fn read_shortcuts(controls: SettingsControls) -> Result<WritingShortcuts, String
         return Err("帮写、润色与AI扩写不能使用相同快捷键，且不能使用保留组合。".into());
     }
     Ok(shortcuts)
+}
+
+fn read_symbol_shortcut(controls: SettingsControls) -> Result<Option<WritingShortcut>, String> {
+    let raw = unsafe { GetWindowLongPtrW(controls.shortcuts[3], GWLP_USERDATA) };
+    let value = WritingShortcut::new((raw & 0xffff) as u16, ((raw >> 16) & 0xff) as u8);
+    if value == WritingShortcut::new(0, 0) {
+        return Ok(None);
+    }
+    if !value.is_supported() {
+        return Err("特殊符号快捷键的组合为系统保留或不支持。".into());
+    }
+    Ok(Some(value))
+}
+
+fn symbol_categories() -> Vec<crate::platform::symbol_ui::SymbolCategory> {
+    crate::platform::symbol_ui::categories()
+}
+
+/// Category index the symbol dropdown currently shows.
+fn selected_symbol_category(combo: HWND, category_count: usize) -> usize {
+    if combo.is_invalid() {
+        return 0;
+    }
+    let selected =
+        unsafe { SendMessageW(combo, CB_GETCURSEL, WPARAM::default(), LPARAM::default()) }.0;
+    usize::try_from(selected)
+        .ok()
+        .filter(|index| *index < category_count)
+        .unwrap_or(0)
+}
+
+/// Category index and item list behind the symbol grid.
+fn symbol_items(categories: &[SymbolCategory], controls: SettingsControls) -> (usize, &[String]) {
+    let category = selected_symbol_category(controls.symbol_category, categories.len());
+    (
+        category,
+        categories
+            .get(category)
+            .map(|category| category.items.as_slice())
+            .unwrap_or(&[]),
+    )
+}
+
+/// Fills the category dropdown with the built-in table and shows the first category.
+fn fill_symbol_categories(state: &RefCell<SettingsUiState>) -> Result<(), String> {
+    let controls = state
+        .try_borrow()
+        .map(|state| state.controls)
+        .map_err(|_| "设置窗口状态正忙，无法初始化符号栏".to_owned())?;
+    let categories = symbol_categories();
+    for category in &categories {
+        let text = wide_null(&category.name);
+        unsafe {
+            SendMessageW(
+                controls.symbol_category,
+                CB_ADDSTRING,
+                WPARAM::default(),
+                LPARAM(text.as_ptr() as isize),
+            );
+        }
+    }
+    unsafe {
+        SendMessageW(
+            controls.symbol_category,
+            CB_SETCURSEL,
+            WPARAM(0),
+            LPARAM::default(),
+        );
+    }
+    refresh_symbol_grid(state);
+    Ok(())
+}
+
+/// Rebuilds one page of the symbol grid: cell captions, visible cell count,
+/// page buttons and the page counter, all from the shared paging rule.
+fn refresh_symbol_grid(state: &RefCell<SettingsUiState>) {
+    let Ok(controls) = state.try_borrow().map(|state| state.controls) else {
+        return;
+    };
+    if controls.symbol_cells[0].is_invalid() || controls.symbol_category.is_invalid() {
+        return;
+    }
+    let categories = symbol_categories();
+    let (category, items) = symbol_items(&categories, controls);
+    let mut grid = controls.symbols;
+    grid.select_category(category);
+    grid.clamp(items.len());
+    if let Ok(mut state) = state.try_borrow_mut() {
+        state.controls.symbols = grid;
+    }
+    let paging = grid.paging(items.len());
+    for (cell, control) in controls.symbol_cells.into_iter().enumerate() {
+        if control.is_invalid() {
+            continue;
+        }
+        let symbol = if cell < paging.visible() {
+            items
+                .get(paging.item_index(cell))
+                .map_or("", String::as_str)
+        } else {
+            ""
+        };
+        let text = wide_null(symbol);
+        unsafe {
+            let _ = SetWindowTextW(control, PCWSTR(text.as_ptr()));
+            // Unfilled slots are hidden so they neither paint nor take Tab.
+            let _ = ShowWindow(control, if symbol.is_empty() { SW_HIDE } else { SW_SHOW });
+            let _ = windows::Win32::Graphics::Gdi::InvalidateRect(control, None, FALSE);
+        }
+    }
+    let label = wide_null(&format!("{}/{}", paging.page + 1, paging.page_count));
+    unsafe {
+        let _ = SetWindowTextW(controls.symbol_page_label, PCWSTR(label.as_ptr()));
+        let _ = EnableWindow(controls.symbol_prev, paging.previous().is_some());
+        let _ = EnableWindow(controls.symbol_next, paging.next().is_some());
+    }
+}
+
+/// Turns the symbol grid one page and repaints the cells.
+fn turn_symbol_page(state: &RefCell<SettingsUiState>, forward: bool) {
+    let Ok(controls) = state.try_borrow().map(|state| state.controls) else {
+        return;
+    };
+    let categories = symbol_categories();
+    let (_, items) = symbol_items(&categories, controls);
+    let mut grid = controls.symbols;
+    if grid.turn_page(items.len(), forward) {
+        if let Ok(mut state) = state.try_borrow_mut() {
+            state.controls.symbols = grid;
+        }
+    }
+    refresh_symbol_grid(state);
+}
+
+fn redraw_symbol_cells(controls: SettingsControls) {
+    for control in controls.symbol_cells {
+        if control.is_invalid() {
+            continue;
+        }
+        unsafe {
+            let _ = windows::Win32::Graphics::Gdi::RedrawWindow(
+                control,
+                None,
+                None,
+                windows::Win32::Graphics::Gdi::RDW_INVALIDATE
+                    | windows::Win32::Graphics::Gdi::RDW_UPDATENOW,
+            );
+        }
+    }
+}
+
+/// Handles a click on one symbol cell: highlight it, then type the symbol into
+/// the window the user was editing before the settings window opened.
+fn click_symbol_cell(hwnd: HWND, state: &RefCell<SettingsUiState>, cell: usize) {
+    let Some(control) = state.borrow().controls.symbol_cells.get(cell).copied() else {
+        return;
+    };
+    if control.is_invalid() || !unsafe { IsWindowVisible(control) }.as_bool() {
+        return;
+    }
+    let Ok(symbol) = read_control_text(control) else {
+        return;
+    };
+    if symbol.is_empty() {
+        return;
+    }
+    let controls = state.borrow().controls;
+    let categories = symbol_categories();
+    let (_, items) = symbol_items(&categories, controls);
+    let mut grid = controls.symbols;
+    if !grid.select_cell(items.len(), cell) {
+        return;
+    }
+    if let Ok(mut state) = state.try_borrow_mut() {
+        state.controls.symbols = grid;
+    }
+    redraw_symbol_cells(controls);
+    insert_symbol_at_cursor(hwnd, &symbol);
+}
+
+/// Most recent foreground window that belongs to another process. The TSF DLL
+/// has no cross-process insertion entry point, so this separate settings
+/// process types the chosen symbol into the window the user was editing.
+static SYMBOL_TARGET: AtomicIsize = AtomicIsize::new(0);
+static SYMBOL_INSERTING: AtomicBool = AtomicBool::new(false);
+
+/// How long the remembered window has to take the foreground before typing,
+/// and how long the symbol is left to reach its message queue afterwards.
+const FOREGROUND_WAIT: Duration = Duration::from_millis(200);
+const INSERT_DWELL: Duration = Duration::from_millis(50);
+
+/// Foreground classes that never accept typed text: desktop and taskbar shell.
+const SHELL_CLASSES: [&str; 5] = [
+    "Progman",
+    "WorkerW",
+    "Shell_TrayWnd",
+    "Shell_SecondaryTrayWnd",
+    "Windows.UI.Core.CoreWindow",
+];
+
+/// Pure filter behind the hook: another process, visible, a normal top-level
+/// window, not minimized and not part of the desktop shell.
+fn acceptable_insert_target(
+    own_process: bool,
+    visible: bool,
+    tool_window: bool,
+    minimized: bool,
+    class: &str,
+) -> bool {
+    !own_process
+        && visible
+        && !tool_window
+        && !minimized
+        && !SHELL_CLASSES
+            .iter()
+            .any(|shell| shell.eq_ignore_ascii_case(class))
+}
+
+/// Reads the Win32 facts behind [`acceptable_insert_target`] for one window.
+fn window_accepts_insert(hwnd: HWND) -> bool {
+    if hwnd.is_invalid() {
+        return false;
+    }
+    unsafe {
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        let mut class = [0u16; 64];
+        let length = GetClassNameW(hwnd, &mut class).max(0) as usize;
+        let class = String::from_utf16_lossy(&class[..length]);
+        let tool_window = (GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOOLWINDOW.0) != 0;
+        acceptable_insert_target(
+            pid == std::process::id(),
+            IsWindowVisible(hwnd).as_bool(),
+            tool_window,
+            IsIconic(hwnd).as_bool(),
+            &class,
+        )
+    }
+}
+
+/// Out-of-context foreground hook: only atomic state is touched, so it stays
+/// safe while the UI thread dispatches messages.
+unsafe extern "system" fn foreground_hook(
+    _hook: HWINEVENTHOOK,
+    event: u32,
+    hwnd: HWND,
+    id_object: i32,
+    _id_child: i32,
+    _thread: u32,
+    _time: u32,
+) {
+    if event != EVENT_SYSTEM_FOREGROUND || id_object != 0 || hwnd.is_invalid() {
+        return;
+    }
+    if window_accepts_insert(hwnd) {
+        SYMBOL_TARGET.store(hwnd.0 as isize, Ordering::Release);
+    }
+}
+
+fn start_foreground_tracker() -> Option<HWINEVENTHOOK> {
+    // SAFETY: the callback lives for the process lifetime and the hook is
+    // removed by `stop_foreground_tracker` when this settings window dies.
+    let hook = unsafe {
+        SetWinEventHook(
+            EVENT_SYSTEM_FOREGROUND,
+            EVENT_SYSTEM_FOREGROUND,
+            None::<&HMODULE>,
+            Some(foreground_hook),
+            0,
+            0,
+            WINEVENT_OUTOFCONTEXT,
+        )
+    };
+    (!hook.0.is_null()).then_some(hook)
+}
+
+fn stop_foreground_tracker(state: &RefCell<SettingsUiState>) {
+    SYMBOL_TARGET.store(0, Ordering::Release);
+    let hook = state
+        .try_borrow_mut()
+        .ok()
+        .and_then(|mut state| state.foreground_hook.take());
+    if let Some(hook) = hook {
+        unsafe {
+            let _ = UnhookWinEvent(hook);
+        }
+    }
+}
+
+/// One press and one release per UTF-16 code unit, so surrogate pairs and
+/// single symbols take the same path.
+fn unicode_inputs(units: &[u16]) -> Vec<INPUT> {
+    let mut inputs = Vec::with_capacity(units.len() * 2);
+    for unit in units {
+        for flags in [KEYEVENTF_UNICODE.0, KEYEVENTF_UNICODE.0 | KEYEVENTF_KEYUP.0] {
+            inputs.push(INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: VIRTUAL_KEY(0),
+                        wScan: *unit,
+                        dwFlags: KEYBD_EVENT_FLAGS(flags),
+                        time: 0,
+                        dwExtraInfo: 0,
+                    },
+                },
+            });
+        }
+    }
+    inputs
+}
+
+/// Pumps only this window's queued messages, so the short dwell after typing
+/// keeps the settings window alive without consuming a posted WM_QUIT.
+fn pump_own_messages(hwnd: HWND, duration: Duration) {
+    let deadline = Instant::now() + duration;
+    loop {
+        let mut message = MSG::default();
+        while unsafe { PeekMessageW(&mut message, hwnd, 0, 0, PM_REMOVE) }.as_bool() {
+            if message.message == windows::Win32::UI::WindowsAndMessaging::WM_QUIT {
+                unsafe { PostQuitMessage(message.wParam.0 as i32) };
+                return;
+            }
+            unsafe {
+                let _ = TranslateMessage(&message);
+                DispatchMessageW(&message);
+            }
+        }
+        if Instant::now() >= deadline {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn wait_for_foreground(hwnd: HWND, target: HWND, budget: Duration) -> bool {
+    let deadline = Instant::now() + budget;
+    loop {
+        if unsafe { GetForegroundWindow() } == target {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        pump_own_messages(hwnd, Duration::from_millis(5));
+    }
+}
+
+/// Hides the settings window, types `symbol` into the remembered window, and
+/// brings the settings window back. Nothing is typed when the target vanished
+/// or never took the foreground, so text cannot land in another application.
+fn insert_symbol_at_cursor(settings: HWND, symbol: &str) {
+    let units: Vec<u16> = symbol.encode_utf16().collect();
+    let target = HWND(SYMBOL_TARGET.load(Ordering::Acquire) as *mut c_void);
+    if units.is_empty() || !window_accepts_insert(target) {
+        return;
+    }
+    if SYMBOL_INSERTING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    unsafe {
+        let _ = ShowWindow(settings, SW_HIDE);
+        let _ = SetForegroundWindow(target);
+        if wait_for_foreground(settings, target, FOREGROUND_WAIT) {
+            let inputs = unicode_inputs(&units);
+            let _ = SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+            pump_own_messages(settings, INSERT_DWELL);
+        }
+        let _ = ShowWindow(settings, SW_SHOW);
+        let _ = SetForegroundWindow(settings);
+    }
+    SYMBOL_INSERTING.store(false, Ordering::Release);
 }
 
 fn read_control_text(control: HWND) -> Result<String, String> {
@@ -3304,6 +4151,7 @@ mod tests {
             dictionary_ready: false,
             initial_dictionary: None,
             initial_started: false,
+            foreground_hook: None,
             initial_loader: None,
         })
     }
@@ -3352,13 +4200,13 @@ mod tests {
     fn settings_navigation_and_footer_are_separate() {
         let c = SettingsControls::default();
         let layout = control_layout(c);
-        for (_, r) in &layout[..8] {
+        for (_, r) in &layout[..9] {
             assert!(r[0] + r[2] < CONTENT_LEFT);
         }
-        for (_, r) in &layout[8..] {
+        for (_, r) in &layout[9..] {
             assert!(r[0] >= CONTENT_LEFT + 32);
         }
-        for (_, r) in &layout[8..layout.len() - 3] {
+        for (_, r) in &layout[9..layout.len() - 3] {
             assert!(r[1] + r[3].min(32) < 454);
         }
         for (_, r) in &layout[layout.len() - 3..] {
@@ -3368,9 +4216,137 @@ mod tests {
         assert_eq!(scaled(24, 0), 24);
         assert_eq!(scaled(24, 960), 120);
         let c = SettingsControls::default();
-        assert_eq!(category_controls(c).len(), 4);
+        assert_eq!(category_controls(c).len(), 5);
         assert!(!WritingShortcut::new(0x46, 5).is_supported());
     }
+
+    #[test]
+    fn settings_symbol_grid_stays_inside_the_content_column() {
+        let mut rects = Vec::new();
+        for cell in 0..SYMBOL_CELLS {
+            let rect = symbol_cell_rect(cell);
+            assert!(rect[0] >= CONTENT_LEFT + 32, "cell {cell}: {rect:?}");
+            assert!(rect[1] >= 24, "cell {cell}: {rect:?}");
+            assert!(rect[1] + rect[3] < 454, "cell {cell}: {rect:?}");
+            assert!(
+                rect[0] + rect[2] <= CLIENT_WIDTH - 32,
+                "cell {cell}: {rect:?}"
+            );
+            rects.push(rect);
+        }
+        for (index, a) in rects.iter().enumerate() {
+            for b in &rects[index + 1..] {
+                assert!(
+                    a[0] + a[2] <= b[0]
+                        || b[0] + b[2] <= a[0]
+                        || a[1] + a[3] <= b[1]
+                        || b[1] + b[3] <= a[1],
+                    "cells overlap: {a:?} {b:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn symbol_grid_highlights_only_visible_cells() {
+        let mut grid = SymbolGrid::default();
+        assert_eq!(grid.paging(24).visible(), 24);
+        assert!(grid.select_cell(24, 3));
+        assert_eq!(grid.selected, Some(3));
+        assert!(
+            !grid.select_cell(24, 24),
+            "a hidden slot must not take the highlight"
+        );
+        assert_eq!(grid.selected, Some(3));
+        // A shorter category drops a highlight that no longer exists.
+        grid.clamp(2);
+        assert_eq!(grid.selected, None);
+    }
+
+    #[test]
+    fn symbol_grid_pages_long_categories_and_resets_on_category_change() {
+        let mut grid = SymbolGrid::default();
+        assert_eq!(grid.paging(90).page_count, 3);
+        assert!(!grid.turn_page(90, false), "first page has no previous");
+        assert!(grid.turn_page(90, true));
+        assert_eq!(grid.page, 1);
+        assert_eq!(grid.paging(90).item_index(0), SYMBOL_CELLS);
+        assert!(grid.select_cell(90, 0));
+        assert!(grid.turn_page(90, true));
+        assert_eq!(grid.page, 2);
+        assert_eq!(grid.selected, None, "paging drops the page-local highlight");
+        assert!(!grid.turn_page(90, true), "last page has no next");
+        assert_eq!(grid.paging(90).visible(), 10);
+        grid.select_category(2);
+        assert_eq!((grid.category, grid.page), (2, 0));
+        assert_eq!(grid.selected, None);
+        // Switching back to the same category keeps the open page.
+        grid.turn_page(90, true);
+        grid.select_category(2);
+        assert_eq!(grid.page, 1);
+    }
+
+    #[test]
+    fn remembered_target_must_be_a_normal_window_of_another_process() {
+        assert!(acceptable_insert_target(
+            false, true, false, false, "Notepad"
+        ));
+        assert!(!acceptable_insert_target(
+            true,
+            true,
+            false,
+            false,
+            "Flower.SettingsWindow"
+        ));
+        assert!(!acceptable_insert_target(
+            false, false, false, false, "Notepad"
+        ));
+        assert!(!acceptable_insert_target(
+            false, true, true, false, "Notepad"
+        ));
+        assert!(!acceptable_insert_target(
+            false, true, false, true, "Notepad"
+        ));
+        for shell in [
+            "Progman",
+            "WorkerW",
+            "Shell_TrayWnd",
+            "Shell_SecondaryTrayWnd",
+            "Windows.UI.Core.CoreWindow",
+        ] {
+            assert!(
+                !acceptable_insert_target(false, true, false, false, shell),
+                "{shell}"
+            );
+        }
+    }
+
+    #[test]
+    fn unicode_input_presses_and_releases_every_utf16_unit() {
+        assert!(unicode_inputs(&[]).is_empty());
+        let single: Vec<u16> = "，".encode_utf16().collect();
+        assert_eq!(single.len(), 1);
+        let inputs = unicode_inputs(&single);
+        assert_eq!(inputs.len(), 2);
+        // An astral kaomoji/emoji is a surrogate pair: one press/release per
+        // UTF-16 code unit, never a single truncated BMP event.
+        let pair: Vec<u16> = "😀".encode_utf16().collect();
+        assert_eq!(pair.len(), 2);
+        let inputs = unicode_inputs(&pair);
+        assert_eq!(inputs.len(), 4);
+        for (index, chunk) in inputs.chunks(2).enumerate() {
+            assert_eq!(chunk[0].r#type, INPUT_KEYBOARD);
+            assert_eq!(chunk[1].r#type, INPUT_KEYBOARD);
+            let down = unsafe { chunk[0].Anonymous.ki };
+            let up = unsafe { chunk[1].Anonymous.ki };
+            assert_eq!(down.wScan, pair[index]);
+            assert_eq!(down.wScan, up.wScan);
+            assert_eq!(down.wVk, VIRTUAL_KEY(0));
+            assert_eq!(down.dwFlags.0, KEYEVENTF_UNICODE.0);
+            assert_eq!(up.dwFlags.0, KEYEVENTF_UNICODE.0 | KEYEVENTF_KEYUP.0);
+        }
+    }
+
     #[test]
     fn settings_save_guard_is_exclusive_and_releases_on_drop() {
         let state = test_state(Path::new("unused-settings-test"));
@@ -3602,6 +4578,31 @@ mod tests {
         // PrintWindow renders only this owned HWND, including its native child
         // controls. No screen or other application's DC is ever acquired.
         write_preview_bitmap(preview.hwnd, &directory.join("settings.bmp"));
+        show_category(preview.state.as_ref(), 4);
+        write_preview_bitmap(preview.hwnd, &directory.join("settings-symbols.bmp"));
+        // A click must highlight the cell. With no remembered other-process
+        // window there is nothing to type into, so the owned preview window
+        // must stay visible and no input may be synthesized.
+        SYMBOL_TARGET.store(0, Ordering::Release);
+        let first_cell = preview.state.borrow().controls.symbol_cells[0];
+        unsafe {
+            SendMessageW(
+                preview.hwnd,
+                WM_COMMAND,
+                WPARAM((SYMBOL_CELL_ID_BASE as usize) | ((BN_CLICKED as usize) << 16)),
+                LPARAM(first_cell.0 as isize),
+            );
+        }
+        assert_eq!(preview.state.borrow().controls.symbols.selected, Some(0));
+        assert!(
+            unsafe { IsWindowVisible(preview.hwnd) }.as_bool(),
+            "a missing target must not hide the settings window"
+        );
+        write_preview_bitmap(
+            preview.hwnd,
+            &directory.join("settings-symbols-selected.bmp"),
+        );
+        show_category(preview.state.as_ref(), 0);
         assert_eq!(
             read_form(preview.state.as_ref()).unwrap(),
             Settings::default()
@@ -3770,7 +4771,7 @@ mod tests {
     ) {
         use windows::Win32::UI::WindowsAndMessaging::IsWindowVisible;
         let c = state.borrow().controls;
-        for category in 0..4 {
+        for category in 0..5 {
             unsafe {
                 SendMessageW(
                     hwnd,
@@ -3782,14 +4783,42 @@ mod tests {
             for (index, controls) in category_controls(c).iter().enumerate() {
                 assert_eq!(
                     read_control_text(c.categories[index]).unwrap(),
-                    ["常规", "AI 功能", "快捷键", "词库与学习"][index]
+                    CATEGORY_CAPTIONS[index]
                 );
                 for control in controls {
+                    // Unfilled grid slots stay hidden so they neither paint
+                    // nor join keyboard traversal.
+                    let expected = if c.symbol_cells.contains(control) {
+                        index == category
+                            && !read_control_text(*control).unwrap_or_default().is_empty()
+                    } else {
+                        index == category
+                    };
                     assert_eq!(
                         unsafe { IsWindowVisible(*control) }.as_bool(),
-                        index == category
+                        expected,
+                        "category {category} control {}",
+                        unsafe { GetDlgCtrlID(*control) }
                     );
                 }
+            }
+            if category == SYMBOL_CATEGORY_INDEX {
+                let cells: Vec<_> = c
+                    .symbol_cells
+                    .into_iter()
+                    .filter(|cell| unsafe { IsWindowVisible(*cell) }.as_bool())
+                    .collect();
+                assert_eq!(cells.len(), 24, "first category fills 24 of 40 cells");
+                assert_eq!(read_control_text(cells[0]).unwrap(), "，");
+                assert_eq!(read_control_text(c.symbol_page_label).unwrap(), "1/1");
+                assert!(!unsafe {
+                    windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled(c.symbol_prev)
+                }
+                .as_bool());
+                assert!(!unsafe {
+                    windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled(c.symbol_next)
+                }
+                .as_bool());
             }
             for control in [c.online_ai, c.online_ai_hint] {
                 assert_eq!(
@@ -3809,6 +4838,7 @@ mod tests {
                     c.skin_combo,
                     c.script_combo,
                     c.domain_combo,
+                    c.symbol_category,
                     c.word_action,
                     c.shortcuts[0],
                     c.shortcuts[1],

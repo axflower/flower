@@ -47,6 +47,9 @@ pub struct Settings {
     #[serde(default)]
     pub online_ai_enabled: bool,
     pub writing_shortcuts: WritingShortcuts,
+    /// Context-local shortcut that toggles the special symbol (特殊符号) panel.
+    /// `None` disables the shortcut; symbols stay reachable from the settings window.
+    pub symbol_shortcut: Option<WritingShortcut>,
     pub writing_send_consent: Option<String>,
     pub model_api: crate::writing::config::ModelApiSettings,
 }
@@ -64,6 +67,9 @@ pub const SHORTCUT_CTRL: u8 = 1;
 pub const SHORTCUT_ALT: u8 = 2;
 pub const SHORTCUT_SHIFT: u8 = 4;
 pub const SHORTCUT_WIN: u8 = 8;
+/// Default chord for the special symbol panel: Ctrl+Shift+H.
+pub const DEFAULT_SYMBOL_SHORTCUT: WritingShortcut =
+    WritingShortcut::new(0x48, SHORTCUT_CTRL | SHORTCUT_SHIFT);
 const fn legacy_shortcut_modifiers() -> u8 {
     SHORTCUT_CTRL | SHORTCUT_SHIFT
 }
@@ -278,6 +284,20 @@ impl WritingShortcuts {
                 s.is_supported() && s != self.draft && s != self.polish
             })
     }
+
+    /// The symbol panel chord shares the activation-local routing table with
+    /// the three writing chords, so it must be supported and collision-free.
+    pub fn allows_symbol(self, symbol: Option<WritingShortcut>) -> bool {
+        match symbol {
+            None => true,
+            Some(symbol) => {
+                symbol.is_supported()
+                    && symbol != self.draft
+                    && symbol != self.polish
+                    && self.expand != Some(symbol)
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -396,6 +416,7 @@ impl Default for Settings {
             online_polish: OnlinePolishSettings::default(),
             online_ai_enabled: false,
             writing_shortcuts: WritingShortcuts::default(),
+            symbol_shortcut: Some(DEFAULT_SYMBOL_SHORTCUT),
             writing_send_consent: None,
             model_api: crate::writing::config::ModelApiSettings::default(),
         }
@@ -408,6 +429,9 @@ impl Settings {
             .validate()
             .map_err(|_| SettingsError::InvalidModelApi)?;
         if !self.writing_shortcuts.is_valid() {
+            return Err(SettingsError::InvalidWritingShortcuts);
+        }
+        if !self.writing_shortcuts.allows_symbol(self.symbol_shortcut) {
             return Err(SettingsError::InvalidWritingShortcuts);
         }
         if !(MIN_CANDIDATE_PAGE_SIZE..=MAX_CANDIDATE_PAGE_SIZE).contains(&self.candidate_page_size)
@@ -706,7 +730,7 @@ fn wide_null(path: &Path) -> Vec<u16> {
 pub enum SettingsError {
     #[error("model API settings are invalid")]
     InvalidModelApi,
-    #[error("AI快捷键必须是两个不同的有效组合；Ctrl+Shift+F保留简繁切换，系统保留组合不能使用")]
+    #[error("AI快捷键必须是两个不同的有效组合，特殊符号快捷键必须有效且不能与它们冲突；Ctrl+Shift+F保留简繁切换，系统保留组合不能使用")]
     InvalidWritingShortcuts,
     #[error("candidate page size must be between {min} and {max}, got {actual}")]
     InvalidCandidatePageSize {
@@ -784,6 +808,9 @@ mod tests {
         assert!(old.emoji_candidates);
         assert!(old.ai_undeclared_scope_compatibility);
         assert!(old.online_polish.enabled);
+        // The symbol panel chord is new; old files inherit its default.
+        assert_eq!(old.symbol_shortcut, Some(DEFAULT_SYMBOL_SHORTCUT));
+        assert_eq!(DEFAULT_SYMBOL_SHORTCUT.label(), "Ctrl+Shift+H");
         let opted_out = Settings {
             ai_correction_enabled: false,
             emoji_candidates: false,
@@ -1115,6 +1142,7 @@ mod tests {
                 script: Some(crate::ChineseScript::Traditional),
             },
             writing_shortcuts: WritingShortcuts::default(),
+            symbol_shortcut: Some(DEFAULT_SYMBOL_SHORTCUT),
             writing_send_consent: None,
             model_api: crate::writing::config::ModelApiSettings::default(),
         };
@@ -1136,6 +1164,7 @@ mod tests {
             ai_undeclared_scope_compatibility: true,
             online_polish: OnlinePolishSettings::default(),
             writing_shortcuts: WritingShortcuts::default(),
+            symbol_shortcut: Some(DEFAULT_SYMBOL_SHORTCUT),
             writing_send_consent: None,
             model_api: crate::writing::config::ModelApiSettings::default(),
         };
@@ -1169,6 +1198,7 @@ mod tests {
             ai_undeclared_scope_compatibility: false,
             online_polish: OnlinePolishSettings::default(),
             writing_shortcuts: WritingShortcuts::default(),
+            symbol_shortcut: Some(DEFAULT_SYMBOL_SHORTCUT),
             writing_send_consent: None,
             model_api: crate::writing::config::ModelApiSettings::default(),
         };
@@ -1190,6 +1220,7 @@ mod tests {
             ai_undeclared_scope_compatibility: false,
             online_polish: OnlinePolishSettings::default(),
             writing_shortcuts: WritingShortcuts::default(),
+            symbol_shortcut: Some(DEFAULT_SYMBOL_SHORTCUT),
             writing_send_consent: None,
             model_api: crate::writing::config::ModelApiSettings::default(),
         };
@@ -1240,6 +1271,7 @@ mod tests {
             ai_undeclared_scope_compatibility: false,
             online_polish: OnlinePolishSettings::default(),
             writing_shortcuts: WritingShortcuts::default(),
+            symbol_shortcut: Some(DEFAULT_SYMBOL_SHORTCUT),
             writing_send_consent: None,
             model_api: crate::writing::config::ModelApiSettings::default(),
         };

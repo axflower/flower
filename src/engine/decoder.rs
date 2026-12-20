@@ -782,17 +782,18 @@ fn sentence_opener(text: &str) -> bool {
 /// with a person, a time expression or an adverb, or carries real pair
 /// evidence. Two long dictionary words alone are not a sentence: 除按 | 妄求
 /// and 穿靴 | 西岙 are dictionary words too, but nobody writes them together,
-/// while 比较 | 靠后, 我要 | 买菜 and 悬在 | 那里 | 上班 are sentences. A
-/// two-event guess with no evidence therefore never reaches the list at all.
+/// while 比较 | 靠后, 我要 | 买菜 and 悬在 | 那里 | 上班 are sentences.
+///
+/// A closing particle is deliberately not a shape of its own here: the
+/// neighbor has to attest it, which `closes_with_word` decides, so 工作 | 哦
+/// still closes while 词库 | 罢 | 哦 stops buying a sentence from its last
+/// character. Length alone stays because a repaired reading of a real idiom
+/// is spelled out word by word (学 | 如 | 逆水行舟).
 fn sentence_shaped(events: &[LearningEvent]) -> bool {
     events.len() >= 3
         || events
             .first()
             .is_some_and(|first| sentence_opener(&first.text))
-        // A closing particle makes a short clause a sentence: 工作 | 哦.
-        || events
-            .last()
-            .is_some_and(|last| final_particle(&last.text))
         || events
             .windows(2)
             .any(|pair| pair_evidence(&pair[0], &pair[1]))
@@ -801,23 +802,32 @@ fn sentence_shaped(events: &[LearningEvent]) -> bool {
 /// A sentence closes on a word, a closing particle, or an attested pair. A
 /// multi-event reading that ends on one bare character is a decoding leftover
 /// (一万 | 惩处 | 高), so the last syllable is never allowed to stand alone.
+/// A closing particle is not a closing on its own either: it attaches to a
+/// word, so the event before it must be one (下班 | 吧, 学习 | 哦, 捡网球 | 吧)
+/// or attest it through the phrase rules (工作 | 哦). A bare particle after a
+/// lone character (词库 | 罢 | 哦) closes nothing.
 fn closes_with_word(events: &[LearningEvent]) -> bool {
     let Some(last) = events.last() else {
         return false;
     };
+    let before = events.len().checked_sub(2).map(|index| &events[index]);
     last.text.chars().nth(1).is_some()
-        || final_particle(&last.text)
-        // A short verb closes a spoken clause: 晚点 | 回.
+        || (final_particle(&last.text)
+            && before.is_some_and(|prev| {
+                pair_evidence(prev, last)
+                    || prev.text.chars().nth(1).is_some()
+                    || object_word(&last.pinyin, &last.text)
+            }))
+        // A short verb closes a spoken clause: 晚点 | 回, 一会儿 | 见, while a
+        // bare one-character word never does (一万 | 惩处 | 高, 龙 | 缺水). A
+        // clause may also end on the time word 后: 在受到 | 伤害 | 后.
         || (last.text.chars().count() == 1
             && last
                 .text
                 .chars()
                 .next()
-                .is_some_and(|ch| "回走说来去给买拿做看听写读吃睡送等打找用开到".contains(ch)))
-        || events
-            .len()
-            .checked_sub(2)
-            .is_some_and(|i| pair_evidence(&events[i], &events[i + 1]))
+                .is_some_and(|ch| "回走说来去给买拿做看听写读吃睡送等打找用开到见后".contains(ch)))
+        || before.is_some_and(|prev| pair_evidence(prev, last))
 }
 
 /// Release evidence that does not depend on learning history: curated
@@ -851,8 +861,41 @@ fn filter_compositions(
     // (已 | 完成 | 初稿, 请予以 | 确认, 到楼下 | 给我打电话), so a per-boundary
     // length requirement would delete them, while a bare one-character ending
     // (一万 | 惩处 | 高) is what actually gives a decoding leftover away.
+    // An English/Latin dictionary row is a word of its own, never a syllable in
+    // a Chinese composition: 金塔 | in is not a phrase anyone types.
+    let latin_free = |c: &Choice| !c.events.iter().any(|event| event.text.is_ascii());
+    // A whole word is one dictionary row: its single event spells exactly the
+    // candidate text, or carries no event at all (Latin rows, emoticons).
+    // 金塔 | in has one event only because the Latin word has none, and its text
+    // is longer than that event, so it is a composition and must face the gate.
+    let whole_word = |c: &Choice| {
+        c.events.len() < 2
+            && (c.events.is_empty()
+                || c.events
+                    .first()
+                    .is_some_and(|event| event.text == c.candidate.text))
+    };
+    // A row that mixes Latin letters with Han characters (QQ空间, wifi密码) is a
+    // dictionary word, never a composition: chat | 光谱图 is what the initials of
+    // "chatgpt" invent, not a phrase anyone types.
+    let script_pure = |c: &Choice| {
+        let mut latin = false;
+        let mut han = false;
+        for ch in c.candidate.text.chars() {
+            if ch.is_ascii_alphanumeric() {
+                latin = true;
+            } else if !ch.is_ascii() && ch.is_alphabetic() {
+                han = true;
+            }
+        }
+        !(latin && han) || whole_word(c)
+    };
     let attested = |c: &Choice| {
-        pairs_supported(&c.events) && closes_with_word(&c.events) && sentence_shaped(&c.events)
+        latin_free(c)
+            && script_pure(c)
+            && pairs_supported(&c.events)
+            && closes_with_word(&c.events)
+            && sentence_shaped(&c.events)
     };
     let pinned = |c: &Choice| {
         matches!(
@@ -869,7 +912,7 @@ fn filter_compositions(
     // gap the gate would otherwise leave empty.
     let covered = choices
         .iter()
-        .any(|c| c.consumed == len && c.abbreviated == 0 && c.events.len() < 2);
+        .any(|c| c.consumed == len && c.abbreviated == 0 && whole_word(c));
     let fallback = if covered {
         None
     } else {
@@ -879,16 +922,29 @@ fn filter_compositions(
                 c.consumed == len
                     && c.abbreviated == 0
                     && c.events.len() >= 2
+                    && latin_free(c)
+                    && script_pure(c)
                     && pairs_supported(&c.events)
+                    && closes_with_word(&c.events)
                     && sentence_shaped(&c.events)
             })
             .filter(|c| {
-                let closing = c.events.last().map(|event| event.text.as_str());
+                // The closing word is identified by its reading as well as its
+                // text: 龙 | 确实 | 会 and 龙 | 缺 | 谁水 do not close the same
+                // way even when they end on the same character.
+                let closing = c
+                    .events
+                    .last()
+                    .map(|event| (event.pinyin.as_str(), event.text.as_str()));
                 !choices.iter().any(|other| {
                     other.consumed == len
                         && other.abbreviated == 0
                         && other.events.len() >= 2
-                        && other.events.last().map(|event| event.text.as_str()) == closing
+                        && other
+                            .events
+                            .last()
+                            .map(|event| (event.pinyin.as_str(), event.text.as_str()))
+                            == closing
                         && attested(other)
                 })
             })
@@ -900,11 +956,27 @@ fn filter_compositions(
         }
         if fallback.as_ref().is_some_and(|(text, comment)| {
             *text == c.candidate.text && *comment == c.candidate.comment
-        }) || c.events.len() < 2
-            || c.abbreviated != 0
+        }) || whole_word(c)
             || pinned(c)
         {
             return true;
+        }
+        // A mixed abbreviation saves keystrokes; it is not evidence. It earns
+        // its place on the same boundary and closing evidence as a full
+        // composition, and it may not open on a lone character without
+        // sentence evidence of its own: 龙 | 确实会 reads "queshui" for 确实会
+        // the same way 学习 | 哦 reads "xo" for 习 | 哦, but only the second
+        // one starts on a word. A whole-word abbreviation stays: it is a
+        // single event and already returned above.
+        if c.abbreviated != 0 {
+            return latin_free(c)
+                && script_pure(c)
+                && pairs_supported(&c.events)
+                && closes_with_word(&c.events)
+                && (sentence_shaped(&c.events)
+                    || c.events
+                        .first()
+                        .is_some_and(|first| first.text.chars().nth(1).is_some()));
         }
         attested(c)
     });

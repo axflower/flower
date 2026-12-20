@@ -31,6 +31,9 @@ pub mod online_settings_ui;
 #[cfg(target_os = "windows")]
 pub mod polish_ui;
 
+/// Special symbol table, grid layout and (on Windows) its picker panel.
+pub mod symbol_ui;
+
 #[cfg(target_os = "windows")]
 pub mod registration;
 

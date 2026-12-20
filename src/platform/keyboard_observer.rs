@@ -76,6 +76,9 @@ fn host_control_key(shared: &SharedActivation, context: &ITfContext, vk: usize) 
     // a plain Ctrl accelerator, including older writing bindings on Ctrl+C/V.
     if control && [VK_SHIFT, VK_MENU, VK_LWIN, VK_RWIN].into_iter().any(virtual_key_is_down)
         && (current_writing_shortcut(shared, vk).is_some()
+            // The symbol panel chord is an IME command too: without this the
+            // host control key branch swallows it before OnKeyDown ever asks.
+            || current_symbol_shortcut(shared, vk)
             || (vk == 0x46 && map_key_event(WPARAM(vk)).is_some_and(KeyEvent::is_script_toggle)
                 && shared.try_borrow().ok().is_some_and(|s| s.as_ref().is_some_and(|a| a.settings.script_shortcut))))
     {

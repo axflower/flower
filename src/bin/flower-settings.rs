@@ -439,10 +439,12 @@ fn main() -> ExitCode {
     let silent = args.iter().any(|arg| arg == "--startup-input-method");
     #[cfg(target_os = "windows")]
     prepare_command_console(&command, silent);
-    let only_start = matches!(
-        &command,
-        Ok(Command::StartInputMethod | Command::EnableStartup | Command::DisableStartup)
-    );
+    // Only the interactive "set as the default input method" request reports a
+    // failure in a dialog. The installer drives --enable-startup and
+    // --disable-startup in the background: a startup entry left by another
+    // installation must never stop an installation with a message box, so those
+    // two only leave their exit code for the installer log.
+    let only_start = matches!(&command, Ok(Command::StartInputMethod));
     match command.and_then(execute) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {

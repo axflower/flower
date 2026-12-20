@@ -28,10 +28,48 @@ fn expected(path: &Path) -> Result<Value, String> {
     })
 }
 
-fn update(store: &impl RegistryStore, path: &Path, enable: bool) -> Result<(), String> {
+/// Decodes the program a stored entry starts. Anything that is not exactly
+/// `"<absolute path>" --startup-input-method` stored as REG_SZ is foreign and
+/// stays untouched.
+fn stored_path(value: &Value) -> Option<std::path::PathBuf> {
+    if value.kind != 1 || value.bytes.len() % 2 != 0 {
+        return None;
+    }
+    let units: Vec<u16> = value
+        .bytes
+        .chunks_exact(2)
+        .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+        .collect();
+    let (terminator, text) = units.split_last()?;
+    if *terminator != 0 {
+        return None;
+    }
+    let text = String::from_utf16(text).ok()?;
+    let path = text
+        .strip_suffix(" --startup-input-method")?
+        .strip_prefix('"')?
+        .strip_suffix('"')?;
+    let path = std::path::PathBuf::from(path);
+    path.is_absolute().then_some(path)
+}
+
+fn update(
+    store: &impl RegistryStore,
+    path: &Path,
+    enable: bool,
+    present: impl Fn(&Path) -> bool,
+) -> Result<(), String> {
     let expected = expected(path)?;
     match store.read()? {
         Some(value) if value != expected => {
+            // An entry whose program is gone belongs to an installation that no
+            // longer exists (an uninstalled copy or a deleted version folder),
+            // so it is not another owner: taking it over is what lets a fresh
+            // install start with its own entry enabled. A live other
+            // installation keeps its entry.
+            if enable && stored_path(&value).is_some_and(|old| !present(&old)) {
+                return store.write(&expected);
+            }
             Err("Flower 自启动项不属于本次安装，已保留原值。".into())
         }
         Some(_) if !enable => store.delete(),
@@ -166,7 +204,7 @@ mod registry {
         if let Some(old) = previous {
             return migrate(&store, old, path);
         }
-        update(&store, path, enable)
+        update(&store, path, enable, Path::exists)
     }
 }
 
@@ -230,12 +268,12 @@ mod tests {
         assert_eq!(value.bytes, "\"C:\\Program Files\\Flower\\versions\\dynamic\\flower-settings.exe\" --startup-input-method\0"
             .encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<_>>());
         let store = Store::default();
-        update(&store, path, false).unwrap();
-        update(&store, path, true).unwrap();
-        update(&store, path, true).unwrap();
+        update(&store, path, false, |_| true).unwrap();
+        update(&store, path, true, |_| true).unwrap();
+        update(&store, path, true, |_| true).unwrap();
         assert_eq!(store.writes.get(), 1);
-        update(&store, path, false).unwrap();
-        update(&store, path, false).unwrap();
+        update(&store, path, false, |_| true).unwrap();
+        update(&store, path, false, |_| true).unwrap();
         assert!(store.read().unwrap().is_none());
         for conflict in [
             Value {
@@ -253,9 +291,41 @@ mod tests {
             },
         ] {
             *store.value.borrow_mut() = Some(conflict.clone());
-            assert!(update(&store, path, true).is_err());
-            assert!(update(&store, path, false).is_err());
+            assert!(update(&store, path, true, |_| true).is_err());
+            assert!(update(&store, path, false, |_| true).is_err());
             assert_eq!(store.read().unwrap(), Some(conflict));
         }
+    }
+
+    #[test]
+    fn a_dead_installation_entry_is_taken_over_but_a_live_one_is_kept() {
+        let store = Store::default();
+        let current = Path::new(r"D:\Software\新建文件夹\versions\0.6.14-abc\flower-settings.exe");
+        let dead =
+            Path::new(r"D:\Software\Flower\versions\0.6.14-e0be427da2cd\flower-settings.exe");
+        let live = Path::new(r"D:\Other\versions\live\flower-settings.exe");
+        let present = |candidate: &Path| candidate != dead;
+        // A leftover entry whose program is gone is taken over when enabling.
+        store.write(&expected(dead).unwrap()).unwrap();
+        update(&store, current, true, present).unwrap();
+        assert_eq!(store.read().unwrap(), Some(expected(current).unwrap()));
+        // Another installation that still exists keeps its own entry.
+        store.write(&expected(live).unwrap()).unwrap();
+        assert!(update(&store, current, true, present).is_err());
+        assert_eq!(store.read().unwrap(), Some(expected(live).unwrap()));
+        // Switching off never deletes an entry this installation does not own.
+        assert!(update(&store, current, false, present).is_err());
+        assert_eq!(store.read().unwrap(), Some(expected(live).unwrap()));
+        // A malformed value is foreign even when enabling.
+        let malformed = Value {
+            kind: 1,
+            bytes: "not a startup entry\0"
+                .encode_utf16()
+                .flat_map(u16::to_le_bytes)
+                .collect(),
+        };
+        store.write(&malformed).unwrap();
+        assert!(update(&store, current, true, |_| false).is_err());
+        assert_eq!(store.read().unwrap(), Some(malformed));
     }
 }

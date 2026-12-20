@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import subprocess
 import tempfile
 import unittest
@@ -95,6 +96,75 @@ class InstallerSourceTests(unittest.TestCase):
         self.assertLess(creator.index("GetSHA256OfFile"), creator.index("if Exec("))
         self.assertIn("prepare-install-path --path", creator)
 
+    def test_directory_page_new_folder_lives_in_the_browse_dialog(self):
+        source = (installer.REPO / "installer/flower.iss").read_text(encoding="utf-8-sig")
+        self.assertNotIn("CreateInputDirPage", source)
+        self.assertNotIn("InputQuery(", source)
+        # 页面级「新建文件夹」按钮已移除：向导页只保留 Inno 自带的编辑框和「浏览…」。
+        for gone in ("FolderButton", "AskFolderName", "CreateFolderButtonClick",
+                     "PositionFolderButton", "CreateCustomForm"):
+            with self.subTest(gone=gone):
+                self.assertNotIn(gone, source)
+        for untouched in ("WizardForm.DirEdit.Width", "WizardForm.DirBrowseButton.Left",
+                          "WizardForm.DirBrowseButton.Width"):
+            with self.subTest(untouched=untouched):
+                self.assertNotIn(untouched, source)
+        changed = source.split("procedure CurPageChanged", 1)[1].split("\nend;", 1)[0]
+        self.assertNotIn("wpSelectDir", changed)
+        wizard = source.split("procedure InitializeWizard;", 1)[1].split(
+            "function GetCustomSetupExitCode", 1)[0]
+        self.assertIn("WizardForm.DirBrowseButton.OnClick := @BrowseDirectoryClick;", wizard)
+        self.assertNotIn("TNewButton.Create", wizard)
+        self.assertNotIn("DirBrowseButton.Parent", wizard)
+        self.assertEqual(source.count("procedure BrowseDirectoryClick(Sender: TObject);"), 1)
+        browse = source.split("procedure BrowseDirectoryClick(Sender: TObject);", 1)[1].split(
+            "\nend;", 1)[0]
+        # Inno 内建目录浏览对话框：中文提示 + 自带「新建文件夹」按钮。
+        self.assertRegex(browse, r"BrowseForFolder\(\s*'[^']*[\u4e00-\u9fff][^']*',\s*"
+                                 r"Directory,\s*True\s*\)")
+        self.assertNotIn("MsgBox", browse)
+        self.assertNotIn("CreateDir", browse)
+        self.assertNotIn("SafeInstallPath", browse)
+        self.assertIn("Directory := WizardDirValue;", browse)
+        # 取消或失败必须原样退出，不改动目录框里的旧值。
+        self.assertRegex(browse, r"if not BrowseForFolder\([^)]*\) then Exit;")
+        self.assertLess(browse.index("if not BrowseForFolder("),
+                        browse.index("WizardForm.DirEdit.Text := Directory;"))
+        self.assertIn("WizardForm.NextButton.Enabled := True;", browse)
+        page = source.split("function NextButtonClick", 1)[1].split(
+            "function HasNativeRuntime", 1)[0]
+        self.assertNotIn("BrowseDirectoryClick", page)
+        self.assertNotIn("BrowseForFolder", page)
+        self.assertIn("InstallRootAvailable(WizardDirValue)", page)
+
+    def test_chinese_overlay_covers_directory_page_and_uninstall_messages(self):
+        raw = (installer.REPO / "installer/zh-CN.isl").read_bytes()
+        self.assertFalse(raw.startswith(b"\xef\xbb\xbf"))
+        overlay = raw.decode("utf-8")
+        self.assertIn("\r\n", overlay)
+        messages = {}
+        for line in overlay.splitlines():
+            stripped = line.strip()
+            if not stripped or stripped.startswith(";") or stripped.startswith("["):
+                continue
+            if "=" not in stripped:
+                continue
+            key, value = stripped.split("=", 1)
+            self.assertNotIn(key, messages, key)
+            messages[key] = value
+        for key in ["UninstallAppTitle", "UninstallAppFullTitle", "ConfirmUninstall",
+                    "UninstallStatusLabel", "UninstalledAll", "UninstalledMost",
+                    "UninstalledAndNeedsRestart", "UninstallDataCorrupted",
+                    "WizardUninstalling", "StatusUninstalling",
+                    "WizardSelectDir", "SelectDirDesc", "SelectDirLabel3",
+                    "SelectDirBrowseLabel", "DiskSpaceMBLabel",
+                    "ButtonBrowse", "ButtonNewFolder", "BrowseDialogTitle",
+                    "BrowseDialogLabel", "NewFolderName"]:
+            with self.subTest(key=key):
+                value = messages.get(key, "")
+                self.assertTrue(value, key)
+                self.assertTrue(any("\u4e00" <= char <= "\u9fff" for char in value), value)
+
     def test_machine_install_path_policy_is_structural_only(self):
         source = (installer.REPO / "src/platform/install_path.rs").read_text(
             encoding="utf-8-sig")
@@ -139,7 +209,9 @@ class InstallerSourceTests(unittest.TestCase):
         run = source.split("[Run]", 1)[1].split("[Code]", 1)[0]
         self.assertIn('Parameters: "--start-input-method"', run)
         self.assertIn('Description: "启动 Flower"', run)
-        immediate, startup, default = run.strip().splitlines()
+        actions = [line for line in run.splitlines() if line.strip()]
+        self.assertEqual(len(actions), 2)
+        immediate, default = actions
         self.assertIn('Parameters: "--set-default"', default)
         self.assertIn('Description: "设置 Flower 为默认输入法"', default)
         for action in (immediate, default):
@@ -147,12 +219,23 @@ class InstallerSourceTests(unittest.TestCase):
             self.assertNotIn("unchecked", action)
             self.assertNotIn("nowait", action)
         self.assertNotIn("unchecked", immediate)
-        self.assertIn('Parameters: "--enable-startup"', startup)
-        self.assertIn('Description: "开机自启动"', startup)
-        self.assertIn("postinstall unchecked skipifsilent runasoriginaluser", startup)
-        self.assertNotIn("nowait", startup)
-        self.assertIn("Check: CanStartFlower", startup)
         self.assertIn("Check: CanStartFlower", run)
+        # 开机自启动不再是完成页上的可选项：默认启用由安装结束时的代码完成。
+        self.assertNotIn("--enable-startup", run)
+        self.assertNotIn("开机自启动", run)
+        post = source.split("procedure CurStepChanged", 1)[1].split(
+            "procedure CurPageChanged", 1)[0]
+        self.assertIn("EnableStartupForOriginalUser;", post)
+        self.assertLess(post.index("if not RegistrationFailed then"),
+                        post.index("EnableStartupForOriginalUser;"))
+        self.assertLess(post.index("'register --dll"), post.index("EnableStartupForOriginalUser;"))
+        enable = source.split("procedure EnableStartupForOriginalUser;", 1)[1].split(
+            "\nend;", 1)[0]
+        self.assertIn("CanStartFlowerPayload", enable)
+        self.assertIn("ExecAsOriginalUser", enable)
+        self.assertIn("'--enable-startup'", enable)
+        self.assertIn(r"PayloadDir + '\flower-settings.exe'", enable)
+        self.assertNotIn("MsgBox", enable)
         gate = source.split("function CanStartFlower", 1)[1].split("function InitializeSetup", 1)[0]
         for check in ["RegistrationFailed", "SafeInstallPath",
                       "TrustedPayload", "OwnedRegistrationComplete", "ExpectedSettingsHash"]:

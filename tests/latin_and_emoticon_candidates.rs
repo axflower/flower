@@ -118,3 +118,77 @@ fn committing_an_emoticon_or_latin_word_never_learns() {
         assert!(dictionary.auto_phrases.is_empty(), "{raw}");
     }
 }
+
+fn is_han_text(text: &str) -> bool {
+    text.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c))
+}
+
+#[test]
+fn common_english_words_are_offered_without_displacing_chinese() {
+    // The everyday English rows of `data/lexicon/english.tsv` are reachable from
+    // Chinese mode, and brand rows keep their canonical casing.
+    for (raw, expected) in [
+        ("school", "school"),
+        ("chatgpt", "ChatGPT"),
+        ("teacher", "teacher"),
+        ("student", "student"),
+        ("computer", "computer"),
+        ("yeah", "yeah"),
+        ("code", "code"),
+        ("bug", "bug"),
+        ("word", "word"),
+        ("excel", "Excel"),
+        ("news", "news"),
+        ("facebook", "Facebook"),
+        ("wechat", "WeChat"),
+    ] {
+        let page = page(&typed(raw));
+        assert!(
+            page.iter().any(|text| text == expected),
+            "{raw}: {page:?} lacks {expected:?}"
+        );
+    }
+    // Readings shared with common Chinese characters keep the character first:
+    // the low table weight is what holds the Latin row behind it.
+    assert_eq!(page(&typed("he"))[0], "和");
+    for raw in [
+        "me", "an", "you", "she", "can", "fan", "man", "pan", "sun", "run", "die", "lie", "tie",
+        "pin", "wan", "eye",
+    ] {
+        let page = page(&typed(raw));
+        assert!(
+            is_han_text(&page[0]),
+            "{raw}: {page:?} starts with a Latin row"
+        );
+    }
+    // Two-letter replies reach Chinese only through the abbreviation lane, which
+    // the engine always places behind a whole-word Latin row; the Chinese
+    // candidates must still stay on the same page.
+    for raw in ["so", "go", "to", "do", "we"] {
+        let page = page(&typed(raw));
+        assert_eq!(page[0], raw, "{raw}: {page:?}");
+        assert!(
+            page.iter().skip(1).any(|text| is_han_text(text)),
+            "{raw}: {page:?} lost its Chinese abbreviations"
+        );
+    }
+}
+
+#[test]
+fn english_words_never_invent_a_latin_han_composition() {
+    // Typing an English word may not turn its initials into a Chinese phrase:
+    // "chatgpt" used to offer chat | 光谱图. A candidate that mixes Latin
+    // letters with Han characters is a dictionary row (QQ空间, wifi密码) and
+    // nothing else.
+    for raw in ["chatgpt", "school", "computer", "teacher", "student"] {
+        let page = page(&typed(raw));
+        for text in &page {
+            let latin = text.chars().any(|c| c.is_ascii_alphanumeric());
+            let han = text.chars().any(|c| !c.is_ascii() && c.is_alphanumeric());
+            assert!(
+                !(latin && han),
+                "{raw}: invented mixed row {text:?} in {page:?}"
+            );
+        }
+    }
+}

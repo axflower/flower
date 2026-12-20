@@ -54,6 +54,11 @@ impl EngineRouter {
         self.session.set_input_options(enter_literal, arrows_edit);
     }
 
+    /// Mirrors the settings switch for emoticon (颜文字) candidates.
+    pub fn set_emoji_candidates(&mut self, enabled: bool) -> CompositionUpdate {
+        self.session.set_emoji_candidates(enabled)
+    }
+
     /// Processes one key and advances the active composition.
     pub fn process_key(&mut self, event: KeyEvent) -> Result<CompositionUpdate, EngineError> {
         self.session.process_key(event)

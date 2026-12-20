@@ -314,6 +314,7 @@ mod windows_exports {
                 EngineRouter::from_lexicon(lexicon.clone(), settings.candidate_page_size).ok()?;
             router.set_input_options(settings.enter_literal, settings.arrows_edit);
             router.set_chinese_script(settings.chinese_script);
+            let _ = router.set_emoji_candidates(settings.emoji_candidates);
             router.set_candidate_width(Some(crate::engine::paging::DEFAULT_CANDIDATE_WIDTH));
             Some(Self {
                 context: context.clone(),
@@ -445,10 +446,18 @@ mod windows_exports {
         _registration: ObjectRegistration,
     }
 
+    struct ThreadSymbolPanel {
+        window: crate::platform::symbol_ui::SymbolPanel,
+        key: ContextKey,
+        _registration: ObjectRegistration,
+    }
+
     thread_local! {
         static POLISH_POPUPS: RefCell<HashMap<ActivationToken, ThreadPolishPopup>> =
             RefCell::new(HashMap::new());
         static WRITING_PANELS: RefCell<HashMap<ActivationToken, ThreadWritingPanel>> =
+            RefCell::new(HashMap::new());
+        static SYMBOL_PANELS: RefCell<HashMap<ActivationToken, ThreadSymbolPanel>> =
             RefCell::new(HashMap::new());
         static WRITING_BUSY: RefCell<std::collections::HashSet<ActivationToken>> =
             RefCell::new(std::collections::HashSet::new());
@@ -474,6 +483,7 @@ mod windows_exports {
 
     fn close_writing_panel(token: ActivationToken) {
         close_polish_popup(token);
+        close_symbol_panel(token);
         // TSF can release the service after Rust has destroyed this thread's
         // window map. The map already dropped its windows in that case.
         let panel = WRITING_PANELS
@@ -498,6 +508,93 @@ mod windows_exports {
 
     fn polish_popup_open(token: ActivationToken) -> bool {
         POLISH_POPUPS.with(|p| p.borrow().get(&token).is_some_and(|p| p.window.is_open()))
+    }
+
+    fn close_symbol_panel(token: ActivationToken) {
+        // TSF may release the service after Rust has destroyed this thread's
+        // window map, so a missing map is not an error.
+        let panel = SYMBOL_PANELS
+            .try_with(|panels| panels.borrow_mut().remove(&token))
+            .ok()
+            .flatten();
+        if let Some(mut panel) = panel {
+            panel.window.close();
+        }
+    }
+
+    /// Esc closes the symbol panel exactly like the polish popup, but only for
+    /// the context that opened it.
+    fn symbol_escape_target(
+        shared: &SharedActivation,
+        context: &ITfContext,
+        key: usize,
+    ) -> Option<ActivationToken> {
+        if key != 0x1b {
+            return None;
+        }
+        let token = shared.try_borrow().ok()?.as_ref()?.token;
+        let key = context_key(context).ok()?;
+        SYMBOL_PANELS.with(|panels| {
+            panels
+                .borrow()
+                .get(&token)
+                .filter(|panel| panel.key == key && panel.window.is_open())
+                .map(|_| token)
+        })
+    }
+
+    fn pressed_modifiers() -> Modifiers {
+        Modifiers {
+            control: virtual_key_is_down(VK_CONTROL),
+            shift: virtual_key_is_down(VK_SHIFT),
+            alt: virtual_key_is_down(VK_MENU),
+            meta: virtual_key_is_down(VK_LWIN) || virtual_key_is_down(VK_RWIN),
+        }
+    }
+
+    /// Reports whether the symbol panel chord matches. An absent chord disables
+    /// the panel shortcut; an unsupported or colliding one is ignored instead of
+    /// shadowing a writing shortcut.
+    fn symbol_shortcut_matches(
+        shortcuts: crate::settings::WritingShortcuts,
+        symbol: Option<crate::settings::WritingShortcut>,
+        key: usize,
+        modifiers: Modifiers,
+    ) -> bool {
+        if !shortcuts.allows_symbol(symbol) {
+            return false;
+        }
+        let (Some(symbol), Ok(key)) = (symbol, u16::try_from(key)) else {
+            return false;
+        };
+        symbol.matches(key, modifiers)
+    }
+
+    fn current_symbol_shortcut(shared: &SharedActivation, key: usize) -> bool {
+        // The Win+L style lock chord never belongs to a context shortcut.
+        if virtual_key_is_down(VIRTUAL_KEY(0xa5)) {
+            return false;
+        }
+        let Some((shortcuts, symbol)) = shared.try_borrow().ok().and_then(|state| {
+            state.as_ref().map(|active| {
+                (
+                    active.settings.writing_shortcuts,
+                    active.settings.symbol_shortcut,
+                )
+            })
+        }) else {
+            return false;
+        };
+        symbol_shortcut_matches(shortcuts, symbol, key, pressed_modifiers())
+    }
+
+    /// Mirrors the emoji switch from settings onto a context's session. Called
+    /// on construction and on every key path, so a settings reload or a changed
+    /// activation snapshot reaches the active composition too.
+    fn sync_emoji_candidates(router: &mut EngineRouter, settings: &Settings) {
+        if router.session().emoji_candidates() != settings.emoji_candidates {
+            let _ = router.set_emoji_candidates(settings.emoji_candidates);
+        }
     }
 
     fn polish_escape_target(
@@ -1367,6 +1464,197 @@ mod windows_exports {
     #[cfg(test)]
     thread_local! {
         static WRITING_TEST_STORE: RefCell<Option<crate::settings::SettingsStore>> = const { RefCell::new(None) };
+    }
+
+    /// Reads the caret rectangle of the live selection so the symbol panel opens
+    /// next to the text being edited. Read-only: it never mutates the document.
+    #[implement(ITfEditSession)]
+    struct SymbolAnchor {
+        context: ITfContext,
+        result: Rc<Cell<Option<RECT>>>,
+    }
+
+    impl ITfEditSession_Impl for SymbolAnchor_Impl {
+        fn DoEditSession(&self, cookie: u32) -> Result<()> {
+            unsafe {
+                let Ok((range, _style)) = writing_selection(&self.context, cookie) else {
+                    return Ok(());
+                };
+                let Ok(view) = self.context.GetActiveView() else {
+                    return Ok(());
+                };
+                let mut rect = RECT::default();
+                let mut clipped = FALSE;
+                if view
+                    .GetTextExt(cookie, &range, &mut rect, &mut clipped)
+                    .is_ok()
+                    && !clipped.as_bool()
+                    && valid_caret_rect(rect)
+                {
+                    self.result.set(Some(rect));
+                } else if let Ok(viewport) = view.GetScreenExt() {
+                    self.result.set(
+                        gui_caret_for_view(&view, viewport)
+                            .or_else(|| viewport_edge_anchor(viewport)),
+                    );
+                }
+            }
+            Ok(())
+        }
+    }
+
+    /// Writes the chosen symbol over the current selection, which inserts it at
+    /// the caret when the selection is empty — the same result as typing it.
+    #[implement(ITfEditSession)]
+    struct SymbolInsert {
+        context: ITfContext,
+        text: String,
+        success: Rc<Cell<bool>>,
+    }
+
+    impl ITfEditSession_Impl for SymbolInsert_Impl {
+        fn DoEditSession(&self, cookie: u32) -> Result<()> {
+            let output: Vec<u16> = self.text.encode_utf16().collect();
+            if output.is_empty() {
+                return Err(E_UNEXPECTED.into());
+            }
+            unsafe {
+                let (range, _style) = writing_selection(&self.context, cookie)?;
+                range.SetText(cookie, 0, &output)?;
+                let caret = range.Clone()?;
+                caret.Collapse(cookie, TF_ANCHOR_END)?;
+                let selection = TF_SELECTION {
+                    range: std::mem::ManuallyDrop::new(Some(caret)),
+                    style: TF_SELECTIONSTYLE {
+                        ase: TF_AE_NONE,
+                        fInterimChar: FALSE,
+                    },
+                };
+                let mut selection = [selection];
+                let selected = self.context.SetSelection(cookie, &selection);
+                std::mem::ManuallyDrop::drop(&mut selection[0].range);
+                selected?;
+            }
+            self.success.set(true);
+            Ok(())
+        }
+    }
+
+    /// Shortcut entry point: shows the special symbol panel, or folds it away
+    /// when it is already open for this context.
+    fn toggle_symbol_panel(shared: &SharedActivation, context: &ITfContext) {
+        let Some((token, owner, client, composing)) = shared.try_borrow().ok().and_then(|state| {
+            let active = state.as_ref()?;
+            Some((
+                active.token,
+                active.owner_thread,
+                active.client_id,
+                active
+                    .contexts
+                    .values()
+                    .any(|entry| entry.composition.is_some() || entry.router.is_composing()),
+            ))
+        }) else {
+            return;
+        };
+        if owner != std::thread::current().id() {
+            return;
+        }
+        let Ok(key) = context_key(context) else {
+            return;
+        };
+        let existing = SYMBOL_PANELS.with(|panels| panels.borrow_mut().remove(&token));
+        if let Some(panel) = existing {
+            // Dropping the panel closes and destroys its window.
+            let toggled = panel.key == key && panel.window.is_open();
+            drop(panel);
+            if toggled {
+                return;
+            }
+        }
+        // An unfinished pinyin composition owns the caret; never split it.
+        if composing {
+            return;
+        }
+        let anchor = Rc::new(Cell::new(None));
+        let session: ITfEditSession = SymbolAnchor {
+            context: context.clone(),
+            result: Rc::clone(&anchor),
+        }
+        .into();
+        let _ = unsafe { context.RequestEditSession(client, &session, TF_ES_SYNC | TF_ES_READ) };
+        let anchor = anchor.get().or_else(|| {
+            use windows::Win32::UI::Input::KeyboardAndMouse::GetFocus;
+            use windows::Win32::UI::WindowsAndMessaging::{
+                GetAncestor, GetForegroundWindow, GetWindowRect, GA_ROOT,
+            };
+            unsafe {
+                let focus = GetFocus();
+                let root = GetAncestor(focus, GA_ROOT);
+                let window = if root.is_invalid() {
+                    GetForegroundWindow()
+                } else {
+                    root
+                };
+                let mut rect = RECT::default();
+                GetWindowRect(window, &mut rect).ok()?;
+                (rect.right > rect.left && rect.bottom > rect.top).then_some(rect)
+            }
+        });
+        let Some(anchor) = anchor else {
+            return;
+        };
+        // The picker callback outlives this key callback, so it owns its own
+        // context reference instead of borrowing the caller's.
+        let context = context.clone();
+        let weak = Rc::downgrade(shared);
+        let pick: crate::platform::symbol_ui::PickCallback = Box::new(move |symbol: &str| {
+            let shared = weak
+                .upgrade()
+                .ok_or_else(|| "符号面板已关闭。".to_owned())?;
+            let live = shared.try_borrow().ok().and_then(|state| {
+                state
+                    .as_ref()
+                    .filter(|active| {
+                        active.token == token && active.owner_thread == std::thread::current().id()
+                    })
+                    .map(|active| (active.client_id, active.thread_manager.clone()))
+            });
+            let Some((client, manager)) = live else {
+                return Err("符号面板已关闭。".to_owned());
+            };
+            if focused_context_key(&manager) != Some(key) {
+                return Err("光标位置已变化，未插入符号。".to_owned());
+            }
+            let success = Rc::new(Cell::new(false));
+            let session: ITfEditSession = SymbolInsert {
+                context: context.clone(),
+                text: symbol.to_owned(),
+                success: Rc::clone(&success),
+            }
+            .into();
+            let result = unsafe {
+                context.RequestEditSession(client, &session, TF_ES_SYNC | TF_ES_READWRITE)
+            };
+            if !matches!(result, Ok(hr) if hr.is_ok()) || !success.get() {
+                return Err("无法在当前位置插入符号。".to_owned());
+            }
+            Ok(())
+        });
+        if let Ok(mut window) = crate::platform::symbol_ui::open_panel(anchor, pick) {
+            if writing_activation_valid(shared, token).is_some() {
+                let panel = ThreadSymbolPanel {
+                    window,
+                    key,
+                    _registration: ObjectRegistration::new(),
+                };
+                let displaced =
+                    SYMBOL_PANELS.with(|panels| panels.borrow_mut().insert(token, panel));
+                drop(displaced);
+            } else {
+                window.close();
+            }
+        }
     }
 
     fn writing_settings_store() -> Option<crate::settings::SettingsStore> {
@@ -6159,6 +6447,7 @@ mod windows_exports {
         }
 
         sync_idle_rankings(shared, token, &mut entry.router);
+        sync_emoji_candidates(&mut entry.router, &settings);
         // Only the real key path requests a read edit session; OnTest remains
         // prediction-only. Always replace, including failure with empty context.
         let separator = event.is_some_and(|e| {
@@ -6383,6 +6672,7 @@ mod windows_exports {
 
             if let Some((token, owner_thread)) = popup {
                 close_polish_popup(token);
+                close_symbol_panel(token);
                 if let Some(ui) = activation_ui(&self.get_impl().activation, token) {
                     ui.end();
                 }
@@ -6434,6 +6724,9 @@ mod windows_exports {
                 return Ok(FALSE);
             }
             if current_writing_shortcut(&self.get_impl().activation, wparam.0).is_some() {
+                return Ok(TRUE);
+            }
+            if current_symbol_shortcut(&self.get_impl().activation, wparam.0) {
                 return Ok(TRUE);
             }
             if polish_escape_target(&self.get_impl().activation, context, wparam.0).is_some() {
@@ -6582,6 +6875,12 @@ mod windows_exports {
                 close_polish_popup(token);
                 return Ok(TRUE);
             }
+            if let Some(token) =
+                symbol_escape_target(&self.get_impl().activation, context, wparam.0)
+            {
+                close_symbol_panel(token);
+                return Ok(TRUE);
+            }
             if let Some(task) = current_writing_shortcut(&self.get_impl().activation, wparam.0) {
                 {
                     let Ok(mut state) = self.get_impl().activation.try_borrow_mut() else {
@@ -6597,6 +6896,24 @@ mod windows_exports {
                 }
                 if lparam.0 as usize & (1 << 30) == 0 {
                     open_writing_panel(&self.get_impl().activation, context, task);
+                }
+                return Ok(TRUE);
+            }
+            if current_symbol_shortcut(&self.get_impl().activation, wparam.0) {
+                {
+                    let Ok(mut state) = self.get_impl().activation.try_borrow_mut() else {
+                        return Ok(FALSE);
+                    };
+                    let Some(active) = state
+                        .as_mut()
+                        .filter(|a| !a.processing && a.focus_epoch == epoch)
+                    else {
+                        return Ok(FALSE);
+                    };
+                    active.shift.pressed = None;
+                }
+                if lparam.0 as usize & (1 << 30) == 0 {
+                    toggle_symbol_panel(&self.get_impl().activation, context);
                 }
                 return Ok(TRUE);
             }
@@ -11874,6 +12191,126 @@ mod windows_exports {
                     let _ = self.manager.Deactivate();
                 }
             }
+        }
+
+        #[test]
+        fn native_context_entry_follows_emoji_candidate_setting() {
+            unsafe {
+                CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap();
+            }
+            let _apartment = Apartment;
+            let host = NativeDocument::new().unwrap();
+            let lexicon = Lexicon::builtin().unwrap();
+            let page = |entry: &ContextEntry| {
+                entry
+                    .router
+                    .session()
+                    .candidates_on_current_page()
+                    .iter()
+                    .map(|candidate| candidate.text.clone())
+                    .collect::<Vec<_>>()
+            };
+            let chinese = |page: &[String]| {
+                page.iter()
+                    .filter(|text| text.chars().all(|c| ('\u{4e00}'..='\u{9fff}').contains(&c)))
+                    .count()
+            };
+            let disabled = Settings {
+                emoji_candidates: false,
+                ..Settings::default()
+            };
+            let mut entry = ContextEntry::new(&host.context, &disabled, &lexicon).unwrap();
+            assert!(!entry.router.session().emoji_candidates());
+            for character in "xixi".chars() {
+                entry
+                    .router
+                    .process_key(KeyEvent::plain(crate::engine::Key::Char(character)))
+                    .unwrap();
+            }
+            let without = page(&entry);
+            assert!(
+                !without.iter().any(|text| text.starts_with('(')),
+                "emoticon offered while the switch is off: {without:?}"
+            );
+            assert!(chinese(&without) > 0, "{without:?}");
+
+            // A settings reload (reactivation) reaches the live session through
+            // the same sync the key path runs.
+            let enabled = Settings {
+                emoji_candidates: true,
+                ..disabled.clone()
+            };
+            sync_emoji_candidates(&mut entry.router, &enabled);
+            assert!(entry.router.session().emoji_candidates());
+            let with = page(&entry);
+            assert!(
+                with.iter().any(|text| text == "(●'◡'●)"),
+                "emoticon missing after enabling: {with:?}"
+            );
+            // The emoticon takes one slot of the page; every ordinary word still
+            // shown was already offered before, only shifted by that slot.
+            let with_chinese: Vec<&String> = with
+                .iter()
+                .filter(|text| text.chars().all(|c| ('\u{4e00}'..='\u{9fff}').contains(&c)))
+                .collect();
+            assert!(!with_chinese.is_empty(), "{with:?}");
+            for word in &with_chinese {
+                assert!(
+                    without.iter().any(|text| text == *word),
+                    "{word} appeared only after enabling emoticons: {with:?}"
+                );
+            }
+
+            let fresh = ContextEntry::new(&host.context, &enabled, &lexicon).unwrap();
+            assert!(fresh.router.session().emoji_candidates());
+            let fresh_off = ContextEntry::new(&host.context, &disabled, &lexicon).unwrap();
+            assert!(!fresh_off.router.session().emoji_candidates());
+        }
+
+        #[test]
+        fn symbol_shortcut_matching_respects_settings_and_collisions() {
+            let shortcuts = crate::settings::WritingShortcuts::default();
+            let chord = Some(crate::settings::DEFAULT_SYMBOL_SHORTCUT);
+            let control_shift = Modifiers {
+                control: true,
+                shift: true,
+                alt: false,
+                meta: false,
+            };
+            assert!(symbol_shortcut_matches(
+                shortcuts,
+                chord,
+                0x48,
+                control_shift
+            ));
+            // Disabled chords never fire.
+            assert!(!symbol_shortcut_matches(
+                shortcuts,
+                None,
+                0x48,
+                control_shift
+            ));
+            // A chord colliding with a writing shortcut is ignored instead of
+            // shadowing it.
+            assert!(!symbol_shortcut_matches(
+                shortcuts,
+                Some(shortcuts.draft),
+                0x31,
+                control_shift
+            ));
+            // Wrong key or bare modifiers never match.
+            assert!(!symbol_shortcut_matches(
+                shortcuts,
+                chord,
+                0x48,
+                Modifiers::NONE
+            ));
+            assert!(!symbol_shortcut_matches(
+                shortcuts,
+                chord,
+                0x4b,
+                control_shift
+            ));
         }
 
         #[derive(Default)]
