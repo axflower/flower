@@ -1275,6 +1275,16 @@ pub fn verify_updated_installation(previous: &Path, version: &str) -> Result<(),
     Ok(())
 }
 
+/// Reports the payload directory of the currently registered 64-bit server.
+/// Read-only; used only to keep the freshly installed directory while the
+/// settings process still runs from the previous one.
+pub fn registered_payload_directory() -> Result<PathBuf, String> {
+    let _apartment = ComApartment::initialize()?;
+    let error = "无法确认已注册的 Flower 版本目录。";
+    let dll = inspect_com(KEY_WOW64_64KEY, None)?.dll_path.ok_or(error)?;
+    super::install_path::normalize_runtime_directory(dll.parent().ok_or(error)?)
+}
+
 /// Read-only ownership gate for the current installed settings executable.
 /// Does not register, enable, or write current-user configuration.
 pub fn validate_current_settings_installation() -> Result<PathBuf, String> {

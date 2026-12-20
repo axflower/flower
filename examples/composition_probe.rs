@@ -106,9 +106,7 @@ fn session(raw: &str, prefix: &str, lexicon: &Lexicon, data: &UserDictionary) ->
     session.set_ranking_snapshot(Arc::new(data.ranking_snapshot()));
     session.set_host_prefix(prefix);
     for c in raw.chars() {
-        session
-            .process_key(KeyEvent::plain(Key::Char(c)))
-            .unwrap();
+        session.process_key(KeyEvent::plain(Key::Char(c))).unwrap();
     }
     session
 }
@@ -116,8 +114,10 @@ fn session(raw: &str, prefix: &str, lexicon: &Lexicon, data: &UserDictionary) ->
 // A fixed, saturated learning history: every audited verb character and noun
 // was chosen many times. Frequency alone must not create a composition.
 fn learned_history() -> UserDictionary {
-    let mut data = UserDictionary::default();
-    data.selection_sequence = 32;
+    let mut data = UserDictionary {
+        selection_sequence: 32,
+        ..UserDictionary::default()
+    };
     for &(verb, reading) in VERBS {
         data.learned.push(LearnedEntry {
             pinyin: reading.to_owned(),

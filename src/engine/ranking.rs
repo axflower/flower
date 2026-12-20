@@ -378,6 +378,12 @@ fn phrase_link_bonus(prefix: &str, text: &str) -> i64 {
             1536
         }
         "看看" if last == '先' => 1792,
+        // Courtesy prefix in a closing line: 请予以 | 确认.
+        "确认" | "确认一下" | "考虑" if prefix.ends_with("请予以") => 1024,
+        // A spoken instruction ending on the action: 到楼下 | 给我打电话.
+        "给我打电话" | "打电话" if prefix.ends_with("到楼下") => 1024,
+        // Progress report: 已完成 | 初稿, 已完成 | 测试.
+        "初稿" | "测试" if prefix.ends_with("已完成") => 1024,
         "点饭" | "点东西" | "点儿" if last == '吃' => 1280,
         "接人" if last == '去' => 960,
         "捡" | "捡球" | "捡垃圾" | "取" if last == '去' => 1152,

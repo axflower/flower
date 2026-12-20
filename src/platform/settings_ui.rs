@@ -106,6 +106,7 @@ const CONTENT_LEFT: i32 = 184;
 const SET_DEFAULT_ID: i32 = 431;
 const UPDATE_ID: i32 = 432;
 const MAINTENANCE: [(&str, i32); 2] = [("设为默认输入法", SET_DEFAULT_ID), ("检查更新", UPDATE_ID)];
+const UPDATE_LEXICON_ID: i32 = 434;
 const CATEGORY_ID: i32 = 400;
 const DRAFT_SHORTCUT_ID: i32 = 410;
 const RESET_SHORTCUTS_ID: i32 = 412;
@@ -182,6 +183,8 @@ fn category_controls(c: SettingsControls) -> [Vec<HWND>; 4] {
             c.learning,
             c.learning_hint,
             c.clear_learning,
+            c.emoji_candidates,
+            c.update_lexicon,
             c.domain_combo,
             c.domain_enabled,
             c.dictionary_status,
@@ -743,7 +746,8 @@ fn settings_key_route(
         // handle from another window may determine a settings action.
         match unsafe { GetDlgCtrlID(message.hwnd) } {
             WORD_EDIT_ID | WORD_ACTION_ID | WORD_APPLY_ID => WORD_APPLY_ID,
-            id @ (CANCEL_BUTTON_ID | CLEAR_LEARNING_ID | LEARNING_ID | DOMAIN_ENABLED_ID) => id,
+            id @ (CANCEL_BUTTON_ID | CLEAR_LEARNING_ID | LEARNING_ID | DOMAIN_ENABLED_ID
+            | UPDATE_LEXICON_ID) => id,
             id @ (390
             | 391
             | 392
@@ -921,6 +925,8 @@ struct SettingsControls {
     labels: [HWND; 4],
     learning: HWND,
     clear_learning: HWND,
+    emoji_candidates: HWND,
+    update_lexicon: HWND,
     domain_combo: HWND,
     domain_enabled: HWND,
     dictionary_status: HWND,
@@ -1014,6 +1020,21 @@ unsafe fn handle_settings_message(
                     message_box(
                         hwnd,
                         "操作无法启动，请重新打开设置。",
+                        "Flower",
+                        MB_OK | MB_ICONERROR,
+                    );
+                }
+            } else if control_id == UPDATE_LEXICON_ID && notification == BN_CLICKED {
+                // 词库包只写入当前用户数据目录，不需要管理员，也不重新安装程序。
+                let launch = std::env::current_exe().and_then(|exe| {
+                    std::process::Command::new(exe)
+                        .arg("--update-lexicon")
+                        .spawn()
+                });
+                if launch.is_err() {
+                    message_box(
+                        hwnd,
+                        "词库更新无法启动，请重新打开设置。",
                         "Flower",
                         MB_OK | MB_ICONERROR,
                     );
@@ -1574,6 +1595,35 @@ fn initialize_controls(hwnd: HWND, state: &RefCell<SettingsUiState>) -> Result<(
     )?;
     update_controls(state, |controls| controls.learning_hint = learning_hint)?;
 
+    let emoji_candidates = create_control(
+        hwnd,
+        instance,
+        windows::core::w!("BUTTON"),
+        windows::core::w!("显示表情符号候选"),
+        WS_CHILD.0
+            | WS_VISIBLE.0
+            | WS_TABSTOP.0
+            | windows::Win32::UI::WindowsAndMessaging::BS_AUTOCHECKBOX as u32,
+        435,
+    )?;
+    set_checked(emoji_candidates, settings.emoji_candidates);
+    update_controls(state, |controls| {
+        controls.emoji_candidates = emoji_candidates
+    })?;
+    // 独立词库包写入当前用户数据目录，不需要管理员，也不重新安装程序。
+    let update_lexicon = create_control(
+        hwnd,
+        instance,
+        windows::core::w!("BUTTON"),
+        windows::core::w!("更新词库"),
+        WS_CHILD.0
+            | WS_VISIBLE.0
+            | WS_TABSTOP.0
+            | windows::Win32::UI::WindowsAndMessaging::BS_OWNERDRAW as u32,
+        UPDATE_LEXICON_ID,
+    )?;
+    update_controls(state, |controls| controls.update_lexicon = update_lexicon)?;
+
     let notice = create_control(
         hwnd,
         instance,
@@ -2130,14 +2180,16 @@ fn control_layout(c: SettingsControls) -> Vec<(HWND, [i32; 4])> {
         (c.learning, [216, 98, 294, 30]),
         (c.learning_hint, [216, 146, 288, 108]),
         (c.clear_learning, [216, 278, 182, 36]),
+        (c.emoji_candidates, [216, 320, 182, 28]),
+        (c.update_lexicon, [408, 318, 120, 32]),
         (c.headings[5], [536, 98, 290, 30]),
         (c.domain_combo, [536, 146, 292, 144]),
         (c.domain_enabled, [536, 192, 292, 28]),
         (c.dictionary_status, [536, 232, 292, 102]),
-        (c.word_label, [216, 346, 606, 28]),
-        (c.word_edit, [216, 386, 304, 36]),
-        (c.word_action, [536, 386, 182, 144]),
-        (c.word_apply, [734, 384, 94, 38]),
+        (c.word_label, [216, 360, 606, 28]),
+        (c.word_edit, [216, 398, 304, 36]),
+        (c.word_action, [536, 398, 182, 130]),
+        (c.word_apply, [734, 396, 94, 38]),
         (c.notice, [216, 478, 378, 50]),
         (c.cancel_button, [612, 474, 100, 38]),
         (c.save_button, [728, 474, 100, 38]),
@@ -2201,6 +2253,8 @@ fn replace_font(state: &RefCell<SettingsUiState>, dpi: u32) -> Result<(), Window
         controls.cancel_button,
         controls.learning,
         controls.clear_learning,
+        controls.emoji_candidates,
+        controls.update_lexicon,
         controls.domain_combo,
         controls.domain_enabled,
         controls.dictionary_status,
@@ -2926,6 +2980,7 @@ fn read_form(state: &RefCell<SettingsUiState>) -> Result<Settings, String> {
         enter_literal: is_checked(controls.enter_literal),
         arrows_edit: is_checked(controls.arrows_edit),
         script_shortcut: is_checked(controls.script_shortcut),
+        emoji_candidates: is_checked(controls.emoji_candidates),
         ai_correction_enabled: is_checked(controls.ai_correction),
         ai_undeclared_scope_compatibility: is_checked(controls.ai_scope_compatibility),
     };

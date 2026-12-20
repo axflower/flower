@@ -23,6 +23,12 @@ const EVERYDAY_PAIRS: &str = flower_dict::COMMON_USAGE_PAIRS;
 
 const EVERYDAY_RANKING_FLOOR: u32 = 16384;
 
+/// An emoticon is a picture, not a word: its character count is decoration and
+/// would otherwise outrank every ordinary word of the same reading, because
+/// lexical scoring adds 128 per character. Emoticon rows therefore score at one
+/// fixed character class, so only the table weight orders them.
+const EMOJI_CHARACTER_CLASS: usize = 1;
+
 impl LexiconEntry<'_> {
     fn choice(&self, consumed: usize) -> super::decoder::Choice {
         let mut choice = super::decoder::Choice::word(
@@ -30,6 +36,15 @@ impl LexiconEntry<'_> {
             consumed,
             self.weight,
         );
+        if self.emoji {
+            let score = super::decoder::lexical_score(self.weight, EMOJI_CHARACTER_CLASS);
+            choice.score = score;
+            choice.supplemental_score = score;
+            choice.emoji = true;
+            // An emoticon is only committed, never learned: the personal
+            // dictionary accepts Han text only, so it must carry no event.
+            choice.events.clear();
+        }
         // This prior belongs only to the supplemental graph, never legacy indexes.
         if self.everyday || (self.reading == "shu'ru" && self.text == "输入") {
             choice.supplemental_score +=
@@ -1289,12 +1304,15 @@ mod tests {
     fn everyday_layer_only_classifies_existing_builtin_words_without_changing_weights() {
         let raw = Lexicon::from_tsv(BUILTIN_LEXICON).unwrap();
         let builtin = Lexicon::builtin().unwrap();
-        assert_eq!(raw.len(), builtin.len());
+        // The builtin index is the upstream dictionary plus the two project
+        // tables merged at build time, so it is a superset of the upstream
+        // keys, and every upstream row keeps its exact row set and weight.
+        assert!(builtin.len() >= raw.len());
         let mut classified = std::collections::HashSet::new();
         let mut eligible_text = std::collections::HashSet::new();
         for (key, entries) in raw.entries.iter() {
             let ranked: Vec<_> = builtin.entries.get(key).unwrap().into_iter().collect();
-            assert_eq!(entries.len(), ranked.len());
+            assert!(ranked.len() >= entries.len());
             for entry in entries {
                 let actual = ranked
                     .iter()

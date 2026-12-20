@@ -11,6 +11,12 @@ use std::env;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+/// Project-maintained Latin/mixed vocabulary and emoticon rows, merged into the
+/// generated index. Both files use the same three-column TSV contract as the
+/// upstream dictionary, and their relative paths are the build-script inputs.
+const ENGLISH_TABLE: &str = "data/lexicon/english.tsv";
+const KAOMOJI_TABLE: &str = "data/lexicon/kaomoji.tsv";
+
 fn main() {
     #[cfg(all(target_os = "linux", feature = "linux-ibus"))]
     if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux") {
@@ -32,6 +38,23 @@ fn main() {
         flower_dict::COMMON_USAGE_PAIRS,
         flower_dict::EVERYDAY_TSV,
     );
+    // Project-maintained Latin and mixed-language rows plus the emoticon table
+    // live beside the generated dictionary. They are merged after `classify`,
+    // so no emoticon row can inherit the everyday-phrase prior, and only the
+    // emoticon table carries the flag the runtime filters and scores with.
+    for table in [ENGLISH_TABLE, KAOMOJI_TABLE] {
+        println!("cargo:rerun-if-changed={table}");
+    }
+    let mut supplemental = lexicon_index::parse(
+        &std::fs::read_to_string(ENGLISH_TABLE).expect("read builtin English and mixed table"),
+    )
+    .expect("parse builtin English and mixed table");
+    let mut emoticons =
+        lexicon_index::parse(&std::fs::read_to_string(KAOMOJI_TABLE).expect("read emoticon table"))
+            .expect("parse builtin emoticon table");
+    lexicon_index::tag_emoji(&mut emoticons);
+    lexicon_index::merge(&mut supplemental, emoticons);
+    lexicon_index::merge(&mut entries, supplemental);
     let output = PathBuf::from(env::var_os("OUT_DIR").unwrap());
     // Weak lexical adjacency evidence only; ignore weights and never label this
     // list as corpus frequency. Select by distinct-word support, not Unicode

@@ -325,6 +325,33 @@ mod windows_exports {
         }
     }
 
+    /// Merges the optionally downloaded lexicon package into the personal
+    /// overlay. A missing, oversized, truncated-to-empty or unparsable package
+    /// is ignored: the personal dictionary and built-in tables always load.
+    fn with_external_lexicon(personal: String) -> String {
+        let Some(package) = crate::lexicon_update::external_overlay() else {
+            record(Stage::ExternalLexiconIgnored, S_OK);
+            return personal;
+        };
+        record(
+            if package.truncated {
+                Stage::ExternalLexiconTruncated
+            } else {
+                Stage::ExternalLexicon
+            },
+            S_OK,
+        );
+        if personal.is_empty() {
+            return package.text;
+        }
+        let mut combined = package.text;
+        if !combined.ends_with('\n') {
+            combined.push('\n');
+        }
+        combined.push_str(&personal);
+        combined
+    }
+
     struct Activation {
         ui: Rc<UiState>,
         _activation_flags: u32,
@@ -5699,7 +5726,7 @@ mod windows_exports {
             {
                 Ok((store, data)) => match data.base_lexicon_tsv().ok() {
                     Some(tsv) => {
-                        pending_lexicon = tsv;
+                        pending_lexicon = with_external_lexicon(tsv);
                         match auto_phrase_index(&data.auto_phrases) {
                             Ok(index) => {
                                 auto_phrase_lexicon = index;

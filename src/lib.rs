@@ -9,6 +9,7 @@ pub mod ai;
 pub mod chinese;
 pub use chinese::ChineseScript;
 pub mod engine;
+pub mod lexicon_update;
 pub mod platform;
 pub mod registration;
 pub mod settings;

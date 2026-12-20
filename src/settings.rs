@@ -37,6 +37,10 @@ pub struct Settings {
     pub arrows_edit: bool,
     pub script_shortcut: bool,
     pub ai_correction_enabled: bool,
+    /// Offer emoticon (颜文字) candidates next to ordinary words. They are
+    /// display-only: committing one never learns it into the personal dictionary.
+    #[serde(default = "emoji_candidates_default")]
+    pub emoji_candidates: bool,
     pub ai_undeclared_scope_compatibility: bool,
     pub online_polish: OnlinePolishSettings,
     /// Explicit opt-in for both online writing and selection polishing.
@@ -371,6 +375,10 @@ impl Default for OnlinePolishSettings {
         }
     }
 }
+fn emoji_candidates_default() -> bool {
+    true
+}
+
 impl Default for Settings {
     fn default() -> Self {
         Self {
@@ -383,6 +391,7 @@ impl Default for Settings {
             arrows_edit: false,
             script_shortcut: true,
             ai_correction_enabled: true,
+            emoji_candidates: true,
             ai_undeclared_scope_compatibility: true,
             online_polish: OnlinePolishSettings::default(),
             online_ai_enabled: false,
@@ -758,6 +767,7 @@ mod tests {
         assert_eq!(settings.candidate_page_size, 7);
         assert_eq!(settings.theme, Theme::System);
         assert!(settings.ai_correction_enabled);
+        assert!(settings.emoji_candidates);
         assert!(settings.ai_undeclared_scope_compatibility);
         assert_eq!(settings.online_polish, OnlinePolishSettings::default());
         assert!(settings.online_polish.enabled);
@@ -771,16 +781,19 @@ mod tests {
         let old: Settings =
             serde_json::from_str(r#"{"candidate_page_size":7,"theme":"dark"}"#).unwrap();
         assert!(old.ai_correction_enabled);
+        assert!(old.emoji_candidates);
         assert!(old.ai_undeclared_scope_compatibility);
         assert!(old.online_polish.enabled);
         let opted_out = Settings {
             ai_correction_enabled: false,
+            emoji_candidates: false,
             ai_undeclared_scope_compatibility: false,
             ..old
         };
         let restored: Settings =
             serde_json::from_str(&serde_json::to_string(&opted_out).unwrap()).unwrap();
         assert!(!restored.ai_correction_enabled);
+        assert!(!restored.emoji_candidates);
         assert!(!restored.ai_undeclared_scope_compatibility);
         assert_eq!(restored.candidate_page_size, 7);
         assert_eq!(restored.theme, Theme::Dark);
@@ -1094,6 +1107,7 @@ mod tests {
             arrows_edit: false,
             script_shortcut: true,
             ai_correction_enabled: false,
+            emoji_candidates: true,
             ai_undeclared_scope_compatibility: false,
             online_polish: OnlinePolishSettings {
                 enabled: true,
@@ -1118,6 +1132,7 @@ mod tests {
             arrows_edit: false,
             script_shortcut: true,
             ai_correction_enabled: true,
+            emoji_candidates: true,
             ai_undeclared_scope_compatibility: true,
             online_polish: OnlinePolishSettings::default(),
             writing_shortcuts: WritingShortcuts::default(),
@@ -1150,6 +1165,7 @@ mod tests {
             arrows_edit: false,
             script_shortcut: true,
             ai_correction_enabled: false,
+            emoji_candidates: true,
             ai_undeclared_scope_compatibility: false,
             online_polish: OnlinePolishSettings::default(),
             writing_shortcuts: WritingShortcuts::default(),
@@ -1170,6 +1186,7 @@ mod tests {
             arrows_edit: false,
             script_shortcut: true,
             ai_correction_enabled: false,
+            emoji_candidates: true,
             ai_undeclared_scope_compatibility: false,
             online_polish: OnlinePolishSettings::default(),
             writing_shortcuts: WritingShortcuts::default(),
@@ -1219,6 +1236,7 @@ mod tests {
             arrows_edit: false,
             script_shortcut: true,
             ai_correction_enabled: false,
+            emoji_candidates: true,
             ai_undeclared_scope_compatibility: false,
             online_polish: OnlinePolishSettings::default(),
             writing_shortcuts: WritingShortcuts::default(),

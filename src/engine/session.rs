@@ -37,6 +37,9 @@ pub struct PinyinSession {
     raw_caret: usize,
     enter_literal: bool,
     arrows_edit: bool,
+    /// Whether candidates from the emoticon table are offered. Emoticons are a
+    /// display preference, never part of the composition state or learning.
+    emoji_candidates: bool,
     confirmed: Vec<Confirmed>,
     choices: Vec<Choice>,
     // Captured from the pending ordinary body before AI replaces its identity.
@@ -149,6 +152,7 @@ impl PinyinSession {
             raw_caret: 0,
             enter_literal: false,
             arrows_edit: false,
+            emoji_candidates: true,
             confirmed: Vec::new(),
             choices: Vec::new(),
             long_pending_body: false,
@@ -169,6 +173,25 @@ impl PinyinSession {
     pub fn set_input_options(&mut self, enter_literal: bool, arrows_edit: bool) {
         self.enter_literal = enter_literal;
         self.arrows_edit = arrows_edit;
+    }
+
+    /// Enables or removes emoticon (颜文字) candidates. Emoticon rows are marked
+    /// in the builtin index, so only rows from the emoticon table are dropped;
+    /// ordinary Chinese, English and mixed-language candidates never change.
+    pub fn set_emoji_candidates(&mut self, enabled: bool) -> CompositionUpdate {
+        if self.emoji_candidates != enabled {
+            self.emoji_candidates = enabled;
+            if self.is_composing() {
+                let selected = self.selected_identity();
+                self.refresh_candidates();
+                self.restore_selected_identity(selected);
+            }
+        }
+        self.snapshot(true)
+    }
+
+    pub fn emoji_candidates(&self) -> bool {
+        self.emoji_candidates
     }
 
     fn at_input_limit(&self) -> bool {
@@ -1133,12 +1156,40 @@ impl PinyinSession {
             self.decode_cache = Default::default();
             self.choices.extend(decode_current(&self.lexicon));
         }
+        if !self.emoji_candidates {
+            self.choices.retain(|choice| !choice.emoji);
+        }
         if self.ranking_snapshot.is_some() {
             self.choices.sort_by(|a, b| {
                 b.score
                     .cmp(&a.score)
                     .then_with(|| a.candidate.text.cmp(&b.candidate.text))
             });
+        }
+        // 颜文字跟着同键第一个普通候选：`xixi` 仍以汉字开头，但 (●'◡'●)
+        // 留在第一页里，而不是被同音字挤到后面。
+        if self.emoji_candidates
+            && self.choices.len() > 1
+            && self.choices.iter().any(|choice| choice.emoji)
+            && !self.choices[0].emoji
+        {
+            let mut emoji = Vec::new();
+            let mut rest = Vec::new();
+            for choice in self.choices.drain(..) {
+                if choice.emoji {
+                    emoji.push(choice);
+                } else {
+                    rest.push(choice);
+                }
+            }
+            let mut ordered = Vec::with_capacity(rest.len() + emoji.len());
+            let mut rest = rest.into_iter();
+            if let Some(first) = rest.next() {
+                ordered.push(first);
+            }
+            ordered.extend(emoji);
+            ordered.extend(rest);
+            self.choices = ordered;
         }
         use super::CandidatePreference::{Hide, Lower, Pin};
         if let Some(snapshot) = self

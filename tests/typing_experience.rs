@@ -713,8 +713,10 @@ fn only_a_repeatedly_chosen_split_word_outranks_the_syllable() {
 fn learned_frequency_and_word_links_never_release_a_refused_composition() {
     use flower::engine::WordLink;
     use flower::user_dictionary::LearnedEntry;
-    let mut dictionary = UserDictionary::default();
-    dictionary.selection_sequence = 64;
+    let mut dictionary = UserDictionary {
+        selection_sequence: 64,
+        ..UserDictionary::default()
+    };
     for (pinyin, text) in [("jian", "见"), ("wang'qiu", "网球")] {
         dictionary.learned.push(LearnedEntry {
             pinyin: pinyin.into(),

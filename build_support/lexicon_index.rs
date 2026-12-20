@@ -73,6 +73,9 @@ pub struct Entry {
     pub weight: u32,
     pub reading: String,
     pub everyday: bool,
+    /// Kaomoji/emoticon row from the dedicated emoji table. It is offered as a
+    /// candidate but is never learned and is scored by a fixed character class.
+    pub emoji: bool,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EntryRef<'a> {
@@ -80,6 +83,7 @@ pub struct EntryRef<'a> {
     pub weight: u32,
     pub reading: &'a str,
     pub everyday: bool,
+    pub emoji: bool,
 }
 impl Entry {
     pub fn view(&self) -> EntryRef<'_> {
@@ -90,6 +94,7 @@ impl Entry {
             weight: self.weight,
             reading: &self.reading,
             everyday: self.everyday,
+            emoji: self.emoji,
         }
     }
 }
@@ -100,6 +105,7 @@ impl EntryRef<'_> {
             reading: self.reading.into(),
             weight: self.weight,
             everyday: self.everyday,
+            emoji: self.emoji,
         }
     }
 }
@@ -182,6 +188,7 @@ pub fn parse(tsv: &str) -> Result<HashMap<String, Vec<Entry>>, ParseError> {
                 reading: key.into(),
                 weight,
                 everyday: false,
+                emoji: false,
             });
     }
     if entries.is_empty() {
@@ -221,6 +228,34 @@ pub fn classify(entries: &mut HashMap<String, Vec<Entry>>, pairs: &str, phrases:
                     || phrases.contains(&(e.reading.as_str(), e.text.as_str())));
         }
         candidates.sort_by(rank_owned);
+    }
+}
+
+/// Marks every row of a dedicated emoticon table. The flag travels with the
+/// entry through the builtin index, so the runtime never guesses which
+/// candidate came from the emoji table by looking at its characters.
+pub fn tag_emoji(entries: &mut HashMap<String, Vec<Entry>>) {
+    for candidates in entries.values_mut() {
+        for e in candidates.iter_mut() {
+            e.emoji = true;
+        }
+    }
+}
+
+/// Merges a second parsed table into the main one. Duplicate rows keep the
+/// larger weight, exactly like `parse` keeps the first of its own duplicates.
+pub fn merge(entries: &mut HashMap<String, Vec<Entry>>, extra: HashMap<String, Vec<Entry>>) {
+    for (key, mut words) in extra {
+        let bucket = entries.entry(key).or_default();
+        bucket.append(&mut words);
+        bucket.sort_by(|a, b| {
+            a.text
+                .cmp(&b.text)
+                .then_with(|| a.reading.cmp(&b.reading))
+                .then_with(|| b.weight.cmp(&a.weight))
+        });
+        bucket.dedup_by(|a, b| a.text == b.text && a.reading == b.reading);
+        bucket.sort_by(rank_owned);
     }
 }
 
@@ -395,15 +430,16 @@ impl<'a> Index<'a> {
         #[cfg(test)]
         metrics::word();
         assert!(id < self.n(20));
-        let everyday = self
+        let flags = self
             .range(self.n(48 + 5 * 8).checked_add(id).expect("flag offset"), 1)
             .expect("flag")[0];
-        assert!(everyday <= 1, "everyday flag");
+        assert!(flags <= 3, "entry flags");
         EntryRef {
             text: self.text(0, id),
             reading: self.text(2, id),
             weight: self.col(4, id) as u32,
-            everyday: everyday != 0,
+            everyday: flags & 1 != 0,
+            emoji: flags & 2 != 0,
         }
     }
     fn key_col(slot: usize) -> usize {
@@ -1075,7 +1111,7 @@ pub fn encode(entries: &HashMap<String, Vec<Entry>>) -> Vec<u8> {
         5,
         &words
             .iter()
-            .map(|e| u32::from(e.everyday))
+            .map(|e| u32::from(e.everyday) | (u32::from(e.emoji) << 1))
             .collect::<Vec<_>>(),
         1,
     );
@@ -1299,7 +1335,9 @@ mod tests {
         }
         let index = Index::open(&bytes).unwrap();
         let mut bad = bytes.clone();
-        bad[index.n(48 + 5 * 8)] = 2;
+        // The flag byte holds the everyday and emoticon bits; anything else is
+        // corrupt and must be refused when the row is read.
+        bad[index.n(48 + 5 * 8)] = 4;
         assert!(std::panic::catch_unwind(|| Index::open(&bad).unwrap().entry(0)).is_err());
         let mut bad = bytes.clone();
         put(&mut bad, index.n(48 + 14 * 8) + 4, u32::MAX as usize);
@@ -1410,6 +1448,7 @@ mod tests {
             reading: "z'a".into(),
             weight: 9,
             everyday: true,
+            emoji: false,
         };
         clone.put(replacement.clone());
         let child = clone.node(0).edges.group(b'z').next().unwrap().1;
@@ -1572,6 +1611,7 @@ mod tests {
             reading: "ni'hao".into(),
             weight: 30,
             everyday: false,
+            emoji: false,
         });
         assert!(Arc::ptr_eq(
             trie.dynamic.as_ref().unwrap(),

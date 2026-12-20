@@ -355,6 +355,7 @@ const OBJECTS: &[(Word, &[Word])] = &[
     (("wan", "玩"), &[("you'xi", "游戏")]),
     (("qi", "骑"), &[("che", "车")]),
     (("zuo", "坐"), &[("che", "车"), ("di'tie", "地铁")]),
+    (("deng'dai", "等待"), &[("yan'shou", "验收")]),
 ];
 
 fn object_edges(raw: &str, mut emit: impl FnMut(Word, Word, usize)) {
@@ -425,6 +426,9 @@ pub(crate) struct Choice {
     // candidate assembled from several events. Single-syllable inputs compare
     // it across both scales, see `favor_unsplit_syllable`.
     pub(crate) weight: u32,
+    /// The row came from the emoticon table: it is offered and committed but
+    /// never learned, and the session keeps it behind the leading word.
+    pub(crate) emoji: bool,
 }
 
 impl Choice {
@@ -458,6 +462,7 @@ impl Choice {
             supplemental_score,
             abbreviated: 0,
             weight,
+            emoji: false,
         }
     }
 
@@ -692,6 +697,19 @@ fn sentence_opener(text: &str) -> bool {
         "今天",
         "明天",
         "昨天",
+        "本周",
+        "上周",
+        "下周",
+        "这周",
+        "晚点",
+        "等会",
+        "稍等",
+        "等一下",
+        "马上",
+        "立刻",
+        "本月",
+        "上月",
+        "下月",
         "今晚",
         "明晚",
         "昨晚",
@@ -733,9 +751,31 @@ fn sentence_opener(text: &str) -> bool {
         "只是",
         "还是",
         "有点",
+        "我们",
+        "你们",
+        "他们",
+        "她们",
+        "它们",
+        "咱们",
     ]
     .iter()
-    .any(|lead| text.starts_with(lead))
+    // A single-character opener is a whole event or a pronoun followed by a
+    // function word: 我 | 要 | 买菜 and 我要 | 买菜 open a sentence, while 他见
+    // is a dictionary word that must not borrow that shape from "他".
+    .any(|lead| {
+        if lead.chars().count() == 1 {
+            text == *lead
+                || text
+                    .strip_prefix(lead)
+                    .and_then(|rest| rest.chars().next())
+                    .is_some_and(|next| {
+                        "要想去在来会能应是有没不也很都就还再先给帮跟和让把被个里样边时次些晚早上中下"
+                            .contains(next)
+                    })
+        } else {
+            text.starts_with(lead)
+        }
+    })
 }
 
 /// A reading reads like a sentence when it has three or more events, opens
@@ -756,6 +796,28 @@ fn sentence_shaped(events: &[LearningEvent]) -> bool {
         || events
             .windows(2)
             .any(|pair| pair_evidence(&pair[0], &pair[1]))
+}
+
+/// A sentence closes on a word, a closing particle, or an attested pair. A
+/// multi-event reading that ends on one bare character is a decoding leftover
+/// (一万 | 惩处 | 高), so the last syllable is never allowed to stand alone.
+fn closes_with_word(events: &[LearningEvent]) -> bool {
+    let Some(last) = events.last() else {
+        return false;
+    };
+    last.text.chars().nth(1).is_some()
+        || final_particle(&last.text)
+        // A short verb closes a spoken clause: 晚点 | 回.
+        || (last.text.chars().count() == 1
+            && last
+                .text
+                .chars()
+                .next()
+                .is_some_and(|ch| "回走说来去给买拿做看听写读吃睡送等打找用开到".contains(ch)))
+        || events
+            .len()
+            .checked_sub(2)
+            .is_some_and(|i| pair_evidence(&events[i], &events[i + 1]))
 }
 
 /// Release evidence that does not depend on learning history: curated
@@ -782,41 +844,15 @@ fn filter_compositions(
 ) {
     let empty = RankingSnapshot::default();
     let snapshot = ranking.map_or(&empty, |(s, _)| s);
-    let Some(best) = choices.iter().find(|c| c.consumed == len) else {
-        return;
-    };
-    // A recognized action within a longer utterance also competes with
-    // alternate multi-word splits. Do not let two unrelated nouns bypass the
-    // single-character check by moving the boundary into the preceding verb.
-    let has_action = best
-        .events
-        .windows(2)
-        .any(|pair| is_object_pair(&pair[0], &pair[1]));
-    let whole_word = best.events.len() == 1 && best.abbreviated == 0;
-    // Against an exact word, require evidence even for two long nouns.
-    // Preserve productive verb phrases such as 我要去 + a destination.
+    // The gate asks about the whole reading instead of every single boundary:
+    // no unsupported verb-object boundary, a closing word, and either a
+    // sentence-shaped sequence or a two-event phrase. Real sentences mix
+    // one-character adverbs, verbs and pronouns with longer words
+    // (已 | 完成 | 初稿, 请予以 | 确认, 到楼下 | 给我打电话), so a per-boundary
+    // length requirement would delete them, while a bare one-character ending
+    // (一万 | 惩处 | 高) is what actually gives a decoding leftover away.
     let attested = |c: &Choice| {
-        let sentence = sentence_shaped(&c.events);
-        pairs_supported(&c.events)
-            && c.events
-                .iter()
-                .zip(c.events.iter().skip(1))
-                .enumerate()
-                .all(|(i, (left, right))| {
-                    (sentence
-                        && !has_action
-                        && left.text.chars().nth(1).is_some()
-                        && right.text.chars().nth(1).is_some()
-                        && (!whole_word || left.text.ends_with('去')))
-                        || (subject(&left.text)
-                            && c.events
-                                .get(i + 2)
-                                .is_some_and(|object| is_object_pair(right, object)))
-                        || (i > 0
-                            && final_particle(&right.text)
-                            && is_object_pair(&c.events[i - 1], left))
-                        || pair_evidence(left, right)
-                })
+        pairs_supported(&c.events) && closes_with_word(&c.events) && sentence_shaped(&c.events)
     };
     let pinned = |c: &Choice| {
         matches!(
@@ -1343,6 +1379,7 @@ fn decode_ranked_lanes(
                 abbreviated: path.abbreviated,
                 // A composition has no dictionary phrase count of its own.
                 weight: 0,
+                emoji: false,
             };
             if unique {
                 output.push(composed);
@@ -1699,7 +1736,7 @@ mod tests {
                 .rposition(|c| single(c) && c.weight == top)
                 .expect("top character");
             assert!(
-                single(&&list[0]),
+                single(&list[0]),
                 "{raw}: {} leads instead of a character",
                 list[0].candidate.text
             );
@@ -1709,7 +1746,7 @@ mod tests {
                 assert!(
                     top_end < split,
                     "{raw}: {:?} leads before a weight-{top} character",
-                    &list[..=split]
+                    list[..=split]
                         .iter()
                         .map(|c| c.candidate.text.as_str())
                         .collect::<Vec<_>>()
@@ -1840,6 +1877,34 @@ mod tests {
         let choices = decode_ranked(&lexicon, "jianwangqiu", &snapshot, "");
         assert_eq!(choices[0].candidate.text, "捡网球");
         assert!(!choices.iter().any(|c| c.candidate.text == "见网球"));
+    }
+
+    #[test]
+    fn typed_sentences_close_on_a_word_and_survive_the_gate() {
+        let lexicon = Lexicon::builtin().unwrap();
+        let snapshot = RankingSnapshot::default();
+        for (raw, expected) in [
+            ("yiwanchengchugao", "已完成初稿"),
+            ("yiwanchengceshi", "已完成测试"),
+            ("benzhouwancheng", "本周完成"),
+            ("qingyuyiqueren", "请予以确认"),
+            ("daolouxiageiwodadianhua", "到楼下给我打电话"),
+        ] {
+            let choices = decode_ranked(&lexicon, raw, &snapshot, "");
+            let first = choices
+                .iter()
+                .find(|c| c.consumed == raw.len())
+                .unwrap_or_else(|| panic!("{raw}: no complete candidate"));
+            assert_eq!(first.candidate.text, expected, "{raw}");
+        }
+        // The reading that ends on one bare character is a decoding leftover,
+        // so it never takes the first slot.
+        let choices = decode_ranked(&lexicon, "yiwanchengchugao", &snapshot, "");
+        let complete = choices
+            .iter()
+            .find(|c| c.consumed == "yiwanchengchugao".len())
+            .expect("a complete candidate");
+        assert_ne!(complete.candidate.text, "一万惩处高");
     }
 
     #[test]

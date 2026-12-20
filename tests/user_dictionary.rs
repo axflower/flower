@@ -1424,8 +1424,11 @@ fn selection_records_only_supported_links() {
     let mut data = flower::user_dictionary::UserDictionary::default();
     // 见 + 网球 is not attested, so the composition leaves no link behind even
     // though both words are still learned.
-    data.remember_selection(&[selection("jian", "见"), selection("wang'qiu", "网球")], "")
-        .unwrap();
+    data.remember_selection(
+        &[selection("jian", "见"), selection("wang'qiu", "网球")],
+        "",
+    )
+    .unwrap();
     assert!(data.word_links.is_empty(), "{:?}", data.word_links);
     assert_eq!(data.learned.len(), 2);
     // The curated verb-object pair records its link.

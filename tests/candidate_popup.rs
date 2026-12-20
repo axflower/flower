@@ -729,7 +729,12 @@ fn alpha_bounds(bytes: &[u8], width: usize, height: usize) -> (usize, usize, usi
     let cols: Vec<usize> = (0..width)
         .filter(|x| (0..height).any(|y| alpha(*x, y) > 0))
         .collect();
-    (rows[0], *rows.last().unwrap(), cols[0], *cols.last().unwrap())
+    (
+        rows[0],
+        *rows.last().unwrap(),
+        cols[0],
+        *cols.last().unwrap(),
+    )
 }
 
 /// The popup paints its skin artwork straight onto its own device context and
@@ -741,7 +746,10 @@ fn cat_artwork_alpha_conventions_match_their_assets() {
     // 银绒花影: straight alpha, 384x192 (2x the 192x96 logical artwork), the
     // visible pixels reach every edge so the paws rest on the candidate bar
     // instead of floating above a blank band.
-    assert_eq!(SILVER_CAT_BGRA.len(), SILVER_CAT_WIDTH * SILVER_CAT_HEIGHT * 4);
+    assert_eq!(
+        SILVER_CAT_BGRA.len(),
+        SILVER_CAT_WIDTH * SILVER_CAT_HEIGHT * 4
+    );
     let mut silver_edges = 0;
     let mut silver_transparent = 0;
     for pixel in SILVER_CAT_BGRA.chunks_exact(4) {
@@ -815,7 +823,10 @@ fn cat_artwork_alpha_conventions_match_their_assets() {
     // 蓝眸小憩: premultiplied alpha, 192x158 (the two empty bottom rows of
     // the 192x160 original are trimmed), the paw band reaches the bottom edge
     // so the paws rest on the candidate bar instead of floating above it.
-    assert_eq!(WAVING_CAT_BGRA.len(), WAVING_CAT_WIDTH * WAVING_CAT_HEIGHT * 4);
+    assert_eq!(
+        WAVING_CAT_BGRA.len(),
+        WAVING_CAT_WIDTH * WAVING_CAT_HEIGHT * 4
+    );
     let mut waving_transparent = 0;
     for pixel in WAVING_CAT_BGRA.chunks_exact(4) {
         let alpha = u32::from(pixel[3]);

@@ -65,7 +65,7 @@ mod windows_impl {
     use windows::Win32::Foundation::{
         GetLastError, SetLastError, COLORREF, ERROR_CLASS_ALREADY_EXISTS,
         ERROR_CLASS_DOES_NOT_EXIST, ERROR_SUCCESS, E_UNEXPECTED, HINSTANCE, HMODULE, HWND, LPARAM,
-        LRESULT, POINT, RECT, SIZE, TRUE, WPARAM,
+        LRESULT, RECT, SIZE, TRUE, WPARAM,
     };
     use windows::Win32::Graphics::Gdi::{
         BeginPaint, CombineRgn, CreateFontW, CreateRectRgn, CreateRoundRectRgn, CreateSolidBrush,
@@ -73,12 +73,11 @@ mod windows_impl {
         GetTextExtentPoint32W, IntersectClipRect, InvalidateRect, MonitorFromRect,
         MonitorFromWindow, ReleaseDC, RestoreDC, SaveDC, SelectObject, SetBkMode,
         SetDIBitsToDevice, SetRectRgn, SetTextColor, SetViewportOrgEx, SetWindowRgn, BITMAPINFO,
-        BITMAPINFOHEADER,
-        BI_RGB, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, COLOR_HIGHLIGHT, COLOR_HIGHLIGHTTEXT,
-        COLOR_WINDOW, COLOR_WINDOWTEXT, DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS, DT_LEFT,
-        DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, FF_DONTCARE, FW_NORMAL, HBRUSH, HDC, HFONT,
-        HGDIOBJ, HRGN, MONITORINFO, MONITOR_DEFAULTTONEAREST, OUT_DEFAULT_PRECIS, PAINTSTRUCT,
-        RGN_ERROR, RGN_OR, TRANSPARENT,
+        BITMAPINFOHEADER, BI_RGB, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, COLOR_HIGHLIGHT,
+        COLOR_HIGHLIGHTTEXT, COLOR_WINDOW, COLOR_WINDOWTEXT, DEFAULT_CHARSET, DEFAULT_PITCH,
+        DIB_RGB_COLORS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, FF_DONTCARE, FW_NORMAL,
+        HBRUSH, HDC, HFONT, HGDIOBJ, HRGN, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+        OUT_DEFAULT_PRECIS, PAINTSTRUCT, RGN_ERROR, RGN_OR, TRANSPARENT,
     };
     use windows::Win32::System::LibraryLoader::{
         GetModuleHandleExW, GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_PIN,
@@ -619,6 +618,7 @@ mod windows_impl {
         /// First client row of the opaque candidate bar. The window region keeps
         /// only the artwork above it, so every other row there belongs to the
         /// window below.
+        #[allow(dead_code)]
         bar_top: i32,
         candidates: CandidatePopupLayout,
     }
@@ -2593,10 +2593,8 @@ mod windows_impl {
         let channel = |sum: u64| -> u32 {
             let value = if art.premultiplied {
                 (sum + count / 2) / count
-            } else if alpha_sum == 0 {
-                0
             } else {
-                (sum + alpha_sum / 2) / alpha_sum
+                (sum + alpha_sum / 2).checked_div(alpha_sum).unwrap_or(0)
             };
             value.min(255) as u32
         };
@@ -2608,11 +2606,7 @@ mod windows_impl {
     /// painted artwork and the composited preview frame all use this threshold,
     /// so the three can never disagree about where the cat is.
     fn art_covers(art: &CatArt, x: i32, y: i32) -> bool {
-        if art.width <= 0
-            || art.height <= 0
-            || art.source_width <= 0
-            || art.source_height <= 0
-        {
+        if art.width <= 0 || art.height <= 0 || art.source_width <= 0 || art.source_height <= 0 {
             return false;
         }
         let column = x - art.left;
@@ -3464,9 +3458,7 @@ mod windows_impl {
         skin: Skin,
     ) -> Option<FrameComposition> {
         fill_rect(hdc, &window, COLORREF(palette.background));
-        let Some(_font) = PaintFont::new(hdc, dpi) else {
-            return None;
-        };
+        let _font = PaintFont::new(hdc, dpi)?;
         let sample = preview_sample();
         let bounds = PopupSize::new(window.right, window.bottom);
         let layout = PopupLayout::for_paint_dc(&sample, dpi, bounds, None, Some(hdc), skin);
@@ -4183,6 +4175,7 @@ mod windows_impl {
 
         /// A cat's visible paws rest on the bar's top edge and stop short of
         /// the 8 logical pixel text inset.
+        #[allow(clippy::too_many_arguments)]
         fn assert_cat_paws(
             label: &str,
             frame: &[u32],
@@ -6149,7 +6142,7 @@ mod windows_impl {
             };
             let bar = (width / 2, composition.bar_top + 2);
             for (point, ours) in [(above(false), false), (above(true), true), (bar, true)] {
-                let screen = POINT {
+                let screen = windows::Win32::Foundation::POINT {
                     x: window.left + point.0,
                     y: window.top + point.1,
                 };
@@ -6384,8 +6377,7 @@ mod windows_impl {
                             scaled(logical, dpi) + scaled(32, dpi),
                             scaled(60, dpi) + bar_height(dpi),
                         );
-                        let layout =
-                            PopupLayout::new_with_skin(&snapshot, dpi, bounds, None, skin);
+                        let layout = PopupLayout::new_with_skin(&snapshot, dpi, bounds, None, skin);
                         let label = format!("{name_zh}-{dpi}-{logical}");
                         assert_eq!(
                             layout.cat_rise,
@@ -6426,8 +6418,7 @@ mod windows_impl {
                             "{label}: the body bottom edge left the bar top"
                         );
                         let inside = art.top + art.height - (art.top + body_row);
-                        let overlap =
-                            paw_overlap(source_height, body_bottom, layout.cat_rise);
+                        let overlap = paw_overlap(source_height, body_bottom, layout.cat_rise);
                         assert!(
                             (0..=overlap).contains(&inside),
                             "{label}: {inside} artwork rows reach into the bar"
@@ -6497,8 +6488,7 @@ mod windows_impl {
                         } else {
                             assert_eq!(rise, 0, "{label}: a skin without artwork reserved a rise");
                             assert_eq!(
-                                window_size.height,
-                                bar,
+                                window_size.height, bar,
                                 "{label}: the preview is not the candidate bar alone"
                             );
                         }

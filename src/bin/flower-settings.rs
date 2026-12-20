@@ -27,6 +27,7 @@ const USAGE: &str = "Flower 设置程序
   flower-settings --start-input-method
   flower-settings --set-default
   flower-settings --check-update
+  flower-settings --update-lexicon
   flower-settings --startup-input-method
   flower-settings --enable-startup
   flower-settings --disable-startup
@@ -42,6 +43,8 @@ const USAGE: &str = "Flower 设置程序
   flower-settings unicode U+<hex>
 
 无参数打开设置窗口。词典管理仅操作当前用户本地数据，不提权。
+--check-update 询问一次后自动下载、校验并在原目录更新，成功后清理旧版本目录。
+--update-lexicon 只更新可独立升级的词库包，保存到当前用户数据目录。
 --writing 打开在线帮写面板，需在模型 API 设置中配置地址、协议、模型 ID 和密钥。
 先在设置 → AI 功能勾选“在线写作”（默认关闭），保存开关立即生效，无需重切Flower。
 更换模型仍需重新切换Flower读取新模型快照。
@@ -61,6 +64,7 @@ enum Command {
     StartInputMethod,
     SetDefault,
     CheckUpdate,
+    UpdateLexicon,
     MigrateStartup(PathBuf),
     StartupInputMethod,
     EnableStartup,
@@ -131,6 +135,7 @@ fn parse(args: &[OsString]) -> Result<Command, String> {
         [arg] if arg == "--start-input-method" => Ok(Command::StartInputMethod),
         [arg] if arg == "--set-default" => Ok(Command::SetDefault),
         [arg] if arg == "--check-update" => Ok(Command::CheckUpdate),
+        [arg] if arg == "--update-lexicon" => Ok(Command::UpdateLexicon),
         [arg, old] if arg == "--migrate-startup" && PathBuf::from(old).is_absolute() => {
             Ok(Command::MigrateStartup(old.into()))
         }
@@ -252,6 +257,12 @@ fn execute(command: Command) -> Result<(), String> {
             #[cfg(not(windows))]
             return Err("此操作仅支持 Windows。".into());
         }
+        Command::UpdateLexicon => {
+            #[cfg(windows)]
+            return maintenance::run_lexicon();
+            #[cfg(not(windows))]
+            return Err("此操作仅支持 Windows。".into());
+        }
         Command::StartupInputMethod | Command::EnableStartup | Command::DisableStartup => {
             #[cfg(windows)]
             {
@@ -321,7 +332,11 @@ fn execute(command: Command) -> Result<(), String> {
         }
         Command::Gui => {
             #[cfg(target_os = "windows")]
-            return flower::platform::settings_ui::run_settings_app();
+            {
+                // 上次更新没删掉的旧版本目录在这里再清一次；不是完整安装时自动跳过。
+                maintenance::clean_installed_versions();
+                return flower::platform::settings_ui::run_settings_app();
+            }
             #[cfg(not(target_os = "windows"))]
             return Err("Flower 设置窗口目前仅支持 Windows 10/11 x64。".to_owned());
         }
@@ -389,6 +404,7 @@ fn wants_cli_console(command: &Result<Command, String>, silent: bool) -> bool {
                 | Command::StartInputMethod
                 | Command::SetDefault
                 | Command::CheckUpdate
+                | Command::UpdateLexicon
                 | Command::MigrateStartup(_)
                 | Command::StartupInputMethod
                 | Command::EnableStartup
@@ -467,6 +483,7 @@ mod tests {
             Command::StartInputMethod,
             Command::SetDefault,
             Command::CheckUpdate,
+            Command::UpdateLexicon,
             Command::MigrateStartup(PathBuf::new()),
             Command::StartupInputMethod,
             Command::EnableStartup,
@@ -504,6 +521,7 @@ mod tests {
         for (flag, mode) in [
             ("--set-default", Command::SetDefault),
             ("--check-update", Command::CheckUpdate),
+            ("--update-lexicon", Command::UpdateLexicon),
         ] {
             assert_eq!(command(&[flag]).unwrap(), mode);
             assert!(command(&[flag, "extra"]).is_err());
