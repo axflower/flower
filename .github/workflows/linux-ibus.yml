@@ -10,6 +10,8 @@ jobs:
       - name: Install IBus
         run: sudo apt-get update && sudo apt-get install -y ibus libibus-1.0-dev dbus
       - name: Test core and IBus adapter
+        env:
+          FLOWER_TEST_SCRATCH: ${{ runner.temp }}
         run: |
           cargo fmt --all -- --check
           cargo test --locked
