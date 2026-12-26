@@ -1408,17 +1408,31 @@ impl PinyinSession {
             .as_ref()
             .is_some_and(|lexicon| !lexicon.exact_choices(&self.raw).is_empty())
         {
-            if self.ranking_snapshot.is_some() && self.lexicon.uses_spoken_ranking() {
-                proposals.extend(self.lexicon.common_spelling_variant(&self.raw));
-            }
-            proposals.extend(self.lexicon.short_spelling_choices(&self.raw));
-            proposals.extend(self.time_prefix_repair());
-            let source = self
+            let mut complete = self
                 .choices
                 .iter()
-                .find(|c| c.consumed == self.raw.len())
+                .take(3)
+                .filter(|c| c.consumed == self.raw.len())
                 .map(|c| &c.candidate);
-            proposals.extend(self.lexicon.composed_spelling_choices(&self.raw, source));
+            let mut queries = 0;
+            // Prefer a recognized clause over an edit dropping a whole
+            // syllable, even when an intact homophone ranks second.
+            if let Some(clause) = complete
+                .clone()
+                .find_map(|c| self.lexicon.clause_initial(&self.raw, c, &mut queries))
+            {
+                proposals = clause;
+            } else {
+                if self.ranking_snapshot.is_some() && self.lexicon.uses_spoken_ranking() {
+                    proposals.extend(self.lexicon.common_spelling_variant(&self.raw));
+                }
+                proposals.extend(self.lexicon.short_spelling_choices(&self.raw));
+                proposals.extend(self.time_prefix_repair());
+                proposals.extend(
+                    self.lexicon
+                        .composed_spelling_choices(&self.raw, complete.next()),
+                );
+            }
         }
         if let Some(s) = self.ranking_snapshot.as_ref() {
             proposals.retain(|c| {

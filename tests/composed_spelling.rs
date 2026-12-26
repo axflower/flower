@@ -75,6 +75,8 @@ fn sentence_repair_keeps_motion_verbs_and_long_dictionary_entries() {
     use std::sync::Arc;
     let mut failures = Vec::new();
     for (raw, expected) in [
+        ("jintiandetianqihenhaoo", "今天的天气很好"),
+        ("qingbangwodakaidiannaoo", "请帮我打开电脑"),
         ("laoshiqhengzaibangongshi", "老师正在办公室"),
         ("laoshihengzaibangongshi", "老师正在办公室"),
         ("laoshizhengzaibangongshii", "老师正在办公室"),
@@ -130,8 +132,68 @@ fn sentence_repair_keeps_motion_verbs_and_long_dictionary_entries() {
 }
 
 #[test]
+fn restore_one_missing_initial_only_with_both_sides_of_the_clause() {
+    for (raw, goal) in [
+        ("jintianetianqihenhao", "今天的天气很好"),
+        ("mingtianeanpai", "明天的安排"),
+        ("zhoumoehuiyi", "周末的会议"),
+        ("qingbangodakaidiannao", "请帮我打开电脑"),
+        ("nengbangoqueren", "能帮我确认"),
+        ("mafanbangojiancha", "麻烦帮我检查"),
+        ("woxiangaiyibuxinshouji", "我想买一部新手机"),
+        ("woyaoaiyitaidiannao", "我要买一台电脑"),
+    ] {
+        for ranked in [false, true] {
+            let mut s = PinyinSession::new().unwrap();
+            if ranked {
+                s.set_ranking_snapshot(std::sync::Arc::new(Default::default()));
+            }
+            type_text(&mut s, raw);
+            let page = s.candidates_on_current_page();
+            assert!(!page[0].is_spelling(), "{raw}");
+            let pos = page
+                .iter()
+                .position(|c| c.text == goal && c.is_spelling())
+                .unwrap_or_else(|| panic!("{raw} ranked={ranked}: {page:?}"));
+            assert_eq!(
+                s.select_candidate(pos).unwrap().commit.as_deref(),
+                Some(goal)
+            );
+            assert!(s.pending_learning().is_empty() && s.pending_promotions().is_empty());
+            assert!(s.pending_phrase_learning().is_empty());
+        }
+    }
+}
+
+#[test]
+fn personal_preferences_block_a_recovered_initial() {
+    use flower::engine::CandidatePreference::{Hide, Lower};
+    use flower::user_dictionary::{PreferredWord, UserDictionary};
+
+    for preference in [Hide, Lower] {
+        let mut data = UserDictionary::default();
+        data.preferences.push(PreferredWord {
+            pinyin: "qing'bang'wo'da'kai'dian'nao".into(),
+            text: "请帮我打开电脑".into(),
+            preference,
+        });
+        let mut s = PinyinSession::new().unwrap();
+        s.set_ranking_snapshot(std::sync::Arc::new(data.ranking_snapshot()));
+        type_text(&mut s, "qingbangodakaidiannao");
+        assert!(s.candidates().iter().all(|c| c.text != "请帮我打开电脑"));
+    }
+}
+
+#[test]
 fn intact_time_clauses_do_not_propose_different_two_word_sentences() {
     for raw in [
+        "zhoumodetianqihenhao",
+        "zhoumodeanpai",
+        "zhoumodejihua",
+        "taxiangmaiyibuxinshouji",
+        "qingbangwoqueren",
+        "qingbang'o'queren",
+        "woxiang'ai'yibushouji",
         "laoshizhengzaibangongshi",
         "tongxuezhengzaitushuguan",
         "laoshihoutianquxuexiao",

@@ -543,6 +543,76 @@ impl Lexicon {
             })
     }
 
+    // Keep the full candidate's characters and syllables on either side.
+    // An intact clause also blocks unrelated two-word spelling suggestions.
+    pub(super) fn clause_initial(
+        &self,
+        raw: &str,
+        source: &Candidate,
+        queries: &mut usize,
+    ) -> Option<Vec<super::decoder::Choice>> {
+        let relevant = |s: &str| matches!(s, "e" | "de" | "o" | "wo" | "ai" | "mai");
+        if !self.uses_spoken_ranking()
+            || !(10..=48).contains(&raw.len())
+            || !source.comment.split('\'').skip(2).take(3).any(relevant)
+            || source.is_ai()
+            || source.is_spelling()
+            || !crate::ai::eligible_spelling_text(&source.text)
+        {
+            return None;
+        }
+        let mut parts: Vec<_> = source.comment.split('\'').collect();
+        let mut chars: Vec<_> = source.text.chars().collect();
+        // A trailing isolated vowel may itself be the typo (hao'o).
+        // Do not suppress its repair just because the middle looks intact.
+        if parts.len() != chars.len()
+            || parts.len() < 5
+            || matches!(parts.last().copied(), Some("a" | "e" | "o"))
+            || !source
+                .comment
+                .bytes()
+                .filter(|&b| b != b'\'')
+                .eq(raw.bytes())
+            || self.entries.contains_key(raw)
+        {
+            return None;
+        }
+        for at in 2..=4.min(parts.len() - 3) {
+            if !relevant(parts[at]) {
+                continue;
+            }
+            let left: String = chars[..at].iter().collect();
+            let right: String = chars[at + 1..].iter().collect();
+            let Some((full, ch)) =
+                super::ranking::clause_syllable(&left, &right, &parts[at + 1..].join("'"))
+            else {
+                continue;
+            };
+            if parts[at] == full && chars[at] == ch {
+                return Some(Vec::new());
+            }
+            if full.get(1..) != Some(parts[at]) {
+                continue;
+            }
+            parts[at] = full;
+            chars[at] = ch;
+            let text: String = chars.into_iter().collect();
+            let reading = parts.join("'");
+            crate::ai::spelling_change_span(raw, &source.text, &source.comment, &text, &reading)?;
+            if !self.exact_text_coverage(&text, &reading, queries) {
+                return None;
+            }
+            let mut choice = super::decoder::Choice::word(
+                Candidate::new(text, format!("{}{}", Candidate::SPELLING_PREFIX, reading)),
+                raw.len(),
+                1,
+            );
+            choice.events.clear();
+            return Some(vec![choice]);
+        }
+        None
+    }
+
     /// Delete an isolated vowel only when the remaining reading is attested.
     fn extra_syllable_choices(&self, raw: &str, source: &Candidate) -> Vec<super::decoder::Choice> {
         if !(4..=128).contains(&raw.len())
@@ -1394,6 +1464,40 @@ mod tests {
             assert_eq!(expanded, 6);
         }
         assert_eq!(results[0], results[1]);
+    }
+
+    #[test]
+    fn initial_recovery_preserves_outer_syllables_and_requires_matching_context() {
+        let lexicon = Lexicon::builtin().unwrap();
+        let source = Candidate::new("今天鄂天气很好", "jin'tian'e'tian'qi'hen'hao");
+        let mut queries = 0;
+        let choices = lexicon
+            .clause_initial("jintianetianqihenhao", &source, &mut queries)
+            .unwrap();
+        assert_eq!(choices.len(), 1);
+        assert_eq!(choices[0].candidate.text, "今天的天气很好");
+        assert!(queries <= 32);
+        let mut spent = 1024;
+        assert!(lexicon
+            .clause_initial("jintianetianqihenhao", &source, &mut spent)
+            .is_none());
+        assert_eq!(spent, 1024);
+        for (raw, from, reading) in [
+            ("woxiangaini", "我想爱你", "wo'xiang'ai'ni"),
+            ("woxiangaiyigeren", "我想爱一个人", "wo'xiang'ai'yi'ge'ren"),
+            ("jintianetianqihenhao", "今天饿肚子", "jin'tian'e'du'zi"),
+            (
+                "jintianetianqihenhao",
+                "今天鄂天气很好",
+                "jin'tian'e'tian'qi'hen'hao'le",
+            ),
+        ] {
+            let source = Candidate::new(from, reading);
+            assert!(
+                lexicon.clause_initial(raw, &source, &mut 0).is_none(),
+                "{raw}"
+            );
+        }
     }
 
     #[test]

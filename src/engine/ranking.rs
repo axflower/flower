@@ -646,6 +646,40 @@ pub(super) fn subject_time(text: &str) -> bool {
         .is_some_and(|rest| time_word(rest.strip_prefix('们').unwrap_or(rest)))
 }
 
+// An isolated vowel can be a syllable with a missing initial. Require
+// evidence on both sides before suggesting an insertion instead of deletion.
+pub(super) fn clause_syllable(
+    left: &str,
+    right: &str,
+    right_reading: &str,
+) -> Option<(&'static str, char)> {
+    let begins = |words: &[&str]| words.iter().any(|w| right.starts_with(w));
+    if time_word(left)
+        && begins(&[
+            "天气", "安排", "会议", "计划", "工作", "日程", "活动", "课程", "比赛", "行程",
+        ])
+    {
+        return Some(("de", '的'));
+    }
+    if matches!(
+        left,
+        "请帮" | "能帮" | "麻烦帮" | "可以帮" | "请你帮" | "能不能帮"
+    ) && begins(&[
+        "打开", "关闭", "确认", "修改", "检查", "查询", "保存", "打印", "查找", "下载", "发送",
+        "转发", "预订", "联系", "看看", "处理",
+    ]) {
+        return Some(("wo", '我'));
+    }
+    if left.strip_suffix(['想', '要']).is_some_and(|subject| {
+        matches!(subject, "我" | "你" | "他" | "她") || person_subject(subject)
+    }) && right.starts_with('一')
+        && spelling_link_bonus("买", right, right_reading) > 0
+    {
+        return Some(("mai", '买'));
+    }
+    None
+}
+
 // Score only a proposed repair. Do not grant a new boundary to the
 // ordinary decoder or let personal history attest an unrelated phrase.
 pub(super) fn spelling_link_bonus(left: &str, right: &str, reading: &str) -> i64 {
