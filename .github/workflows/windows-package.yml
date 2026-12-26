@@ -45,7 +45,7 @@ jobs:
 
       - name: Python packaging and installer boundary tests
         shell: pwsh
-        run: python -m unittest -v scripts/test_package.py scripts/test_installer.py
+        run: python -m unittest -v scripts/test_package.py scripts/test_installer.py scripts/test_package_lexicon.py
 
       - name: Build ZIP package
         shell: pwsh

@@ -7,13 +7,14 @@
 
 use std::{
     fs,
-    io::{self, Write},
+    io::{self, Read, Write},
     path::{Path, PathBuf},
     sync::{Mutex, OnceLock},
     time::SystemTime,
 };
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 /// 词库包体积上限。更大的文件既不下载也不参与输入。
 pub const MAX_PACKAGE_BYTES: u64 = 32 * 1024 * 1024;
@@ -52,13 +53,46 @@ pub fn current_package_path() -> Option<PathBuf> {
 
 /// 本机已安装词库包的版本；没有清单或清单损坏时视为未安装。
 pub fn installed_version() -> Option<String> {
-    let directory = lexicon_directory().ok()?;
-    read_manifest(&directory).map(|manifest| manifest.version)
+    installed_version_at(&lexicon_directory().ok()?)
+}
+
+fn installed_version_at(directory: &Path) -> Option<String> {
+    let manifest = read_manifest(directory)?;
+    let bytes = read_limited(&directory.join(CURRENT_FILE), MAX_PACKAGE_BYTES).ok()?;
+    (valid_version(&manifest.version) && matches_sha(&bytes, &manifest.sha256))
+        .then_some(manifest.version)
+}
+
+fn valid_version(text: &str) -> bool {
+    let mut parts = text.split('.');
+    (0..3).all(|_| {
+        parts
+            .next()
+            .is_some_and(|s| s.parse::<u32>().is_ok_and(|n| n.to_string() == s))
+    }) && parts.next().is_none()
+}
+
+fn matches_sha(bytes: &[u8], expected: &str) -> bool {
+    format!("{:x}", Sha256::digest(bytes)).eq_ignore_ascii_case(expected)
+}
+
+fn read_limited(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
+    let file = fs::File::open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() || !(1..=limit).contains(&meta.len()) {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    file.take(limit + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 != meta.len() {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(bytes)
 }
 
 fn read_manifest(directory: &Path) -> Option<Manifest> {
-    let json = fs::read_to_string(directory.join(MANIFEST_FILE)).ok()?;
-    serde_json::from_str(&json).ok()
+    let json = read_limited(&directory.join(MANIFEST_FILE), 4096).ok()?;
+    serde_json::from_slice(&json).ok()
 }
 
 /// 把调用方已校验过的词库包写入当前用户目录并更新清单。
@@ -78,20 +112,21 @@ fn install_package_at(
     version: &str,
     sha256: &str,
 ) -> Result<(), String> {
-    if version.is_empty()
+    if !valid_version(version)
         || sha256.len() != 64
         || !sha256.bytes().all(|byte| byte.is_ascii_hexdigit())
     {
         return Err("词库版本或哈希无效，已保留原词库。".into());
     }
     fs::create_dir_all(directory).map_err(|_| "无法创建词库目录。".to_string())?;
-    let bytes = fs::read(source).map_err(|_| "无法读取下载的词库包。".to_string())?;
-    if !(1..=MAX_PACKAGE_BYTES).contains(&(bytes.len() as u64)) {
-        return Err("词库包大小超出限制，已保留原词库。".to_string());
+    let bytes = read_limited(source, MAX_PACKAGE_BYTES)
+        .map_err(|_| "无法读取下载的词库包或大小超限，已保留原词库。".to_string())?;
+    if !matches_sha(&bytes, sha256) {
+        return Err("词库包内容与校验值不符，已保留原词库。".into());
     }
     let text = std::str::from_utf8(&bytes)
         .map_err(|_| "词库包不是有效的 UTF-8 文本，已保留原词库。".to_string())?;
-    if crate::Lexicon::from_tsv(text).is_err() {
+    if text.lines().nth(MAX_PACKAGE_LINES).is_some() || crate::Lexicon::from_tsv(text).is_err() {
         return Err("词库包格式无效，已保留原词库。".to_string());
     }
     write_atomic(directory, CURRENT_FILE, &bytes)?;
@@ -147,15 +182,7 @@ fn cache() -> &'static Mutex<Option<Cached>> {
 }
 
 fn external_overlay_at(path: &Path) -> Option<OverlayText> {
-    let metadata = fs::metadata(path).ok()?;
-    if !metadata.is_file() {
-        return None;
-    }
-    let length = metadata.len();
-    if !(1..=MAX_PACKAGE_BYTES).contains(&length) {
-        return None;
-    }
-    let text = String::from_utf8(fs::read(path).ok()?).ok()?;
+    let text = String::from_utf8(read_limited(path, MAX_PACKAGE_BYTES).ok()?).ok()?;
     let (text, truncated) = limit_lines(text);
     // 引擎将要解析同一份文本；解析失败时整份忽略，避免输入法被坏包拖垮。
     crate::Lexicon::from_tsv(&text).ok()?;
@@ -377,7 +404,7 @@ mod tests {
         let good = directory.join("download-good.tsv");
         let text = "emojis\t😀\t1024\nhello\t你好\t2048\n";
         fs::write(&good, text).unwrap();
-        let sha = "0123456789ABCDEF0123456789abcdef0123456789abcdef0123456789abcdef";
+        let sha = &format!("{:X}", Sha256::digest(text.as_bytes()));
         install_package_at(&directory, &good, "0.6.12", sha).unwrap();
         assert_eq!(
             fs::read_to_string(directory.join(CURRENT_FILE)).unwrap(),
@@ -397,7 +424,8 @@ mod tests {
         // 格式错误的包：拒绝安装，已装好的词库与清单原样保留。
         let broken = directory.join("download-broken.tsv");
         fs::write(&broken, "pinyin\ttext\n仅两列\n").unwrap();
-        assert!(install_package_at(&directory, &broken, "0.6.13", sha).is_err());
+        let broken_sha = format!("{:x}", Sha256::digest(fs::read(&broken).unwrap()));
+        assert!(install_package_at(&directory, &broken, "0.6.13", &broken_sha).is_err());
         assert_eq!(
             fs::read_to_string(directory.join(CURRENT_FILE)).unwrap(),
             text
@@ -409,6 +437,7 @@ mod tests {
         assert!(install_package_at(&directory, &empty, "0.6.13", sha).is_err());
         assert!(install_package_at(&directory, &directory, "0.6.13", sha).is_err());
         assert!(install_package_at(&directory, &good, "", sha).is_err());
+        assert!(install_package_at(&directory, &good, "0.6.013", sha).is_err());
         assert!(install_package_at(&directory, &good, "0.6.13", "sha256:xyz").is_err());
         assert_eq!(
             fs::read_to_string(directory.join(CURRENT_FILE)).unwrap(),
@@ -421,6 +450,15 @@ mod tests {
             .filter(|entry| entry.file_name().to_string_lossy().ends_with(".tmp"))
             .collect();
         assert!(leftovers.is_empty(), "{leftovers:?}");
+        assert_eq!(installed_version_at(&directory).as_deref(), Some("0.6.12"));
+        fs::write(&good, "ni\t你\t123\n").unwrap();
+        assert!(install_package_at(&directory, &good, "0.6.13", sha).is_err());
+        let current = directory.join(CURRENT_FILE);
+        assert_eq!(fs::read_to_string(&current).unwrap(), text);
+        fs::write(&current, "hao\t好\t123\n").unwrap();
+        assert!(installed_version_at(&directory).is_none());
+        fs::remove_file(current).unwrap();
+        assert!(installed_version_at(&directory).is_none());
         fs::remove_dir_all(&directory).unwrap();
     }
 }

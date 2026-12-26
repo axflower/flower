@@ -44,13 +44,16 @@ def crate_version() -> str:
 
 def plain_version(value: str) -> bool:
     """只接受 X.Y.Z，与设置程序解析发布 tag 的规则一致。"""
-    return re.fullmatch(r"(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)", value) is not None
+    parts = value.split(".")
+    return len(parts) == 3 and all(
+        re.fullmatch(r"0|[1-9][0-9]{0,9}", part) and int(part) <= 0xFFFFFFFF
+        for part in parts
+    )
 
 
 def valid_reading(reading: str) -> bool:
     """读音必须是小写 ASCII 音节，用英文单引号分音（与引擎解析一致）。"""
-    parts = reading.split("'")
-    return all(part and part.isascii() and part.islower() for part in parts)
+    return len(reading) <= 256 and re.fullmatch(r"[a-z]+(?:'[a-z]+)*", reading) is not None
 
 
 def read_rows(path: Path) -> list[str]:
@@ -60,7 +63,7 @@ def read_rows(path: Path) -> list[str]:
     except UnicodeDecodeError as error:
         raise PackagingError(f"{path.name} 不是有效的 UTF-8 文本：{error}") from error
     rows: list[str] = []
-    for number, line in enumerate(raw.splitlines(), start=1):
+    for number, line in enumerate(raw.split("\n"), start=1):
         if not line.strip() or line.lstrip().startswith("#"):
             continue
         fields = line.split("\t")
@@ -71,11 +74,12 @@ def read_rows(path: Path) -> list[str]:
             raise PackagingError(
                 f"{path.name}:{number} 读音必须是小写拼音，用英文单引号分音。"
             )
-        if not text or any(ord(character) < 32 or ord(character) == 127 for character in text):
+        if not text or re.search(r"[\x00-\x1f\x7f-\x9f]", text):
             raise PackagingError(f"{path.name}:{number} 文本为空或含控制字符。")
         if not weight.isascii() or not weight.isdigit():
             raise PackagingError(f"{path.name}:{number} 权重必须是正整数。")
-        value = int(weight)
+        significant = weight.lstrip("0")
+        value = int(significant) if 1 <= len(significant) <= 10 else 0
         if not 0 < value <= MAX_WEIGHT:
             raise PackagingError(f"{path.name}:{number} 权重必须大于 0 且不超过 {MAX_WEIGHT}。")
         rows.append(f"{reading}\t{text}\t{value}")
