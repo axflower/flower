@@ -66,6 +66,65 @@ fn complete_requests_commit_the_ordinary_reading_and_keep_manual_preferences() {
 }
 
 #[test]
+fn activities_keep_the_same_meaning_across_split_and_fused_readings() {
+    use flower::engine::CandidatePreference::{Hide, Pin};
+    use flower::user_dictionary::PreferredWord;
+    let lexicon = flower::engine::Lexicon::builtin().unwrap();
+    let mut data = UserDictionary::default();
+    let compose = |raw: &str, data: &UserDictionary| {
+        let mut s = PinyinSession::from_lexicon(lexicon.clone(), 7).unwrap();
+        s.set_ranking_snapshot(Arc::new(data.ranking_snapshot()));
+        for c in raw.chars() {
+            s.process_key(KeyEvent::plain(Key::Char(c))).unwrap();
+        }
+        s
+    };
+    for (raw, expected) in [
+        ("xueshengzhengzaishangke", "学生正在上课"),
+        ("laoshizhengzaixiuxi", "老师正在休息"),
+        ("xueshengzaishangke", "学生在上课"),
+        ("tongshimingtianqugongsi", "同事明天去公司"),
+        ("tongshimingtianqubeijing", "同事明天去北京"),
+        ("tongshijintianqingjia", "同事今天请假"),
+        ("tongshijinwanjiaban", "同事今晚加班"),
+        ("tongshizhengzaikaihui", "同事正在开会"),
+        ("tongshi", "同时"),
+        ("tongshichuli", "同时处理"),
+        ("tongshicanjia", "同时参加"),
+        ("qingkuangshangke", "情况尚可"),
+        ("kaishishangke", "开始上课"),
+    ] {
+        let mut s = compose(raw, &data);
+        let first = &s.candidates()[0];
+        assert_eq!(first.text, expected, "{raw}");
+        assert_eq!(first.comment.replace('\'', ""), raw);
+        assert!(!first.is_spelling() && !first.is_completion() && !first.is_ai());
+        assert_eq!(
+            s.select_candidate(0).unwrap().commit.as_deref(),
+            Some(expected)
+        );
+        assert_eq!(
+            s.pending_learning()
+                .iter()
+                .map(|event| event.text.as_str())
+                .collect::<String>(),
+            expected
+        );
+    }
+    data.preferences.push(PreferredWord {
+        pinyin: "tong'shi'zheng'zai'shang'ke".into(),
+        text: "同时正在上课".into(),
+        preference: Pin,
+    });
+    let raw = "tongshizhengzaishangke";
+    assert_eq!(compose(raw, &data).candidates()[0].text, "同时正在上课");
+    data.preferences[0].preference = Hide;
+    let s = compose(raw, &data);
+    assert_eq!(s.candidates()[0].text, "同事正在上课");
+    assert!(!s.candidates().iter().any(|c| c.text == "同时正在上课"));
+}
+
+#[test]
 fn verified_context_disambiguates_existing_words_and_stops_at_punctuation() {
     let lexicon = flower::engine::Lexicon::builtin().unwrap();
     let snapshot = Arc::new(UserDictionary::default().ranking_snapshot());

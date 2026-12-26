@@ -573,6 +573,67 @@ fn payment_context(prefix: &str) -> bool {
         .any(|w| subject.ends_with(w))
 }
 
+/// Person nouns shared by ordinary ranking and the optional spelling
+/// proposal. These words alone do not establish a phrase boundary.
+pub(super) fn person_subject(text: &str) -> bool {
+    matches!(
+        text,
+        "我们"
+            | "你们"
+            | "他们"
+            | "她们"
+            | "大家"
+            | "朋友"
+            | "老师"
+            | "学生"
+            | "同学"
+            | "同事"
+            | "孩子"
+            | "家人"
+            | "爸爸"
+            | "妈妈"
+            | "医生"
+            | "客户"
+            | "经理"
+            | "队友"
+            | "教练"
+            | "客人"
+    )
+}
+
+fn activity(text: &str) -> bool {
+    matches!(
+        text,
+        "上课"
+            | "休息"
+            | "请假"
+            | "开会"
+            | "加班"
+            | "出差"
+            | "考试"
+            | "学习"
+            | "上班"
+            | "下班"
+            | "工作"
+            | "吃饭"
+            | "睡觉"
+            | "见面"
+            | "运动"
+    )
+}
+
+fn timed_activity(text: &str) -> bool {
+    if let Some(word) = text.strip_prefix('在') {
+        return activity(word);
+    }
+    // All temporal markers in this rule are two Han characters.
+    text.get(.."正在".len()).is_some_and(|time| {
+        let rest = &text[time.len()..];
+        (time == "正在" || time_word(time))
+            && (activity(rest) || matches!(rest, "去" | "来" | "回"))
+    })
+}
+
 fn time_word(text: &str) -> bool {
     matches!(
         text,
@@ -644,6 +705,31 @@ fn phrase_link_bonus(prefix: &str, text: &str) -> i64 {
     // learning events can split 去 | 西安. Accept either precise boundary.
     let destination = || prefix.strip_prefix('去').is_some_and(is_city);
     match text {
+        // Keep the same boundary evidence across 学生 | 正在上课 and
+        // 学生 | 正在 | 上课. Without the former, the whole activity is
+        // pruned and a split homophone such as 正在 | 尚可 survives.
+        _ if matches!(text.len(), 9 | 12) && timed_activity(text) && person_subject(prefix) => 896,
+        _ if prefix == "同事" && (time_word(text) || text == "正在") => 704,
+        _ if matches!(last, '天' | '晚' | '末' | '在')
+            && activity(text)
+            && (time_word(prefix)
+                || subject_time(prefix)
+                || prefix.ends_with("正在")
+                || prefix.strip_suffix('在').is_some_and(person_subject)) =>
+        {
+            768
+        }
+        "尚可" if follows(&["情况", "成绩", "质量", "表现", "效果", "状态", "水平"]) => {
+            896
+        }
+        "上课" if follows(&["开始", "一起", "准备", "继续"]) => 896,
+        "吗" if prefix.ends_with("上课") => 896,
+        "参加" | "使用" | "进行" | "出发" | "打开" | "上线" | "处理" | "支持" | "需要" | "发生"
+        | "发布" | "开始" | "进入" | "工作" | "上课"
+            if prefix == "同时" =>
+        {
+            640
+        }
         // Sequence adverbs and time expressions followed by an action can
         // straddle different dictionary edges (去 / 去吃饭 / 去吃饭吧).
         "下班" | "听我" | "喝点" | "喝点水" | "喝" | "听" | "做" | "见面" | "说吧" | "吃点饭"
@@ -931,6 +1017,34 @@ pub fn promote_order(orders: &mut Vec<RankingOrder>, event: &PromotionEvent) -> 
 #[cfg(test)]
 mod dialogue_tests {
     use super::*;
+
+    #[test]
+    fn temporal_activities_need_a_matching_person_or_action() {
+        for (left, right) in [
+            ("学生", "正在上课"),
+            ("学生在", "上课"),
+            ("正在", "上课"),
+            ("同事", "明天去"),
+            ("同事", "明天"),
+            ("我今天", "请假"),
+            ("情况", "尚可"),
+            ("同时", "处理"),
+        ] {
+            assert!(phrase_rule(left, right), "{left} | {right}");
+        }
+        for (left, right) in [
+            ("效果", "正在上课"),
+            ("学校", "今天去"),
+            ("同时", "明天去"),
+            ("正在", "尚可"),
+            ("同事", "明天甲板"),
+            ("朋友", "在甲板"),
+            ("同事", "明天。去"),
+            ("成绩。", "尚可"),
+        ] {
+            assert!(!phrase_rule(left, right), "{left} | {right}");
+        }
+    }
 
     #[test]
     fn spelling_context_uses_the_actual_time_or_measure_boundary() {

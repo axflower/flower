@@ -823,31 +823,9 @@ impl Lexicon {
             }
             for left in (start + 4)..=10.min(raw.len() - 8) {
                 let Some(subject) = lookup(&raw[start..left]).and_then(|rows| {
-                    rows.into_iter().take(6).find(|e| {
-                        matches!(
-                            e.text,
-                            "我们"
-                                | "你们"
-                                | "他们"
-                                | "她们"
-                                | "大家"
-                                | "朋友"
-                                | "老师"
-                                | "学生"
-                                | "同学"
-                                | "同事"
-                                | "孩子"
-                                | "家人"
-                                | "爸爸"
-                                | "妈妈"
-                                | "医生"
-                                | "客户"
-                                | "经理"
-                                | "队友"
-                                | "教练"
-                                | "客人"
-                        )
-                    })
+                    rows.into_iter()
+                        .take(6)
+                        .find(|e| super::ranking::person_subject(e.text))
                 }) else {
                     continue;
                 };
