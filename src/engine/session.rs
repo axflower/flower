@@ -1554,7 +1554,8 @@ impl PinyinSession {
         // A close second full reading is more useful than a third single.
         // Corrections retain their predictable position immediately after #1.
         let mut alternative = false;
-        if self.ranking_snapshot.is_some() && self.page_size >= 3 && order.len() < self.page_size {
+        let ranked = self.ranking_snapshot.is_some();
+        if self.page_size >= 3 && order.len() < self.page_size && (ranked || self.page_size >= 5) {
             if let Some((&first, others)) = tiers[0].split_first() {
                 let top = &self.choices[first];
                 // On wider pages expose up to three complete readings, leaving
@@ -1566,6 +1567,18 @@ impl PinyinSession {
                     .iter()
                     .filter(|&&i| {
                         let next = &self.choices[i];
+                        // Without a ranking snapshot, reserve an extra slot
+                        // only for dictionary homophones typed in full. A
+                        // composed sentence still gets one slot before the
+                        // ordinary prefixes (its lexical weight is zero).
+                        if !ranked
+                            && (top.weight == 0
+                                || next.weight == 0
+                                || top.abbreviated != 0
+                                || next.abbreviated != 0)
+                        {
+                            return false;
+                        }
                         // A final initial can stand for distinct endings such
                         // as 吗 and 没 even after an identical spoken prefix.
                         let same_stem = wide

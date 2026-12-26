@@ -1661,9 +1661,9 @@ class ExpandedVocabularyTests(unittest.TestCase):
     def test_real_bundle_and_fixed_record(self):
         payload, record = flower_package._vocabulary_bundle(dictionary_root())
         self.assertEqual(set(payload), flower_package.VOCABULARY_FILES)
-        self.assertEqual(record["unique_entries"], 2168715)
-        self.assertEqual(record["default_pinyin_pairs"], 2112695)
-        self.assertEqual(record["existing_pronunciation_entries"], 192647)
+        self.assertEqual(record["unique_entries"], 2168851)
+        self.assertEqual(record["default_pinyin_pairs"], 2112831)
+        self.assertEqual(record["existing_pronunciation_entries"], 192783)
         self.assertFalse(record["automatic_pronunciations_manually_reviewed"])
         for path in payload:
             broken = dict(payload)

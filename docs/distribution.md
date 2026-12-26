@@ -1,8 +1,12 @@
 # Flower Windows x64 分发与使用
 
-Flower 支持 Windows 10/11 x64。当前版本为 0.7.17，提供完整离线 EXE
+Flower 支持 Windows 10/11 x64。当前版本为 0.7.18，提供完整离线 EXE
 测试安装器与 ZIP 包；下文安装示例使用本版本文件名。
 测试包尚未签名，校验哈希不等于验证发布者身份。支持 x64 和 WOW64 下的 x86 宿主，不支持 ARM64 宿主。
+
+## 0.7.18 更新
+
+- 新增在线挂号、家长回执、物业报修、无障碍导航、会议改期、重新配对、材料补正和词库校验等 136 个词，内置词库与独立更新包同步。默认设置下逐词验证全拼，135 个排首位，另一个「补交作业」排在原有的「不交作业」之后，均可从首屏选择。
 
 ## 0.7.17 更新
 
@@ -224,7 +228,7 @@ Flower 支持 Windows 10/11 x64。当前版本为 0.7.17，提供完整离线 EX
 - 数字后的小数点、时间冒号和日期斜杠可在允许读取光标前文时保留英文形式。常见英文单词可直接按回车，网址和邮箱可用 ASCII 分隔符。其他英文内容可开启“回车提交原文”或用 Shift 切换。
 - 用方向键明确选中部分拼音后，若剩余部分有完整普通候选，标点和默认回车会一并完成转换。
 
-以下旧版本小节记录当时的安装限制。更新到 0.7.17 请以上面的升级说明为准。
+以下旧版本小节记录当时的安装限制。更新到 0.7.18 请以上面的升级说明为准。
 
 ## 0.5.28 搜索框、32 位 WPS 和复制粘贴
 
@@ -522,7 +526,7 @@ Flower 支持 Windows 10/11 x64。当前版本为 0.7.17，提供完整离线 EX
 
 1. 校验下载文件旁的 `.sha256`。例如：
    ```powershell
-    Get-FileHash .\flower-0.7.17-windows-x64-setup.exe -Algorithm SHA256
+    Get-FileHash .\flower-0.7.18-windows-x64-setup.exe -Algorithm SHA256
    ```
 2. EXE 安装器请求管理员权限来安装和注册。默认输入法选项由完成页以原始普通用户身份执行。
 3. 在普通用户桌面从开始菜单运行“启动 Flower”，再按 `Win + Space`
@@ -1014,7 +1018,7 @@ python scripts/package.py --ai-assets "<固定完整AI资产目录>" --output-di
 python scripts/installer.py --package "<新ZIP路径>" --output-dir "<新输出目录>"
 ```
 
-公开字词数据来自GitHub上的`flower-dict 0.2.0`，Cargo.lock已固定实际提交`1c575d04f9205a8739e3fc149e7e68bc5f8fac1c`，不在Flower仓库重复维护；来源验收见`docs/dictionary-crate.md`。
+公开字词数据来自GitHub上的`flower-dict 0.2.0`，Cargo.lock已固定实际提交`f4d7c6b4638cf10986cc90d3750f2d77697f1a68`，不在Flower仓库重复维护；来源验收见`docs/dictionary-crate.md`。
 该提交新增项目人工词组表（MIT）和rime-ice来源表（GPL-3.0-only）；组包会把GPL-3.0正文与rime-ice通知随包发出，
 既有扩充词目的`NOASSERTION`状态与"仅本地测试"限制不变。
 组包通过Cargo metadata的直接依赖package ID找到实际manifest目录，支持registry及明确的开发path，

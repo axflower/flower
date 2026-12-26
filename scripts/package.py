@@ -541,7 +541,7 @@ def _license_files_for_package(package: dict) -> list[Path]:
     return sorted(candidates, key=lambda path: (path.name.casefold(), path.name))
 
 
-DICTIONARY_SOURCE = "git+https://github.com/axflower/flower-dict.git?branch=main#fd8ff39720e99dd8ff36f89d14352459d44afe82"
+DICTIONARY_SOURCE = "git+https://github.com/axflower/flower-dict.git?branch=main#f4d7c6b4638cf10986cc90d3750f2d77697f1a68"
 DICTIONARY_NOTICE_SHA256 = "22f5c9cf352cf02cfd573a73ea266aa54bf1c92224168d6135392a75ecaaf5fb"
 DICTIONARY_NOTICE_SIZE = 3116
 DICTIONARY_EXTRA_LICENSES = (
@@ -553,8 +553,8 @@ MAX_TOTAL_PAYLOAD = 1024 * 1024 * 1024
 VOCABULARY_PREFIX = "data/pinyin/vocabulary/"
 VOCABULARY_IDENTITIES = {
     "expanded.tsv": (59317314, "92296efb1ba49aa1f3ae69b41c9a9e344ebebf203096d78fb1100e5fa16742cc"),
-    "catalog.tsv": (31167766, "a85c128bc0b6e9073ed168946a0228ed443ac9e2e6622535dc79a8ce7e147590"),
-    "coverage.json": (3009, "d13c111e06e709f5fd70c3a8ee8e3b4f1ecad024d1b306901f0ef5f2bc1732a0"),
+    "catalog.tsv": (31169899, "7bb9d9ee8fe6f9acc1374954b6a1db4ea633d2825dc7f75f5ea34bc25e5bf840"),
+    "coverage.json": (3009, "c9fbea2c4d15249103866afe642492ad32a62b8ff9481aaf94e4c6419171542d"),
     "unresolved.txt": (225804, "c3b1dfce035f061f4a8d7c93e8c582e31f4d537fbbbbf99d79dc2acc40ff8ac0"),
 }
 VOCABULARY_FILES = frozenset(VOCABULARY_PREFIX + name for name in VOCABULARY_IDENTITIES)
@@ -675,9 +675,9 @@ def _verify_vocabulary_payload(payload: Mapping[str, bytes]) -> dict:
             raise PackagingError(f"扩充词库可信长度或摘要不匹配：{path}")
         files[path] = {"size": size, "sha256": digest}
     return {
-        "files": files, "unique_entries": 2168715, "default_pinyin_pairs": 2112695,
+        "files": files, "unique_entries": 2168851, "default_pinyin_pairs": 2112831,
         "automatic_pronunciations": 1888092, "unresolved_entries": 45313,
-        "non_pinyin_entries": 42663, "existing_pronunciation_entries": 192647,
+        "non_pinyin_entries": 42663, "existing_pronunciation_entries": 192783,
         "automatic_pronunciations_manually_reviewed": False,
         "license_status": "NOASSERTION", "distribution_status": "local-test-only",
     }

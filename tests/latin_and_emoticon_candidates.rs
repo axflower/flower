@@ -21,7 +21,7 @@ fn supplemental_rows_are_in_the_production_index_and_commit() {
     );
     for (tsv, count) in [
         (include_str!("../data/lexicon/mixed.tsv"), 259),
-        (include_str!("../data/lexicon/practical_phrases.tsv"), 120),
+        (include_str!("../data/lexicon/practical_phrases.tsv"), 256),
     ] {
         let mut words = std::collections::HashSet::new();
         for row in flower_dict::entries(tsv) {
@@ -58,9 +58,29 @@ fn supplemental_rows_are_in_the_production_index_and_commit() {
         ("wuzhangaimoshi", "无障碍模式"),
         ("qucanma", "取餐码"),
         ("ditiechengchema", "地铁乘车码"),
+        ("zaixianguahao", "在线挂号"),
+        ("jiazhanghuizhi", "家长回执"),
+        ("wuyebaoxiu", "物业报修"),
+        ("wuzhangaidaohang", "无障碍导航"),
+        ("huiyigaiqi", "会议改期"),
+        ("chongxinpeidui", "重新配对"),
+        ("cailiaobuzheng", "材料补正"),
+        ("cikujiaoyan", "词库校验"),
+        ("bujiaozuoye", "补交作业"),
+        ("bujiaozuoye", "不交作业"),
+        ("zxgh", "在线挂号"),
+        ("jzhz", "家长回执"),
+        ("wuyebx", "物业报修"),
+        ("hygq", "会议改期"),
+        ("chongxpd", "重新配对"),
+        ("clbz", "材料补正"),
+        ("ckjy", "词库校验"),
     ] {
         let mut session = typed(raw);
         let candidates = session.candidates_on_current_page();
+        if raw == "bujiaozuoye" {
+            assert_eq!(candidates[0].text, "不交作业");
+        }
         let index = candidates
             .iter()
             .position(|c| c.text == word && !c.is_completion() && !c.is_spelling() && !c.is_ai())
