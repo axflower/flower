@@ -33,6 +33,151 @@ const CASES: &[(&str, &str, &str)] = &[
     ("semantic", "大家要珍惜宝贵时问", "大家要珍惜宝贵时间"),
 ];
 
+// Separate everyday and office examples, selected before evaluating
+// sentence boundaries. Keep misses visible instead of fitting every phrase.
+const EXTRA_TYPOS: &[(&str, &str)] = &[
+    ("请你仔细检察", "请你仔细检查"),
+    ("明天早点休息巴", "明天早点休息吧"),
+    ("我们已经到打目的地", "我们已经到达目的地"),
+    ("我会准时参家", "我会准时参加"),
+    ("请大家注意安权", "请大家注意安全"),
+    ("祝大家工作顺力", "祝大家工作顺利"),
+    ("请把这件事告诉她门", "请把这件事告诉她们"),
+    ("我们今天一起吃反", "我们今天一起吃饭"),
+    ("我明天去图书管", "我明天去图书馆"),
+    ("今天的会议取笑了", "今天的会议取消了"),
+    ("谢谢你的关新", "谢谢你的关心"),
+    ("我会继续努里", "我会继续努力"),
+    ("请把门关上巴", "请把门关上吧"),
+    ("已经收到你的消习", "已经收到你的消息"),
+    ("我们已经做好准被", "我们已经做好准备"),
+    ("请你尽快回付", "请你尽快回复"),
+    ("明天早上八点集和", "明天早上八点集合"),
+    ("我刚刚给你打了电化", "我刚刚给你打了电话"),
+    ("这个问题有点复砸", "这个问题有点复杂"),
+    ("他认真完成了作页", "他认真完成了作业"),
+    ("这里的空气很清心", "这里的空气很清新"),
+    ("我们需要更多时坚", "我们需要更多时间"),
+    ("请大家排队等侯", "请大家排队等候"),
+    ("老师正在批改试眷", "老师正在批改试卷"),
+];
+const EXTRA_CONTROLS: &[&str] = &[
+    "书包里还有一本",
+    "北京今天下雨了",
+    "请问你是哪里人",
+    "你在那里等我",
+    "好的明天见",
+    "他今天心情很好",
+    "她今天心情很好",
+    "它今天心情很好",
+    "你先看一下",
+    "那个地方很安静",
+    "老师明天会来吗",
+    "好的那我先走了",
+    "我知道这件事",
+    "王老师已经到了",
+    "我们选择在这里见面",
+    "今天是星期三",
+    "一共需要三百元",
+    "订单已经取消了",
+    "周三需要重新排班",
+    "谢谢大家的支持",
+    "你说的是哪一位",
+    "我在这里等你",
+    "这个活动在周五",
+    "你能不能告诉我",
+    "他们选在这里上班",
+    "新的词库已经更新",
+    "我们不是一个班",
+    "你要不要先回来",
+    "这个字读作乐",
+    "输入法里有个词",
+    "欢迎使用花朵输入法",
+    "这个方法非常实用",
+    "请把合同发给我",
+    "我已经准备好了",
+    "会议链接稍后发",
+    "正在帮你处理",
+    "我们约好下次再见",
+    "哪里不用排队",
+    "一天只有二十四小时",
+    "这个方法应该可以",
+    "我叫王晓明",
+    "今晚吃番茄炒蛋",
+    "他说问题不大",
+    "我知道他去了哪里",
+    "她已经通过考试",
+    "请问这个怎么用",
+    "今天讨论的是",
+    "请大家把意见发给",
+    "文件夹里的内容",
+    "麻烦你稍等片刻",
+];
+
+#[test]
+#[ignore = "diagnostic only; requires FLOWER_AI_TEST_BUNDLE; never downloads assets"]
+fn office_and_daily_corrections() {
+    let bundle = std::env::var_os("FLOWER_AI_TEST_BUNDLE").expect("explicit fixed bundle");
+    let mut model = inference::Corrector::load(std::path::Path::new(&bundle)).unwrap();
+    let (mut hit, mut wrong, mut false_positive) = (0, 0, 0);
+    for &(input, gold) in EXTRA_TYPOS {
+        assert_eq!(input.chars().count(), gold.chars().count());
+        assert_ne!(input, gold);
+        let result = model.correct(input).unwrap();
+        println!("extra_error\t{input}\t{gold}\t{result:?}");
+        if let Some(s) = result {
+            if s == gold {
+                hit += 1;
+            } else {
+                wrong += 1;
+            }
+        }
+    }
+    for input in EXTRA_TYPOS
+        .iter()
+        .map(|p| p.1)
+        .chain(EXTRA_CONTROLS.iter().copied())
+    {
+        let result = model.correct(input).unwrap();
+        println!("extra_control\t{input}\t{result:?}");
+        false_positive += usize::from(result.is_some());
+    }
+    println!(
+        "summary errors={} controls={} gold_hit={hit} wrong={wrong} false_positive={false_positive}",
+        EXTRA_TYPOS.len(), EXTRA_TYPOS.len()+EXTRA_CONTROLS.len()
+    );
+}
+
+#[test]
+#[ignore = "requires FLOWER_AI_TEST_BUNDLE; never downloads assets"]
+fn sentence_review_is_local_and_preserves_controls() {
+    use flower::ai::{valid_response, Request};
+    let bundle = std::env::var_os("FLOWER_AI_TEST_BUNDLE").expect("explicit fixed bundle");
+    let mut model = inference::Corrector::load(std::path::Path::new(&bundle)).unwrap();
+    for (input, expected) in [
+        ("我们应该保护环镜", Some("我们应该保护环境")),
+        ("我们今天一起吃反", Some("我们今天一起吃饭")),
+        ("我们已经做好准被", Some("我们已经做好准备")),
+        ("我希忘大家身体建康", Some("我希望大家身体健康")),
+        ("我们今天一起吃饭", None),
+        ("请大家注意安全", None),
+        ("他今天心情很好", None),
+        ("我们应该保护环境", None),
+        ("一共需要三百元", None),
+    ] {
+        let request = Request {
+            text: input.into(),
+            raw: String::new(),
+            reading: String::new(),
+            id: 1,
+        };
+        let response = model.correct_request(&request).unwrap();
+        assert!(valid_response(&request, &response));
+        assert_eq!(response.corrected.as_deref(), expected, "{input}");
+        assert!(response.reading.is_empty());
+    }
+}
+
 #[test]
 #[ignore = "diagnostic only; requires FLOWER_AI_TEST_BUNDLE; never downloads assets"]
 fn fixed_quality_baseline() {

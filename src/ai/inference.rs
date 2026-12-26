@@ -16,6 +16,8 @@ use ort::{
 use std::{collections::HashMap, ops::Range, path::Path, time::Instant};
 
 const VOCAB_SIZE: usize = 21128;
+const MIN_CORRECTION_PROBABILITY: f64 = 0.98;
+const MIN_CORRECTION_MARGIN: f32 = 4.0;
 fn failed(_: impl std::fmt::Display) -> String {
     "AI inference failed".into()
 }
@@ -25,6 +27,7 @@ pub struct Corrector {
     vocab: Vec<String>,
     ids: HashMap<char, i64>,
     spelling: SpellingIndex,
+    full_stop: i64,
 }
 
 impl Corrector {
@@ -41,6 +44,10 @@ impl Corrector {
         {
             return Err("AI vocabulary invalid".into());
         }
+        let full_stop = vocab
+            .iter()
+            .position(|s| s == "。")
+            .ok_or("AI vocabulary invalid")? as i64;
         let ids = vocab
             .iter()
             .enumerate()
@@ -95,6 +102,7 @@ impl Corrector {
             vocab,
             ids,
             spelling: SpellingIndex::builtin().map_err(failed)?,
+            full_stop,
         })
     }
 
@@ -102,15 +110,13 @@ impl Corrector {
         if !eligible_text(text) {
             return Err("AI input ineligible".into());
         }
+        let mut budget = Budget {
+            start: Instant::now(),
+            calls: 1,
+        };
         let ids = self.encode(text).ok_or("AI character unsupported")?;
         let logits = self.raw_logits(&ids)?;
-        filter_logits(
-            text,
-            &ids[1..ids.len() - 1],
-            &self.vocab,
-            &[1, ids.len() as i64, VOCAB_SIZE as i64],
-            &logits,
-        )
+        self.correct_sentence(text, &ids, &logits, &mut budget)
     }
 
     // A legal Han character can be outside the model vocabulary. Do not
@@ -176,13 +182,7 @@ impl Corrector {
         let logits = self.raw_logits(&source)?;
         let mut budget = Budget { start, calls: 1 };
         response.corrected = if eligible_text(&request.text) {
-            filter_logits(
-                &request.text,
-                &source[1..source.len() - 1],
-                &self.vocab,
-                &[1, source.len() as i64, VOCAB_SIZE as i64],
-                &logits,
-            )?
+            self.correct_sentence(&request.text, &source, &logits, &mut budget)?
         } else {
             None
         };
@@ -321,6 +321,80 @@ impl Corrector {
         Ok(response)
     }
 
+    fn correct_sentence(
+        &mut self,
+        text: &str,
+        ids: &[i64],
+        logits: &[f32],
+        budget: &mut Budget,
+    ) -> Result<Option<String>, String> {
+        let len = ids.len() - 2;
+        let SentenceCheck { primary, review } = check_sentence(
+            text,
+            &ids[1..=len],
+            &self.vocab,
+            &[1, ids.len() as i64, VOCAB_SIZE as i64],
+            logits,
+        )?;
+        let Some(pos) = review else {
+            return Ok(primary);
+        };
+
+        // Final characters compete with punctuation in unfinished input.
+        // The period is a local inference hint and never enters the result.
+        let original = ids[pos + 1] as usize;
+        let mut closed = ids.to_vec();
+        closed.insert(closed.len() - 1, self.full_stop);
+        if !budget.available() {
+            return Ok(primary);
+        }
+        budget.calls += 1;
+        let boundary = self.raw_logits(&closed)?;
+        if !budget.in_time() {
+            return Ok(primary);
+        }
+        let (candidate, confidence, margin) = prediction(row(&boundary, pos), original);
+        if candidate == original || confidence < 0.90 || margin < MIN_CORRECTION_MARGIN {
+            return Ok(primary);
+        }
+        let mut chars = self.vocab[candidate].chars();
+        let (Some(next), None) = (chars.next(), chars.next()) else {
+            return Ok(primary);
+        };
+        let mut words: Vec<_> = primary.as_deref().unwrap_or(text).chars().collect();
+        if !safe_boundary_pair(words[pos], next) {
+            return Ok(primary);
+        }
+        let initial = prediction(row(logits, pos), original);
+        if !(initial.0 == candidate
+            && initial.1 >= 0.65
+            && confidence >= MIN_CORRECTION_PROBABILITY)
+        {
+            // A different or weaker prediction needs independent masked
+            // confirmation with the strict correction threshold and margin.
+            if primary.is_some() {
+                return Ok(primary);
+            }
+            let Some(masked) = self.masked(&closed, pos, budget)? else {
+                return Ok(primary);
+            };
+            let (confirmed, probability, gain) = prediction(row(&masked, pos), original);
+            if confirmed != candidate
+                || probability < MIN_CORRECTION_PROBABILITY
+                || gain < MIN_CORRECTION_MARGIN
+            {
+                return Ok(primary);
+            }
+        }
+        words[pos] = next;
+        let result: String = words.into_iter().collect();
+        Ok(if valid_correction(text, &result) {
+            Some(result)
+        } else {
+            primary
+        })
+    }
+
     fn masked(
         &mut self,
         ids: &[i64],
@@ -335,7 +409,7 @@ impl Corrector {
         budget.calls += 1;
         let logits = self.raw_logits(&ids)?;
         // A forward itself is not preemptible; never accept evidence after deadline.
-        Ok((budget.start.elapsed().as_millis() < SPELLING_TIMEOUT_MS as u128).then_some(logits))
+        Ok(budget.in_time().then_some(logits))
     }
 }
 
@@ -361,8 +435,10 @@ struct Budget {
 }
 impl Budget {
     fn available(&self) -> bool {
-        self.calls < SPELLING_MODEL_CALLS
-            && self.start.elapsed().as_millis() < SPELLING_TIMEOUT_MS as u128
+        self.calls < SPELLING_MODEL_CALLS && self.in_time()
+    }
+    fn in_time(&self) -> bool {
+        self.start.elapsed().as_millis() < SPELLING_TIMEOUT_MS as u128
     }
 }
 fn row(logits: &[f32], p: usize) -> &[f32] {
@@ -378,12 +454,38 @@ fn log_probability(row: &[f32], id: usize) -> f64 {
             .sum::<f64>()
             .ln()
 }
+// Called only on validated, finite model output.
+fn prediction(values: &[f32], original: usize) -> (usize, f64, f32) {
+    let best = values
+        .iter()
+        .enumerate()
+        .max_by(|a, b| a.1.total_cmp(b.1))
+        .unwrap()
+        .0;
+    (
+        best,
+        log_probability(values, best).exp(),
+        values[best] - values[original],
+    )
+}
+
+fn safe_boundary_pair(from: char, to: char) -> bool {
+    let preserve = |c| "我你您他她它牠祂咱零〇一二两三四五六七八九十百千万亿".contains(c);
+    ('\u{4e00}'..='\u{9fff}').contains(&to) && !preserve(from) && !preserve(to)
+}
+
 fn window(span: Range<usize>, len: usize) -> Range<usize> {
     let start = span.start.saturating_sub(2);
     start..(span.end + 2).min(len).min(start + 7)
 }
 
-/// Also usable by deterministic fixtures; it does not initialize ORT.
+struct SentenceCheck {
+    primary: Option<String>,
+    review: Option<usize>,
+}
+
+// Keep the initial decision independently testable without running ORT.
+#[cfg(test)]
 pub fn filter_logits(
     text: &str,
     ids: &[i64],
@@ -391,6 +493,16 @@ pub fn filter_logits(
     shape: &[i64],
     logits: &[f32],
 ) -> Result<Option<String>, String> {
+    Ok(check_sentence(text, ids, vocab, shape, logits)?.primary)
+}
+
+fn check_sentence(
+    text: &str,
+    ids: &[i64],
+    vocab: &[String],
+    shape: &[i64],
+    logits: &[f32],
+) -> Result<SentenceCheck, String> {
     let len = text.chars().count();
     if !eligible_text(text)
         || ids.len() != len
@@ -403,6 +515,8 @@ pub fn filter_logits(
         return Err("AI output invalid".into());
     }
     let mut corrected = String::new();
+    let mut near_miss = None;
+    let mut changes = 0;
     for (position, original) in text.chars().enumerate() {
         let row = &logits[(position + 1) * VOCAB_SIZE..(position + 2) * VOCAB_SIZE];
         let (best, &max) = row
@@ -415,7 +529,12 @@ pub fn filter_logits(
             continue;
         }
         let denominator: f64 = row.iter().map(|&v| ((v as f64) - max as f64).exp()).sum();
-        if 1.0 / denominator < 0.98 || max - row[ids[position] as usize] < 4.0 {
+        let probability = 1.0 / denominator;
+        let margin = max - row[ids[position] as usize];
+        if probability < MIN_CORRECTION_PROBABILITY || margin < MIN_CORRECTION_MARGIN {
+            if probability >= 0.90 && margin >= MIN_CORRECTION_MARGIN {
+                near_miss.get_or_insert(position);
+            }
             corrected.push(original);
             continue;
         }
@@ -432,8 +551,23 @@ pub fn filter_logits(
             continue;
         }
         corrected.push(c);
+        changes += 1;
     }
-    Ok(valid_correction(text, &corrected).then_some(corrected))
+    // Recheck only an uncertain ending or one independently suspected
+    // error alongside a single accepted change. Never retry a rejected
+    // multi-edit rewrite, overwrite a valid edit, or exceed the input limit.
+    let review = match changes {
+        _ if len >= flower::ai::MAX_TEXT_CHARS => None,
+        0 if log_probability(row(logits, len - 1), ids[len - 1] as usize).exp() < 0.80 => {
+            Some(len - 1)
+        }
+        1 if len >= 8 => near_miss,
+        _ => None,
+    };
+    Ok(SentenceCheck {
+        primary: valid_correction(text, &corrected).then_some(corrected),
+        review,
+    })
 }
 
 pub fn probe(bundle: &Path, text: &str) -> Result<Option<String>, String> {
@@ -459,6 +593,39 @@ pub fn run_server() -> Result<(), String> {
 #[cfg(test)]
 mod spelling_unit_tests {
     use super::*;
+
+    #[test]
+    fn boundary_review_respects_edit_limits_and_sensitive_tokens() {
+        for c in "他她它你我您一两三十万".chars() {
+            assert!(!safe_boundary_pair(c, '饭'));
+            assert!(!safe_boundary_pair('反', c));
+        }
+        assert!(!safe_boundary_pair('反', '。'));
+        assert!(safe_boundary_pair('反', '饭'));
+        let mut vocab = vec!["甲".to_owned(); VOCAB_SIZE];
+        vocab[202] = "乙".into();
+        for n in [6, 8, 64] {
+            let text = "甲".repeat(n);
+            let ids = vec![201; n];
+            let shape = [1, n as i64 + 2, VOCAB_SIZE as i64];
+            let mut logits = vec![-30.0; (n + 2) * VOCAB_SIZE];
+            for p in 1..=n {
+                logits[p * VOCAB_SIZE + 201] = 0.0;
+            }
+            logits[n * VOCAB_SIZE + 202] = 4.5;
+            logits[n * VOCAB_SIZE + 203] = 0.0;
+            let check =
+                |logits: &[f32]| check_sentence(&text, &ids, &vocab, &shape, logits).unwrap();
+            assert_eq!(check(&logits).review, (n < 64).then_some(n - 1));
+            logits[VOCAB_SIZE + 202] = 12.0;
+            assert_eq!(check(&logits).review, (n == 8).then_some(n - 1));
+            for p in 2..=3 {
+                logits[p * VOCAB_SIZE + 202] = 12.0;
+            }
+            assert_eq!(check(&logits).primary, None);
+            assert_eq!(check(&logits).review, None);
+        }
+    }
 
     #[test]
     fn spelling_evidence_numeric_boundaries() {
