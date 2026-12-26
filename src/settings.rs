@@ -527,6 +527,19 @@ impl SettingsStore {
         };
 
         let mut settings: Settings = serde_json::from_str(&json)?;
+        // Before the symbol panel existed, Ctrl+Shift+H was a valid custom
+        // writing chord. Inspect field presence only for a possible collision.
+        // Explicit conflicts still fail validation and null stays disabled.
+        if settings.symbol_shortcut == Some(DEFAULT_SYMBOL_SHORTCUT)
+            && !settings
+                .writing_shortcuts
+                .allows_symbol(settings.symbol_shortcut)
+            && serde_json::from_str::<serde_json::Value>(&json)?
+                .get("symbol_shortcut")
+                .is_none()
+        {
+            settings.symbol_shortcut = None;
+        }
         if settings.candidate_layout_version == 0 {
             if settings.candidate_page_size == 9 {
                 settings.candidate_page_size = DEFAULT_CANDIDATE_PAGE_SIZE;
@@ -824,6 +837,41 @@ mod tests {
         assert!(!restored.ai_undeclared_scope_compatibility);
         assert_eq!(restored.candidate_page_size, 7);
         assert_eq!(restored.theme, Theme::Dark);
+    }
+
+    #[test]
+    fn legacy_writing_key_wins_only_when_the_symbol_binding_is_absent() {
+        let store = temporary_store();
+        fs::create_dir_all(store.path().parent().unwrap()).unwrap();
+        for action in ["draft", "polish", "expand"] {
+            let mut legacy = serde_json::json!({
+                "theme": "dark",
+                "writing_shortcuts": {"version": 2, (action): {"key": 72, "modifiers": 5}}
+            });
+            let original = legacy.to_string();
+            fs::write(store.path(), &original).unwrap();
+            let loaded = store.load().unwrap();
+            assert_eq!(fs::read_to_string(store.path()).unwrap(), original);
+            assert_eq!(loaded.theme, Theme::Dark);
+            assert_eq!(loaded.symbol_shortcut, None);
+            assert_eq!(
+                serde_json::to_value(loaded.writing_shortcuts).unwrap()[action]["key"],
+                72
+            );
+            store.save(&loaded).unwrap();
+            assert_eq!(store.load().unwrap(), loaded);
+
+            legacy["symbol_shortcut"] = serde_json::json!(DEFAULT_SYMBOL_SHORTCUT);
+            fs::write(store.path(), legacy.to_string()).unwrap();
+            assert!(matches!(
+                store.load(),
+                Err(SettingsError::InvalidWritingShortcuts)
+            ));
+            legacy["symbol_shortcut"] = serde_json::Value::Null;
+            fs::write(store.path(), legacy.to_string()).unwrap();
+            assert_eq!(store.load().unwrap(), loaded);
+        }
+        fs::remove_dir_all(store.path().parent().unwrap()).unwrap();
     }
 
     #[test]
