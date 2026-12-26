@@ -110,6 +110,34 @@ fn builtin_offers_latin_mixed_and_emoticon_rows_in_chinese_mode() {
 }
 
 #[test]
+fn installing_or_reweighting_the_download_keeps_emoticon_metadata() {
+    let builtin = Lexicon::builtin().unwrap();
+    for overlay in [
+        include_str!("../data/lexicon/kaomoji.tsv"),
+        "xixi\t(●'◡'●)\t300\nxixi\t西溪\t350",
+    ] {
+        let lexicon = builtin.with_overlay(overlay).unwrap();
+        let mut session = PinyinSession::from_lexicon(lexicon, 9).unwrap();
+        for c in "xixi".chars() {
+            session.process_key(KeyEvent::plain(Key::Char(c))).unwrap();
+        }
+        let before = page(&session);
+        assert!(is_han_text(&before[0]), "{before:?}");
+        assert!(before.iter().any(|word| word == EMOTICON), "{before:?}");
+        assert_eq!(
+            before.iter().filter(|text| text.starts_with('(')).count(),
+            1
+        );
+        session.set_emoji_candidates(false);
+        for _ in 0..session.page_count() {
+            let after = page(&session);
+            assert!(!after.iter().any(|text| text.starts_with('(')), "{after:?}");
+            session.next_page().unwrap();
+        }
+    }
+}
+
+#[test]
 fn emoticon_switch_drops_only_the_emoticon_table() {
     let mut session = typed("xixi");
     let before = page(&session);

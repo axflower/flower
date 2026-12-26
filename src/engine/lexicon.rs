@@ -908,8 +908,13 @@ impl Lexicon {
                         .find(|e| e.text == addition.text && e.reading == addition.reading)
                 })
             {
-                addition.weight = addition.weight.max(old.weight);
+                // Updates also contain the built-in tables. Reusing an unchanged
+                // entry preserves its flags and avoids copying all three indexes.
+                if addition.weight <= old.weight {
+                    continue;
+                }
                 addition.everyday = old.everyday;
+                addition.emoji = old.emoji;
             }
             result.replace_entry(addition);
         }
