@@ -4,22 +4,49 @@
 use super::{eligible_request, Request, Response};
 use std::path::PathBuf;
 use std::sync::{
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
     Arc, Mutex,
 };
 use std::thread::JoinHandle;
 
 #[derive(Default)]
-struct Mailbox {
-    pending: Option<(u64, Request)>,
+struct Slots {
+    pending: Option<Request>,
     result: Option<Response>,
     generation: u64,
+}
+
+#[derive(Default)]
+struct Mailbox {
+    slots: Mutex<Slots>,
+    // Accessible even while the worker holds the slots. The input thread
+    // must never wait to invalidate a request after a focus or key change.
+    generation: AtomicU64,
+}
+
+impl Mailbox {
+    fn advance(&self) -> u64 {
+        self.generation
+            .fetch_add(1, Ordering::AcqRel)
+            .wrapping_add(1)
+    }
+
+    fn obsolete(&self, generation: u64) -> bool {
+        self.generation.load(Ordering::Acquire) != generation
+    }
+
+    fn discard_stale(&self, slots: &mut Slots) {
+        if self.obsolete(slots.generation) {
+            slots.pending = None;
+            slots.result = None;
+        }
+    }
 }
 
 /// A single latest-only request and result slot. Public polling never waits for
 /// a lock or performs file, pipe, process, or model operations.
 pub struct AiClient {
-    mailbox: Arc<Mutex<Mailbox>>,
+    mailbox: Arc<Mailbox>,
     stop: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
 }
@@ -32,7 +59,7 @@ impl AiClient {
         {
             let helper = platform::helper_path(helper)?;
             let sid = platform::current_identity()?;
-            let mailbox = Arc::new(Mutex::new(Mailbox::default()));
+            let mailbox = Arc::new(Mailbox::default());
             let stop = Arc::new(AtomicBool::new(false));
             let (m, s) = (mailbox.clone(), stop.clone());
             let worker = std::thread::Builder::new()
@@ -59,11 +86,11 @@ impl AiClient {
         {
             return false;
         }
-        let Ok(mut m) = self.mailbox.try_lock() else {
+        let Ok(mut m) = self.mailbox.slots.try_lock() else {
             return false;
         };
-        m.generation = m.generation.wrapping_add(1);
-        m.pending = Some((m.generation, request));
+        m.generation = self.mailbox.advance();
+        m.pending = Some(request);
         m.result = None;
         if let Some(worker) = &self.worker {
             worker.thread().unpark();
@@ -75,7 +102,22 @@ impl AiClient {
         if self.stop.load(Ordering::Acquire) {
             return None;
         }
-        self.mailbox.try_lock().ok()?.result.take()
+        let mut slots = self.mailbox.slots.try_lock().ok()?;
+        self.mailbox.discard_stale(&mut slots);
+        slots.result.take()
+    }
+
+    /// Drop queued or completed work and interrupt this client's outstanding
+    /// pipe operations. A broker already computing a response may finish it,
+    /// but the result cannot be published. Reuse the client on the next input.
+    pub fn cancel(&self) {
+        self.mailbox.advance();
+        if let Ok(mut slots) = self.mailbox.slots.try_lock() {
+            self.mailbox.discard_stale(&mut slots);
+        }
+        if let Some(worker) = &self.worker {
+            worker.thread().unpark();
+        }
     }
 
     /// Stop and join before the host releases its independent DLL lifetime pin.
@@ -86,7 +128,7 @@ impl AiClient {
             worker.thread().unpark();
             let _ = worker.join();
         }
-        if let Ok(mut m) = self.mailbox.lock() {
+        if let Ok(mut m) = self.mailbox.slots.lock() {
             m.pending = None;
             m.result = None;
         }
@@ -105,7 +147,7 @@ mod mailbox_tests {
 
     fn client() -> AiClient {
         AiClient {
-            mailbox: Arc::new(Mutex::new(Mailbox::default())),
+            mailbox: Arc::new(Mailbox::default()),
             stop: Arc::new(AtomicBool::new(false)),
             worker: None,
         }
@@ -123,8 +165,8 @@ mod mailbox_tests {
             }));
         }
         {
-            let m = client.mailbox.lock().unwrap();
-            assert_eq!(m.pending.as_ref().unwrap().1.id, 99);
+            let m = client.mailbox.slots.lock().unwrap();
+            assert_eq!(m.pending.as_ref().unwrap().id, 99);
             assert!(!client.submit(Request {
                 raw: String::new(),
                 reading: String::new(),
@@ -151,16 +193,49 @@ mod mailbox_tests {
     }
 
     #[test]
+    fn cancellation_is_nonblocking_and_discards_unread_results_even_when_busy() {
+        let client = client();
+        let request = |id| Request {
+            raw: String::new(),
+            reading: String::new(),
+            id,
+            text: "今天心情很好".into(),
+        };
+        assert!(client.submit(request(1)));
+        client.cancel();
+        assert!(client.mailbox.slots.lock().unwrap().pending.is_none());
+        assert!(client.submit(request(2)));
+        {
+            let mut slots = client.mailbox.slots.lock().unwrap();
+            slots.pending = None;
+            slots.result = Some(Response {
+                id: 2,
+                reading: String::new(),
+                corrected: None,
+            });
+            client.cancel();
+            assert!(client.mailbox.obsolete(slots.generation));
+            assert!(client.try_result().is_none());
+        }
+        assert!(client.try_result().is_none());
+        assert!(client.mailbox.slots.lock().unwrap().result.is_none());
+        assert!(client.submit(request(3)));
+        let slots = client.mailbox.slots.lock().unwrap();
+        assert!(!client.mailbox.obsolete(slots.generation));
+        assert_eq!(slots.pending.as_ref().unwrap().id, 3);
+    }
+
+    #[test]
     fn result_is_consumed_once_and_new_submission_clears_it() {
         let client = client();
-        client.mailbox.lock().unwrap().result = Some(Response {
+        client.mailbox.slots.lock().unwrap().result = Some(Response {
             reading: String::new(),
             id: 1,
             corrected: None,
         });
         assert_eq!(client.try_result().unwrap().id, 1);
         assert!(client.try_result().is_none());
-        client.mailbox.lock().unwrap().result = Some(Response {
+        client.mailbox.slots.lock().unwrap().result = Some(Response {
             reading: String::new(),
             id: 2,
             corrected: None,
@@ -385,15 +460,40 @@ mod platform {
         }
     }
 
+    trait Cancelled {
+        fn cancelled(&self) -> bool;
+    }
+
+    impl Cancelled for AtomicBool {
+        fn cancelled(&self) -> bool {
+            self.load(Ordering::Acquire)
+        }
+    }
+
+    struct ClientOperation<'a> {
+        stop: &'a AtomicBool,
+        mailbox: &'a Mailbox,
+        generation: u64,
+    }
+
+    impl Cancelled for ClientOperation<'_> {
+        fn cancelled(&self) -> bool {
+            self.stop.cancelled() || self.mailbox.obsolete(self.generation)
+        }
+    }
+
     /// Every operation owns its event and OVERLAPPED until completion, including
     /// cancellation completion. Never return a buffer still borrowed by the OS.
     fn operation(
         pipe: HANDLE,
-        stop: &AtomicBool,
+        stop: &impl Cancelled,
         deadline: Instant,
         begin: impl FnOnce(*mut OVERLAPPED) -> windows::core::Result<()>,
         connecting: bool,
     ) -> Result<u32, String> {
+        if stop.cancelled() || Instant::now() >= deadline {
+            return Err("AI pipe stopped or timed out".into());
+        }
         // SAFETY: event/OVERLAPPED remain live until I/O completes or is drained.
         unsafe {
             let event = Handle::new(
@@ -419,7 +519,7 @@ mod platform {
                     Err(e) if e.code() == ERROR_IO_INCOMPLETE.to_hresult() => {}
                     Err(_) => return Err("AI pipe completion failed".into()),
                 }
-                if stop.load(Ordering::Acquire) || Instant::now() >= deadline {
+                if stop.cancelled() || Instant::now() >= deadline {
                     let _ = CancelIoEx(pipe, Some(&ov));
                     // CancelIoEx only requests cancellation. Drain the local
                     // named-pipe operation before freeing its buffer/OVERLAPPED.
@@ -438,11 +538,11 @@ mod platform {
     fn read_exact(
         pipe: HANDLE,
         mut bytes: &mut [u8],
-        stop: &AtomicBool,
+        stop: &impl Cancelled,
         deadline: Instant,
     ) -> Result<(), String> {
         while !bytes.is_empty() {
-            if stop.load(Ordering::Acquire) || Instant::now() >= deadline {
+            if stop.cancelled() || Instant::now() >= deadline {
                 return Err("AI read expired".into());
             }
             let count = operation(
@@ -463,7 +563,7 @@ mod platform {
 
     fn read_frame<T: DeserializeOwned>(
         pipe: HANDLE,
-        stop: &AtomicBool,
+        stop: &impl Cancelled,
         deadline: Instant,
     ) -> Result<T, String> {
         let mut prefix = [0; 4];
@@ -480,7 +580,7 @@ mod platform {
     fn write_frame(
         pipe: HANDLE,
         value: &impl Serialize,
-        stop: &AtomicBool,
+        stop: &impl Cancelled,
         deadline: Instant,
     ) -> Result<(), String> {
         let body = serde_json::to_vec(value).map_err(|_| "cannot encode AI frame".to_string())?;
@@ -491,7 +591,7 @@ mod platform {
         bytes.extend(body);
         let mut remaining = bytes.as_slice();
         while !remaining.is_empty() {
-            if stop.load(Ordering::Acquire) || Instant::now() >= deadline {
+            if stop.cancelled() || Instant::now() >= deadline {
                 return Err("AI write expired".into());
             }
             let count = operation(
@@ -528,13 +628,13 @@ mod platform {
     fn connect(
         helper: &Path,
         sid: &str,
-        stop: &AtomicBool,
+        stop: &impl Cancelled,
         deadline: Instant,
     ) -> Result<Handle, String> {
         let name = endpoint(helper, sid);
         let mut spawned = false;
         loop {
-            if stop.load(Ordering::Acquire) || Instant::now() >= deadline {
+            if stop.cancelled() || Instant::now() >= deadline {
                 return Err("AI connection expired".into());
             }
             match open(&name) {
@@ -567,12 +667,15 @@ mod platform {
     pub(super) fn worker(
         helper: PathBuf,
         sid: String,
-        mailbox: Arc<Mutex<Mailbox>>,
+        mailbox: Arc<Mailbox>,
         stop: Arc<AtomicBool>,
     ) {
         while !stop.load(Ordering::Acquire) {
-            let next = match mailbox.lock() {
-                Ok(mut m) => m.pending.take(),
+            let next = match mailbox.slots.lock() {
+                Ok(mut m) => {
+                    mailbox.discard_stale(&mut m);
+                    m.pending.take().map(|request| (m.generation, request))
+                }
                 Err(_) => return,
             };
             let Some((generation, request)) = next else {
@@ -580,18 +683,20 @@ mod platform {
                 continue;
             };
             let deadline = Instant::now() + IO_LIMIT;
+            let op = ClientOperation {
+                stop: &stop,
+                mailbox: &mailbox,
+                generation,
+            };
             let response = (|| {
-                let pipe = connect(&helper, &sid, &stop, deadline)?;
-                write_frame(pipe.0, &request, &stop, deadline)?;
-                let response: Response = read_frame(pipe.0, &stop, deadline)?;
+                let pipe = connect(&helper, &sid, &op, deadline)?;
+                write_frame(pipe.0, &request, &op, deadline)?;
+                let response: Response = read_frame(pipe.0, &op, deadline)?;
                 checked_response(&request, response)
             })();
-            if stop.load(Ordering::Acquire) || Instant::now() >= deadline {
-                continue;
-            }
             if let Ok(response) = response {
-                if let Ok(mut m) = mailbox.lock() {
-                    if m.generation == generation {
+                if let Ok(mut m) = mailbox.slots.lock() {
+                    if !op.cancelled() && Instant::now() < deadline {
                         m.result = Some(response);
                     }
                 }
@@ -772,7 +877,7 @@ mod platform {
             });
             receive.recv_timeout(Duration::from_secs(3)).unwrap();
             let mut client = AiClient {
-                mailbox: Arc::new(Mutex::new(Mailbox::default())),
+                mailbox: Arc::new(Mailbox::default()),
                 stop,
                 worker: Some(worker),
             };
@@ -1033,11 +1138,12 @@ mod platform {
             let server_sid = sid.clone();
             let (events, receive) = mpsc::channel();
             let (release, wait_release) = mpsc::channel();
+            let (cancelled, observe_cancel) = mpsc::channel();
             let server = std::thread::spawn(move || {
                 let pipe = bind(&name, &server_sid).unwrap();
                 let stop = AtomicBool::new(false);
                 events.send(0).unwrap();
-                for expected in 1..=3 {
+                for expected in 1..=4 {
                     accept(pipe.0, &stop, Instant::now() + Duration::from_secs(3)).unwrap();
                     let request: Request =
                         read_frame(pipe.0, &stop, Instant::now() + IO_LIMIT).unwrap();
@@ -1046,11 +1152,11 @@ mod platform {
                     if expected == 1 {
                         wait_release.recv_timeout(Duration::from_secs(3)).unwrap();
                     }
+                    // Only reply to the second request. The other three
+                    // connections must close on replacement, cancel and stop.
                     if expected == 2 {
                         // Artificial slow response, not a real model cold start.
                         std::thread::sleep(Duration::from_millis(1200));
-                    }
-                    if expected != 3 {
                         write_frame(
                             pipe.0,
                             &Response {
@@ -1074,10 +1180,13 @@ mod platform {
                     unsafe {
                         DisconnectNamedPipe(pipe.0).unwrap();
                     }
+                    if expected == 3 {
+                        cancelled.send(()).unwrap();
+                    }
                 }
             });
             assert_eq!(receive.recv_timeout(Duration::from_secs(3)).unwrap(), 0);
-            let mailbox = Arc::new(Mutex::new(Mailbox::default()));
+            let mailbox = Arc::new(Mailbox::default());
             let stop = Arc::new(AtomicBool::new(false));
             let (m, s) = (mailbox.clone(), stop.clone());
             let worker = std::thread::spawn(move || worker(helper, sid, m, s));
@@ -1103,7 +1212,16 @@ mod platform {
             let slow_response_start = Instant::now();
             submit(2);
             release.send(()).unwrap();
-            assert_eq!(receive.recv_timeout(Duration::from_secs(3)).unwrap(), 2);
+            assert_eq!(
+                receive
+                    .recv_timeout(Duration::from_secs(2))
+                    .expect("new request was stuck behind the superseded read"),
+                2
+            );
+            println!(
+                "replacement reached pipe after {:?}",
+                slow_response_start.elapsed()
+            );
             let deadline = Instant::now() + Duration::from_secs(3);
             loop {
                 if let Some(result) = client.try_result() {
@@ -1121,6 +1239,15 @@ mod platform {
             // The peer accepts but deliberately withholds this response.
             submit(3);
             assert_eq!(receive.recv_timeout(Duration::from_secs(3)).unwrap(), 3);
+            let start = Instant::now();
+            client.cancel();
+            observe_cancel
+                .recv_timeout(Duration::from_secs(2))
+                .expect("cancel must release peer without another submission");
+            println!("cancel released peer after {:?}", start.elapsed());
+            assert!(client.try_result().is_none());
+            submit(4);
+            assert_eq!(receive.recv_timeout(Duration::from_secs(3)).unwrap(), 4);
             let start = Instant::now();
             client.shutdown();
             assert!(start.elapsed() < Duration::from_secs(2));

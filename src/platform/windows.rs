@@ -2447,6 +2447,7 @@ mod windows_exports {
     trait AiTransport {
         fn submit(&self, request: Request) -> bool;
         fn try_result(&self) -> Option<Response>;
+        fn cancel(&self);
         fn shutdown(&mut self);
     }
 
@@ -2456,6 +2457,9 @@ mod windows_exports {
         }
         fn try_result(&self) -> Option<Response> {
             self.try_result()
+        }
+        fn cancel(&self) {
+            self.cancel();
         }
         fn shutdown(&mut self) {
             self.shutdown();
@@ -2492,15 +2496,23 @@ mod windows_exports {
             }
         }
 
+        fn cancel_pending(&mut self) {
+            // Do not wait for another eligible composition to supersede a
+            // queued request. Escape and focus loss may have no successor.
+            if self.pending.take().is_some_and(|p| p.dispatched.is_some()) {
+                self.transport.cancel();
+            }
+        }
+
         fn input(&mut self) {
             self.last_input = Instant::now();
-            self.pending = None;
+            self.cancel_pending();
             self.attempted = false;
             self.status = AiStatus::Waiting;
         }
 
         fn invalidate(&mut self) {
-            self.pending = None;
+            self.cancel_pending();
             self.attempted = true;
             self.status = AiStatus::Waiting;
         }
@@ -2720,7 +2732,7 @@ mod windows_exports {
                     .as_ref()
                     .is_some_and(|p| p.ticket.id == ticket.id)
                 {
-                    ai.pending = None;
+                    ai.cancel_pending();
                     if ai.status == AiStatus::Checking {
                         ai.status = AiStatus::Waiting;
                     }
@@ -2789,7 +2801,7 @@ mod windows_exports {
                 if ai.pending.as_ref().is_some_and(|pending| {
                     pending.queued.elapsed() > Duration::from_millis(crate::ai::RESULT_TIMEOUT_MS)
                 }) {
-                    ai.pending = None;
+                    ai.cancel_pending();
                     ai.status = AiStatus::EditFailed;
                     return Ok(());
                 }
@@ -2799,7 +2811,7 @@ mod windows_exports {
                     .and_then(|e| e.router.ai_input());
                 let ai = active.ai.as_mut().unwrap();
                 let Some(input) = input else {
-                    ai.pending = None;
+                    ai.cancel_pending();
                     ai.status = AiStatus::Ineligible;
                     return Ok(());
                 };
@@ -2816,7 +2828,7 @@ mod windows_exports {
                         ai.status = AiStatus::Checking;
                     }
                 } else {
-                    ai.pending = None;
+                    ai.cancel_pending();
                     ai.status = AiStatus::Failed;
                 }
                 return Ok(());
@@ -2979,14 +2991,14 @@ mod windows_exports {
                     && pending.queued.elapsed()
                         > Duration::from_millis(crate::ai::RESULT_TIMEOUT_MS)
                 {
-                    ai.pending = None;
+                    ai.cancel_pending();
                     ai.status = AiStatus::EditFailed;
                     return None;
                 }
                 if pending.dispatched.is_some_and(|at| {
                     at.elapsed() > Duration::from_millis(crate::ai::RESULT_TIMEOUT_MS)
                 }) {
-                    ai.pending = None;
+                    ai.cancel_pending();
                     ai.status = AiStatus::Failed;
                     return None;
                 }
@@ -2996,7 +3008,7 @@ mod windows_exports {
                 let response = ai.transport.try_result()?;
                 let pending = ai.pending.as_mut()?;
                 if response.id != pending.ticket.id {
-                    ai.pending = None;
+                    ai.cancel_pending();
                     ai.status = AiStatus::Failed;
                     return None;
                 }
@@ -12355,6 +12367,7 @@ mod windows_exports {
         struct CapturedAi {
             requests: RefCell<Vec<Request>>,
             response: RefCell<Option<Response>>,
+            cancellations: Cell<usize>,
             stopped: Cell<bool>,
         }
 
@@ -12374,6 +12387,12 @@ mod windows_exports {
             }
             fn try_result(&self) -> Option<Response> {
                 self.capture.response.borrow_mut().take()
+            }
+            fn cancel(&self) {
+                self.capture
+                    .cancellations
+                    .set(self.capture.cancellations.get() + 1);
+                self.capture.response.borrow_mut().take();
             }
             fn shutdown(&mut self) {
                 self.capture.stopped.set(true);
@@ -12750,6 +12769,7 @@ mod windows_exports {
                 fn try_result(&self) -> Option<Response> {
                     None
                 }
+                fn cancel(&self) {}
                 fn shutdown(&mut self) {
                     self.0.store(true, AtomicOrdering::Release);
                 }
@@ -13796,6 +13816,9 @@ mod windows_exports {
                     self.responses.borrow_mut().push(response.clone());
                     Some(response)
                 }
+                fn cancel(&self) {
+                    self.client.cancel();
+                }
                 fn shutdown(&mut self) {
                     self.client.shutdown();
                 }
@@ -13866,28 +13889,24 @@ mod windows_exports {
                     continue;
                 }
                 for (raw, source, expected) in [
+                    // The TSF fixture uses spoken ranking. A repair at the
+                    // beginning must preserve an unrelated 那 later on.
                     (
                         "xuanzaizainalishangban",
-                        "选在在哪里上班",
-                        Some("现在在哪里上班"),
+                        "悬在在那里上班",
+                        Some("现在在那里上班"),
                     ),
                     (
                         "xainzaizainalishangban",
-                        "喜爱内在在哪里上班",
-                        Some("现在在哪里上班"),
+                        "喜爱内在在那里上班",
+                        Some("现在在那里上班"),
                     ),
-                    (
-                        "xiaanzaizainalishangban",
-                        "下岸在在哪里上班",
-                        Some("现在在哪里上班"),
-                    ),
-                    (
-                        "xinzaizainalishangban",
-                        "新在在哪里上班",
-                        Some("现在在哪里上班"),
-                    ),
+                    // Changing 再/栽 as well is outside the spelling edit.
+                    // Require the local spelling fallback to remain selectable.
+                    ("xiaanzaizainalishangban", "下岸再在那里上班", None),
+                    ("xinzaizainalishangban", "新栽在哪里上班", None),
                     ("xianzaizainalishangban", "现在在哪里上班", None),
-                    ("womenxuanzainalijianmian", "我们选在哪里见面", None),
+                    ("womenxuanzainalijianmian", "我们悬在那里见面", None),
                 ] {
                     if overlap
                         && ![
@@ -14041,6 +14060,10 @@ mod windows_exports {
                         );
                         if overlap {
                             assert_eq!(request.id, 2, "final request must replace prefix id=1");
+                            assert!(
+                                responses.borrow().iter().all(|r| r.id == request.id),
+                                "a cancelled prefix must never reach the input thread"
+                            );
                         }
                     } else {
                         assert_eq!(requests.borrow().len(), 1);
@@ -14079,6 +14102,19 @@ mod windows_exports {
                         send_key(&sink, &host.context, b'2');
                         assert_eq!(read_document(&host, None), text);
                         println!("digit2_commit={text}");
+                    } else if matches!(raw, "xiaanzaizainalishangban" | "xinzaizainalishangban") {
+                        let second = shared.borrow().as_ref().unwrap().contexts
+                            [&context_key(&host.context)]
+                            .popup_model
+                            .snapshot()
+                            .unwrap()
+                            .candidates[1]
+                            .clone();
+                        assert!(second.is_spelling());
+                        assert_eq!(second.text, "现在在哪里上班");
+                        send_key(&sink, &host.context, b'2');
+                        assert_eq!(read_document(&host, None), "现在在哪里上班");
+                        println!("digit2_local_commit=现在在哪里上班");
                     } else {
                         send_key(&sink, &host.context, 0x1B);
                         assert_eq!(read_document(&host, None), "");
@@ -14220,6 +14256,11 @@ mod windows_exports {
                                 .map_or(true, |s| s.candidates.iter().all(|c| c.text != "今天心情"))
                         }),
                     "stale case {case}"
+                );
+                assert_eq!(
+                    capture.cancellations.get(),
+                    1,
+                    "stale case {case} must invalidate the transport"
                 );
                 // A duplicate response cannot publish after the rejected result.
                 captured_reply(&capture);
