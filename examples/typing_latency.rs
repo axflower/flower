@@ -1,4 +1,5 @@
-//! Local engine timings using a blank profile. On Windows add --popup to include
+//! Local engine timings using a blank profile or --history=N synthetic word
+//! and context records. No user data is loaded. On Windows add --popup to include
 //! the first WM_PAINT of this process's own non-activating candidate window.
 use flower::user_dictionary::UserDictionary;
 use flower::{EngineRouter, Key, KeyEvent, Lexicon};
@@ -31,7 +32,33 @@ fn main() {
         )
     });
     let lexicon = Lexicon::builtin().unwrap();
-    let ranks = Arc::new(UserDictionary::default().ranking_snapshot());
+    let history = std::env::args()
+        .find_map(|arg| arg.strip_prefix("--history=").map(str::to_owned))
+        .map(|value| value.parse::<usize>().expect("expected --history=0..8192"))
+        .unwrap_or(0);
+    assert!(history <= 8192, "expected --history=0..8192");
+    let mut snapshot = UserDictionary::default().ranking_snapshot();
+    // Exercise both hits and misses across the small-history scan threshold.
+    // All test words are synthetic except the two deliberately matched pairs.
+    for i in 0..history {
+        let (prefix, reading, word) = match i {
+            0 => ("今天", "wan'shang", "晚上".to_owned()),
+            1 => ("去", "bei'jing", "北京".to_owned()),
+            _ => (
+                "项目",
+                "ci",
+                char::from_u32(0x4e00 + i as u32).unwrap().to_string(),
+            ),
+        };
+        snapshot
+            .words
+            .insert((reading.to_owned(), word.clone()), (2, 1));
+        snapshot
+            .links
+            .insert((prefix.to_owned(), reading.to_owned(), word), (2, 1));
+    }
+    snapshot.sequence = u64::from(history > 0);
+    let ranks = Arc::new(snapshot);
     for (kind, raw) in [
         ("sentence", "jintianwanshangyoukongma"),
         ("mixed", "wojintianxbhuijia"),

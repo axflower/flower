@@ -1,7 +1,56 @@
 //! Pure ordering operations shared by activation memory and the local store.
 use super::{PromotionEvent, RankingCandidate, RankingOrder};
 use serde::{Deserialize, Serialize};
+use std::borrow::Borrow;
 use std::collections::{HashMap, HashSet};
+use std::hash::{Hash, Hasher};
+
+// String tuples cannot borrow an equivalent tuple of &str directly.
+// A shared view lets speculative lookups use slices without allocating.
+// Hash exactly the same two- or three-element tuple as the stored key.
+trait HistoryKey {
+    fn fields(&self) -> (Option<&str>, &str, &str);
+}
+
+impl<S: AsRef<str>> HistoryKey for (S, S) {
+    fn fields(&self) -> (Option<&str>, &str, &str) {
+        (None, self.0.as_ref(), self.1.as_ref())
+    }
+}
+
+impl<S: AsRef<str>> HistoryKey for (S, S, S) {
+    fn fields(&self) -> (Option<&str>, &str, &str) {
+        (Some(self.0.as_ref()), self.1.as_ref(), self.2.as_ref())
+    }
+}
+
+impl Hash for dyn HistoryKey + '_ {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        match self.fields() {
+            (None, reading, text) => (reading, text).hash(state),
+            (Some(left), reading, text) => (left, reading, text).hash(state),
+        }
+    }
+}
+
+impl PartialEq for dyn HistoryKey + '_ {
+    fn eq(&self, other: &Self) -> bool {
+        self.fields() == other.fields()
+    }
+}
+impl Eq for dyn HistoryKey + '_ {}
+
+impl<'a> Borrow<dyn HistoryKey + 'a> for (String, String) {
+    fn borrow(&self) -> &(dyn HistoryKey + 'a) {
+        self
+    }
+}
+
+impl<'a> Borrow<dyn HistoryKey + 'a> for (String, String, String) {
+    fn borrow(&self) -> &(dyn HistoryKey + 'a) {
+        self
+    }
+}
 
 /// Personal word identity is canonical reading plus unprojected dictionary text.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -60,7 +109,7 @@ impl RankingSnapshot {
             return 0;
         }
         self.words
-            .get(&(pinyin.to_owned(), text.to_owned()))
+            .get(&(pinyin, text) as &dyn HistoryKey)
             .map_or(0, |&(count, last)| {
                 let (preference, competing, latest_count) = self.recent_choices.get(pinyin).map_or(
                     (0, 0, count),
@@ -92,7 +141,7 @@ impl RankingSnapshot {
     /// `word_bonus` this is evidence, not a decaying score.
     pub fn learned_count(&self, pinyin: &str, text: &str) -> u32 {
         self.words
-            .get(&(pinyin.to_owned(), text.to_owned()))
+            .get(&(pinyin, text) as &dyn HistoryKey)
             .map_or(0, |&(count, _)| count)
     }
 
@@ -103,7 +152,7 @@ impl RankingSnapshot {
         for word in recent.iter().filter(|word| word.sequence != 0) {
             let count = self
                 .words
-                .get(&(word.pinyin.clone(), word.text.clone()))
+                .get(&(&word.pinyin, &word.text) as &dyn HistoryKey)
                 .map_or(1, |v| v.0);
             let choice = self
                 .recent_choices
@@ -125,6 +174,9 @@ impl RankingSnapshot {
             return local;
         }
         let prefix = han_suffix(prefix);
+        if prefix.is_empty() {
+            return local;
+        }
         // Confirmed words may follow an arbitrary verified host prefix. Match
         // a saved word suffix there without persisting longer host passages.
         // Small histories are common on first use. A bounded scan avoids
@@ -145,11 +197,7 @@ impl RankingSnapshot {
                 .char_indices()
                 .filter_map(|(offset, _)| {
                     self.links
-                        .get(&(
-                            prefix[offset..].to_owned(),
-                            pinyin.to_owned(),
-                            text.to_owned(),
-                        ))
+                        .get(&(&prefix[offset..], pinyin, text) as &dyn HistoryKey)
                         .map(|&(count, last)| {
                             count_bonus(count, 48) + recency(self.sequence, last, 96)
                         })
@@ -626,6 +674,61 @@ pub fn promote_order(orders: &mut Vec<RankingOrder>, event: &PromotionEvent) -> 
 #[cfg(test)]
 mod dialogue_tests {
     use super::*;
+
+    #[test]
+    fn borrowed_history_matches_owned_keys_and_small_suffix_scans() {
+        let mut small = RankingSnapshot {
+            sequence: 19,
+            ..Default::default()
+        };
+        for (reading, word, count) in [
+            ("hui'yi", "会议", 2),
+            ("hui'yi", "回忆", 7),
+            ("yi", "𠮷", 4),
+        ] {
+            small
+                .words
+                .insert((reading.to_owned(), word.to_owned()), (count, 8));
+            assert_eq!(small.learned_count(reading, word), count);
+            assert!(small.word_bonus(reading, word) > 0);
+        }
+        assert_eq!(small.learned_count("huiyi", "会议"), 0);
+        assert_eq!(small.word_bonus("yi", "会议"), 0);
+        for (left, count) in [("天", 1), ("今天", 3), ("𠮷今天", 7), ("在𠮷今天", 15)] {
+            small
+                .links
+                .insert((left.into(), "hui'yi".into(), "会议".into()), (count, 18));
+        }
+        let mut large = small.clone();
+        for i in 0..40 {
+            large
+                .links
+                .insert((format!("无关{i}"), "hui'yi".into(), "会议".into()), (1, 9));
+        }
+        for prefix in [
+            "",
+            "天",
+            "今天",
+            "在𠮷今天",
+            "就在𠮷今天",
+            "今天。",
+            "今天x",
+            "今天，天",
+        ] {
+            for (reading, text) in [("hui'yi", "会议"), ("hui'yi", "回忆"), ("huiyi", "会议")]
+            {
+                assert_eq!(
+                    small.link_bonus(prefix, reading, text),
+                    large.link_bonus(prefix, reading, text),
+                    "{prefix} {reading} {text}"
+                );
+            }
+        }
+        assert!(
+            large.link_bonus("在𠮷今天", "hui'yi", "会议")
+                > large.link_bonus("天", "hui'yi", "会议")
+        );
+    }
 
     #[test]
     fn recent_choice_is_bounded_decays_and_is_independent_per_reading() {
