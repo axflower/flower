@@ -92,7 +92,11 @@ sudo make install-ibus
 将 `enter_literal` 设为 true 可用 Enter 提交原始输入，将 `arrows_edit` 设为 true
 可用左右键编辑拼音，将 `emoji_candidates` 设为 false 可关闭颜文字候选。
 
-默认每页 7 项。Linux 上页大小最多为 9 项，保证每项都有数字键；超过 9 的有效
+IBus 会话使用与 Windows 新用户相同的内置词频和整句排序，也支持简拼和离线拼写纠错。
+例如输入 `womenxuanzainalijianmian` 可用空格提交“我们选在哪里见面”。
+这些排序规则在本地运行，IBus 适配器不读写个人学习记录，也不启动 AI 服务。
+
+默认每页 7 项。Linux 上页大小最多为 9 项，保证每项都有数字键，超过 9 的有效
 值按 9 项处理，配置不存在或无效时使用默认值。设置在引擎实例创建时读取；
 修改后可重启 IBus 以确保生效。主题由 IBus 面板或桌面控制，`theme` 字段不
 影响 Linux 界面；`flower-settings` 图形程序仍仅支持 Windows。

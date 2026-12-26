@@ -206,6 +206,38 @@ fn ibus_leaves_idle_separators_in_the_host() {
 }
 
 #[test]
+fn ibus_ranks_offline_words_and_commits_the_displayed_choice() {
+    for size in [2, 7] {
+        let mut router = ibus_input::new_router(&flower::Settings {
+            candidate_page_size: size,
+            ..Default::default()
+        })
+        .unwrap();
+        for (raw, expected) in [
+            ("womenxuanzainalijianmian", "我们选在哪里见面"),
+            ("xexie", "谢谢"),
+            ("wzadh", "无障碍导航"),
+        ] {
+            let mut last = None;
+            for c in raw.chars() {
+                last = ibus_input::process_key(&mut router, c.into(), 0);
+            }
+            let view = ibus_input::LookupView::new(&router, &last.unwrap()).unwrap();
+            assert_eq!(view.cursor, 0);
+            assert_eq!(view.page_size as usize, size);
+            assert_eq!(
+                view.candidates[0].to_str().unwrap(),
+                expected,
+                "{raw}/{size}"
+            );
+            let committed = ibus_input::process_key(&mut router, 0x20, 0).unwrap();
+            assert_eq!(committed.commit.as_deref(), Some(expected), "{raw}/{size}");
+            assert!(!router.is_composing());
+        }
+    }
+}
+
+#[test]
 fn ibus_applies_input_preferences_on_session_creation() {
     let mut router = ibus_input::new_router(&flower::Settings {
         candidate_page_size: 10,

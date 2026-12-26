@@ -176,6 +176,23 @@ int main(void)
     g_assert_cmpstr(state.commit, ==, state.page_two[1]);
     g_assert_cmpuint(state.commit_count, ==, 5);
 
+    // Exercise built-in sentence ranking and spelling through the panel's
+    // fixed two-item pages, without a personal dictionary or model service.
+    const char *sentence = "womenxuanzainalijianmian";
+    for (const char *p = sentence; *p; ++p)
+        key(context, (guint)*p, 0, TRUE);
+    g_assert_cmpuint(state.cursor, ==, 0);
+    ibus_panel_service_candidate_clicked(panel, 0, 1, 0);
+    wait_for_value(&state.commit_count, 6);
+    g_assert_cmpstr(state.commit, ==, "我们选在哪里见面");
+
+    for (const char *p = "xexie"; *p; ++p)
+        key(context, (guint)*p, 0, TRUE);
+    key(context, IBUS_KEY_space, 0, TRUE);
+    g_assert_cmpstr(state.commit, ==, "谢谢");
+    g_assert_cmpuint(state.commit_count, ==, 7);
+    g_assert_cmpstr(state.preedit, ==, "");
+
     ibus_input_context_focus_out(context);
     g_free(state.preedit);
     g_free(state.commit);

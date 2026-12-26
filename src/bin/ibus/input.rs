@@ -3,6 +3,12 @@ use std::ffi::CString;
 
 pub(super) fn new_router(settings: &Settings) -> Result<EngineRouter, EngineError> {
     let mut router = EngineRouter::with_page_size(settings.candidate_page_size.min(9))?;
+    // Without a snapshot the decoder uses legacy dictionary order. An
+    // empty snapshot enables the same built-in frequency, spelling and
+    // sentence rules as a fresh TSF session, without loading user history.
+    router.set_ranking_snapshot(std::sync::Arc::new(
+        flower::engine::RankingSnapshot::default(),
+    ));
     router.set_chinese_script(settings.chinese_script);
     router.set_input_options(settings.enter_literal, settings.arrows_edit);
     router.set_emoji_candidates(settings.emoji_candidates);
