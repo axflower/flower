@@ -1026,7 +1026,7 @@ impl PinyinSession {
     ) -> Option<CompositionUpdate> {
         if self.ai_input().as_ref() != Some(expected)
             || !crate::ai::valid_correction(&expected.source, corrected)
-            || self.conflicts_with_preference(corrected, &expected.reading)
+            || self.conflicts_with_preference(corrected, &expected.reading, None)
         {
             return None;
         }
@@ -1039,17 +1039,17 @@ impl PinyinSession {
         corrected: &str,
         reading: &str,
     ) -> Option<CompositionUpdate> {
-        if self.ai_input().as_ref() != Some(expected)
-            || self.conflicts_with_preference(corrected, reading)
-            || crate::ai::spelling_change_span(
-                &expected.raw,
-                &expected.source,
-                &expected.reading,
-                corrected,
-                reading,
-            )
-            .is_none()
-        {
+        if self.ai_input().as_ref() != Some(expected) {
+            return None;
+        }
+        let span = crate::ai::spelling_change_span(
+            &expected.raw,
+            &expected.source,
+            &expected.reading,
+            corrected,
+            reading,
+        )?;
+        if self.conflicts_with_preference(corrected, reading, Some(span)) {
             return None;
         }
         Some(self.insert_ai_candidate(corrected, Some(reading)))
@@ -1057,38 +1057,70 @@ impl PinyinSession {
 
     // A late suggestion must not remove a pinned dictionary identity or
     // promote a suppressed identity. Check both the full and pending spans.
-    fn conflicts_with_preference(&self, corrected: &str, reading: &str) -> bool {
-        let Some(snapshot) = self.ranking_snapshot.as_ref() else {
+    fn conflicts_with_preference(
+        &self,
+        corrected: &str,
+        reading: &str,
+        spelling: Option<(std::ops::Range<usize>, std::ops::Range<usize>)>,
+    ) -> bool {
+        let Some(snapshot) = self
+            .ranking_snapshot
+            .as_ref()
+            .filter(|s| !s.preferences.is_empty())
+        else {
             return false;
         };
-        if snapshot.preferences.is_empty() {
-            return false;
-        }
+        // The model may return either script. Match the exact reading in each
+        // representation, even if a hidden row no longer exists in the list.
         let managed = |text: &str, pronunciation: &str| {
-            snapshot
-                .preferences
-                .get(text)
-                .is_some_and(|p| p.contains_key(pronunciation))
+            let matches = |t: &str| {
+                snapshot
+                    .preferences
+                    .get(t)
+                    .is_some_and(|p| p.contains_key(pronunciation))
+            };
+            matches(text)
+                || matches(&crate::ChineseScript::Simplified.convert(text))
+                || matches(&crate::ChineseScript::Traditional.convert(text))
         };
         if managed(corrected, reading) {
             return true;
         }
         let prefix: String = self.confirmed.iter().map(|s| s.text.as_str()).collect();
-        let Some(tail) = corrected.strip_prefix(&prefix) else {
+        let display = self.chinese_script.convert(corrected);
+        // Detect an actual collision with a managed choice using exactly the
+        // same projection as insert_ai_candidate, including phrase conversion.
+        if self.choices.iter().any(|c| {
+            c.consumed == self.raw.len()
+                && snapshot.preference(&c.candidate).is_some()
+                && Self::candidate_output(self.chinese_script, &prefix, &c.candidate) == display
+        }) {
+            return true;
+        }
+        if prefix.is_empty() {
             return false;
-        };
-        let skipped = prefix.chars().count();
+        }
+        // A sentence suggestion can change a confirmed character. Use the
+        // aligned boundary, not a byte/text prefix match, to check the suffix.
+        let mut boundary = prefix.chars().count();
+        if let Some((old, new)) = spelling {
+            if old.start < boundary && old.end <= boundary {
+                boundary = boundary - old.end + new.end;
+            } else if old.start < boundary
+                && old.len() != new.len()
+                && !corrected.starts_with(&prefix)
+            {
+                // An edit straddling the boundary has no independent suffix.
+                return false;
+            }
+        }
+        let tail: String = corrected.chars().skip(boundary).collect();
         let pending = reading
             .split('\'')
-            .skip(skipped)
+            .skip(boundary)
             .collect::<Vec<_>>()
             .join("'");
-        managed(tail, &pending)
-            || self.choices.iter().any(|c| {
-                c.consumed == self.raw.len()
-                    && c.candidate.text == tail
-                    && snapshot.preference(&c.candidate).is_some()
-            })
+        managed(&tail, &pending)
     }
 
     fn insert_ai_candidate(&mut self, corrected: &str, reading: Option<&str>) -> CompositionUpdate {
@@ -2406,6 +2438,134 @@ mod candidate_contract_tests {
         assert!(s.pending_learning().is_empty());
         assert!(s.pending_promotions().is_empty());
         assert!(s.pending_phrase_learning().is_empty());
+    }
+
+    #[test]
+    fn late_correction_checks_simplified_identity_without_losing_managed_rows() {
+        use super::super::CandidatePreference::*;
+        for (action, source) in [
+            (Pin, "今天头发很好"),
+            (Lower, "今天投发很好"),
+            (Hide, "今天投发很好"),
+        ] {
+            for script in [
+                crate::ChineseScript::Simplified,
+                crate::ChineseScript::Traditional,
+            ] {
+                let reading = "jin'tian'tou'fa'hen'hao";
+                let mut s =
+                    PinyinSession::from_lexicon_tsv(&format!("{reading}\t{source}\t100"), 7)
+                        .unwrap();
+                s.set_chinese_script(script);
+                let mut ranking = crate::engine::RankingSnapshot::default();
+                ranking
+                    .preferences
+                    .entry("今天头发很好".into())
+                    .or_default()
+                    .insert(reading.into(), action);
+                s.set_ranking_snapshot(Arc::new(ranking));
+                type_text(&mut s, "jintiantoufahenhao");
+                let input = s.ai_input().unwrap();
+                let before = s.candidates().to_vec();
+                assert!(
+                    s.apply_ai_candidate(&input, "今天頭发很好").is_none(),
+                    "{action:?}, {script:?}"
+                );
+                assert_eq!(s.candidates(), before);
+                assert_eq!(s.ai_input().as_ref(), Some(&input));
+                assert_eq!(
+                    s.select_candidate(0).unwrap().commit,
+                    Some(script.convert(source))
+                );
+                assert!(!s.pending_learning().is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn late_correction_checks_hidden_suffix_even_after_a_prefix_edit() {
+        for (reading, allowed) in [("xue'xi'yin'yue", false), ("xue'xi'yin'le", true)] {
+            let mut s = PinyinSession::from_lexicon_tsv(
+                "jin'tian'wo'men\t今天我门\t100\nxue'xi'yin'yue\t学习音月\t100",
+                9,
+            )
+            .unwrap();
+            let mut ranking = crate::engine::RankingSnapshot::default();
+            ranking
+                .preferences
+                .entry("学习音乐".into())
+                .or_default()
+                .insert(reading.into(), super::super::CandidatePreference::Hide);
+            s.set_ranking_snapshot(Arc::new(ranking));
+            type_text(&mut s, "jintianwomenxuexiyinyue");
+            select_text(&mut s, "今天我门");
+            let input = s.ai_input().unwrap();
+            assert_eq!(input.source, "今天我门学习音月");
+            assert_eq!(
+                s.apply_ai_candidate(&input, "今天我们学习音乐").is_some(),
+                allowed
+            );
+        }
+    }
+
+    #[test]
+    fn late_correction_checks_repaired_reading_for_traditional_spelling() {
+        for (reading, allowed) in [
+            ("xian'zai'zai'na'li'shang'ban", false),
+            ("xian'zai'zai'nei'li'shang'ban", true),
+        ] {
+            let mut s = PinyinSession::from_lexicon_tsv(
+                "xuan'zai'zai'na'li'shang'ban\t悬在在哪里上班\t100",
+                9,
+            )
+            .unwrap();
+            let mut ranking = crate::engine::RankingSnapshot::default();
+            ranking
+                .preferences
+                .entry("现在在哪里上班".into())
+                .or_default()
+                .insert(reading.into(), super::super::CandidatePreference::Hide);
+            s.set_ranking_snapshot(Arc::new(ranking));
+            type_text(&mut s, "xuanzaizainalishangban");
+            let input = s.ai_input().unwrap();
+            assert_eq!(
+                s.apply_ai_spelling_candidate(
+                    &input,
+                    "現在在哪里上班",
+                    "xian'zai'zai'na'li'shang'ban"
+                )
+                .is_some(),
+                allowed
+            );
+        }
+    }
+
+    #[test]
+    fn late_correction_assigns_insertions_at_the_boundary_to_the_pending_reading() {
+        let mut s =
+            PinyinSession::from_lexicon_tsv("jin'tian\t今天\t100\nle'ma\t了吗\t100", 9).unwrap();
+        let mut ranking = crate::engine::RankingSnapshot::default();
+        ranking
+            .preferences
+            .entry("饿了吗".into())
+            .or_default()
+            .insert("e'le'ma".into(), super::super::CandidatePreference::Hide);
+        s.set_ranking_snapshot(Arc::new(ranking));
+        type_text(&mut s, "jintianlema");
+        select_text(&mut s, "今天");
+        let input = s.ai_input().unwrap();
+        let reading = "jin'tian'e'le'ma";
+        assert!(crate::ai::spelling_change_span(
+            &input.raw,
+            &input.source,
+            &input.reading,
+            "今天饿了吗",
+            reading
+        )
+        .is_some());
+        assert!(s
+            .apply_ai_spelling_candidate(&input, "今天饿了吗", reading)
+            .is_none());
     }
 
     #[test]

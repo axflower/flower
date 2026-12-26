@@ -676,6 +676,11 @@ mod spelling_unit_tests {
             let check =
                 |logits: &[f32]| check_sentence(&text, &ids, &vocab, &shape, logits).unwrap();
             assert_eq!(check(&logits).review, (n < 64).then_some(n - 1));
+            // A review hint is not an accepted correction on its own.
+            assert_eq!(
+                filter_logits(&text, &ids, &vocab, &shape, &logits).unwrap(),
+                None
+            );
             logits[VOCAB_SIZE + 202] = 12.0;
             assert_eq!(check(&logits).review, (n == 8).then_some(n - 1));
             for p in 2..=3 {
