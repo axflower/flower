@@ -4489,6 +4489,59 @@ mod windows_impl {
             )
         }
 
+        /// Keep the real popup above a flat, non-activating background. A live
+        /// desktop behind the cutout can change between the two captures.
+        struct CaptureBackdrop(HWND);
+
+        impl Drop for CaptureBackdrop {
+            fn drop(&mut self) {
+                // SAFETY: created and destroyed on the same test thread.
+                let _ = unsafe { DestroyWindow(self.0) };
+            }
+        }
+
+        fn capture_backdrop(popup: HWND) -> CaptureBackdrop {
+            use windows::Win32::UI::WindowsAndMessaging::{
+                GetWindowRect, HWND_TOPMOST, WINDOW_STYLE,
+            };
+            const SS_GRAYRECT: WINDOW_STYLE = WINDOW_STYLE(5);
+            let mut rect = RECT::default();
+            // SAFETY: the test owns both windows. No input focus or owner
+            // relationship is needed, and hiding the popup leaves the base up.
+            unsafe {
+                GetWindowRect(popup, &mut rect).unwrap();
+                let backdrop = CaptureBackdrop(
+                    CreateWindowExW(
+                        WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                        windows::core::w!("STATIC"),
+                        PCWSTR::null(),
+                        WS_POPUP | SS_GRAYRECT,
+                        rect.left - 12,
+                        rect.top - 12,
+                        rect.right - rect.left + 24,
+                        rect.bottom - rect.top + 24,
+                        HWND::default(),
+                        HMENU::default(),
+                        HINSTANCE::default(),
+                        None,
+                    )
+                    .unwrap(),
+                );
+                SetWindowPos(
+                    backdrop.0,
+                    HWND_TOPMOST,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                )
+                .unwrap();
+                let _ = windows::Win32::Graphics::Gdi::UpdateWindow(backdrop.0);
+                backdrop
+            }
+        }
+
         fn capture_real_popup_case(
             name: &str,
             skin: Skin,
@@ -4508,11 +4561,9 @@ mod windows_impl {
             snapshot.page_count = page_count;
             popup.update_snapshot(&snapshot).unwrap();
             popup.set_appearance(theme, skin).unwrap();
-            // A corner of the desktop that no other window covers keeps the
-            // captured pixels attributable to this popup alone.
             popup.show_at(PopupRect::new(24, 620, 26, 644)).unwrap();
-            // Raise the popup above whatever else this desktop shows and let it
-            // repaint, so the capture below observes our own pixels.
+            let _backdrop = capture_backdrop(popup.hwnd);
+            // Raise the popup over the backdrop and repaint the frame.
             // SAFETY: this is the test's own live popup.
             unsafe {
                 let _ = SetWindowPos(
@@ -4566,16 +4617,18 @@ mod windows_impl {
                 popup.destroy().unwrap();
                 return;
             };
+            // Bound the optional context image to the test backdrop.
             let area = physical_rect(
                 PopupRect::new(
-                    (window.left - 200).max(0),
-                    (window.top - 200).max(0),
-                    window.right + 200,
-                    window.bottom + 200,
+                    (window.left - 8).max(0),
+                    (window.top - 8).max(0),
+                    window.right + 8,
+                    window.bottom + 8,
                 ),
                 scale,
             );
-            let context = capture_screen(area);
+            let context =
+                std::env::var_os("FLOWER_POPUP_TEST_ARTIFACTS").and_then(|_| capture_screen(area));
             popup.hide();
             pump_popup_messages();
             std::thread::sleep(std::time::Duration::from_millis(60));

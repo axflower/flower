@@ -8105,9 +8105,20 @@ mod windows_exports {
                 .save(&shared.borrow().as_ref().unwrap().settings)
                 .unwrap();
             WRITING_CAPTURE_CALLS.with(|c| c.set(0));
+            // Closing a native panel can leave TSF focused on another document.
+            let other = unsafe { host.manager.CreateDocumentMgr() }.unwrap();
+            unsafe { host.manager.SetFocus(&other) }.unwrap();
+            {
+                let _keys = LocalKeyboard::set(Modifiers::CONTROL.with_shift());
+                assert!(
+                    !unsafe { sink.OnTestKeyDown(&host.context, WPARAM(0x31), LPARAM(0)) }
+                        .unwrap()
+                        .as_bool()
+                );
+            }
+            // Each attempt represents a new shortcut in the original editor.
             for digit in [0x31, 0x32] {
-                // The writing window pumped native messages. Supply the actual
-                // chord again for each new, independent shortcut attempt.
+                unsafe { host.manager.SetFocus(&host.document) }.unwrap();
                 let _keys = LocalKeyboard::set(Modifiers::CONTROL.with_shift());
                 assert!(
                     unsafe { sink.OnTestKeyDown(&host.context, WPARAM(digit), LPARAM(0)) }
