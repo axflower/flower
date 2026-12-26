@@ -20,6 +20,7 @@ fn supplemental_rows_are_in_the_production_index_and_commit() {
         include_str!("../data/lexicon/practical_phrases.tsv")
     );
     for (tsv, count) in [
+        (include_str!("../data/lexicon/english.tsv"), 3031),
         (include_str!("../data/lexicon/mixed.tsv"), 259),
         (include_str!("../data/lexicon/practical_phrases.tsv"), 256),
     ] {
@@ -38,6 +39,12 @@ fn supplemental_rows_are_in_the_production_index_and_commit() {
         assert_eq!(words.len(), count);
     }
     for (raw, word) in [
+        ("typescript", "TypeScript"),
+        ("pypi", "PyPI"),
+        ("websocket", "WebSocket"),
+        ("notebooklm", "NotebookLM"),
+        ("powerpoint", "PowerPoint"),
+        ("bluetooth", "Bluetooth"),
         ("sanddayin", "3D打印"),
         ("ergwangluo", "2G网络"),
         ("androidbanben", "Android版本"),
@@ -94,8 +101,17 @@ fn supplemental_rows_are_in_the_production_index_and_commit() {
 }
 
 #[test]
-fn ranked_grade_names_share_the_page_with_chinese_abbreviations() {
-    for (raw, first, grade) in [
+fn ranked_labels_share_the_page_with_chinese_or_existing_aliases() {
+    for (raw, first, label) in [
+        ("cli", "处理", "CLI"),
+        ("guid", "规定", "GUID"),
+        ("gui", "归", "GUI"),
+        ("lan", "蓝", "LAN"),
+        ("fyi", "法医", "FYI"),
+        ("jre", "加热", "JRE"),
+        ("dll", "带来了", "DLL"),
+        ("github", "github", "GitHub"),
+        ("python", "python", "Python"),
         ("bji", "编辑", "B级"),
         ("c'ji", "刺激", "C级"),
         ("dji", "打击", "D级"),
@@ -112,16 +128,53 @@ fn ranked_grade_names_share_the_page_with_chinese_abbreviations() {
             let current = page(&s);
             assert_eq!(current[0], first);
             assert!(
-                size == 1 || current.iter().any(|w| w == grade),
+                size == 1 || current.iter().any(|w| w == label),
                 "{raw}: {current:?}"
             );
-            assert_eq!(s.candidates().iter().filter(|c| c.text == grade).count(), 1);
+            assert_eq!(s.candidates().iter().filter(|c| c.text == label).count(), 1);
         }
-        let index = page(&s).iter().position(|w| w == grade).unwrap();
+        let index = page(&s).iter().position(|w| w == label).unwrap();
         assert_eq!(
             s.select_candidate(index).unwrap().commit.as_deref(),
-            Some(grade)
+            Some(label)
         );
+        assert!(s.pending_learning().is_empty());
+        assert!(s.pending_promotions().is_empty());
+    }
+}
+
+#[test]
+fn short_labels_preserve_pinned_words_and_explicit_selection() {
+    use flower::engine::CandidatePreference::Pin;
+    use flower::user_dictionary::PreferredWord;
+
+    let lexicon = Lexicon::builtin().unwrap();
+    let mut data = UserDictionary::default();
+    data.preferences.push(PreferredWord {
+        pinyin: "cheng'li".into(),
+        text: "成立".into(),
+        preference: Pin,
+    });
+    let mut session = PinyinSession::from_lexicon(lexicon, 5).unwrap();
+    session.set_ranking_snapshot(std::sync::Arc::new(data.ranking_snapshot()));
+    for ch in "cli".chars() {
+        session.process_key(KeyEvent::plain(Key::Char(ch))).unwrap();
+    }
+    assert_eq!(page(&session)[0], "成立");
+    assert!(page(&session).iter().any(|w| w == "CLI"));
+    assert_eq!(
+        session.select_candidate(0).unwrap().commit.as_deref(),
+        Some("成立")
+    );
+    assert_eq!(session.pending_learning()[0].text, "成立");
+
+    for raw in ["gui", "lan", "cli", "guid"] {
+        let mut s = typed(raw);
+        let literal = raw.to_ascii_uppercase();
+        let words = page(&s);
+        assert!(is_han_text(&words[0]), "{raw}: {words:?}");
+        let i = words.iter().position(|w| w == &literal).unwrap();
+        assert_eq!(s.select_candidate(i).unwrap().commit, Some(literal));
         assert!(s.pending_learning().is_empty());
         assert!(s.pending_promotions().is_empty());
     }

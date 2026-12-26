@@ -1361,15 +1361,32 @@ impl PinyinSession {
         } else {
             self.choices = complete;
         }
+        // A low-weight exact label (CLI, GUID) otherwise outranks Chinese
+        // initials. Keep the leading dictionary word ahead of the label,
+        // without searching past better-ranked compositions or changing
+        // any explicit preference.
+        let short_label = self.choices.first().is_some_and(|c| self.is_short_label(c));
+        if short_label
+            && self.choices.get(1).is_some_and(|next| {
+                next.weight > 0
+                    && !next.events.is_empty()
+                    && !self.ranking_snapshot.as_ref().is_some_and(|s| {
+                        s.preference(&self.choices[0].candidate).is_some()
+                            || s.preference(&next.candidate) == Some(Lower)
+                    })
+            })
+        {
+            self.choices.swap(0, 1);
+        }
+        // Classify the pending body before appending prefixes and before
+        // projecting confirmed text. Short labels share the page with their
+        // full alternatives even if they happen to have four letters.
+        let long = !short_label
+            && self
+                .choices
+                .first()
+                .is_some_and(|c| c.candidate.text.chars().count() > 3);
         self.choices.extend(partial);
-        // Classify the pending body, never its display projection (which can
-        // include already confirmed segments). Stable sorting preserves ranking
-        // within each prefix tier.
-        let long = self
-            .choices
-            .iter()
-            .find(|c| c.consumed == self.raw.len())
-            .is_some_and(|c| c.candidate.text.chars().count() > 3);
         self.long_pending_body = long;
         if long {
             self.choices.sort_by_key(|c| {
@@ -1706,6 +1723,19 @@ impl PinyinSession {
         self.candidates = order.iter().map(|&i| self.candidates[i].clone()).collect();
     }
 
+    fn is_short_label(&self, choice: &Choice) -> bool {
+        choice.weight == 1
+            && (3..=4).contains(&self.raw.len())
+            && self.lexicon.uses_spoken_ranking()
+            && choice.candidate.comment == self.raw
+            && choice.candidate.text.eq_ignore_ascii_case(&self.raw)
+            && choice
+                .candidate
+                .text
+                .bytes()
+                .any(|b| b.is_ascii_uppercase())
+    }
+
     // A literal initial in a short label (B级, C盘) receives the same
     // consonant penalty as a missing vowel. Preserve the Chinese default and
     // allow one exact label at the end of an otherwise crowded first page.
@@ -1734,7 +1764,7 @@ impl PinyinSession {
                     .as_bytes()
                     .first()
                     .is_some_and(u8::is_ascii_alphabetic)
-                && c.candidate.text.chars().any(super::is_han)
+                && (c.candidate.text.chars().any(super::is_han) || self.is_short_label(c))
                 && !c.candidate.is_ai()
                 && !c.candidate.is_completion()
                 && !c.candidate.is_spelling()
