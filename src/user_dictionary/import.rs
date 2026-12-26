@@ -43,12 +43,18 @@ pub struct ImportPreview {
     batch: Batch,
     store_path: std::path::PathBuf,
     generation: u64,
+    domain_enabled: Option<bool>,
     report: ImportReport,
 }
 
 impl ImportPreview {
     pub fn report(&self) -> ImportReport {
         self.report
+    }
+
+    /// None for personal entries or a new domain.
+    pub fn existing_domain_enabled(&self) -> Option<bool> {
+        self.domain_enabled
     }
 }
 
@@ -170,6 +176,12 @@ impl DictionaryStore {
             None => UserDictionary::default(),
         };
         let generation = data.generation;
+        let domain_enabled = batch.domain.as_ref().and_then(|name| {
+            data.domains
+                .iter()
+                .find(|d| d.name == *name)
+                .map(|d| d.enabled)
+        });
         let report = batch.merge(&mut data);
         if report.changed() {
             data.generation = generation
@@ -181,6 +193,7 @@ impl DictionaryStore {
             batch,
             store_path: checked_path(self.path())?.to_path_buf(),
             generation,
+            domain_enabled,
             report,
         })
     }

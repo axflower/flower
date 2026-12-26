@@ -291,6 +291,8 @@ fn category_controls(c: SettingsControls) -> [Vec<HWND>; 5] {
             c.update_lexicon,
             c.domain_combo,
             c.domain_enabled,
+            c.import_domain,
+            c.export_domain,
             c.dictionary_status,
             c.word_label,
             c.word_edit,
@@ -622,6 +624,8 @@ const WORD_APPLY_ID: i32 = 130;
 const PAUSE_HISTORY_ID: i32 = 131;
 const BACKUP_ID: i32 = 132;
 const RESTORE_ID: i32 = 133;
+const IMPORT_DOMAIN_ID: i32 = 134;
+const EXPORT_DOMAIN_ID: i32 = 135;
 
 const WORD_ACTIONS: &[(&str, crate::user_dictionary::WordAction)] = {
     use crate::engine::CandidatePreference::*;
@@ -963,7 +967,8 @@ fn settings_key_route(
         match unsafe { GetDlgCtrlID(message.hwnd) } {
             WORD_EDIT_ID | WORD_ACTION_ID | WORD_APPLY_ID => WORD_APPLY_ID,
             id @ (CANCEL_BUTTON_ID | CLEAR_LEARNING_ID | LEARNING_ID | PAUSE_HISTORY_ID
-            | DOMAIN_ENABLED_ID | BACKUP_ID | RESTORE_ID | UPDATE_LEXICON_ID) => id,
+            | DOMAIN_ENABLED_ID | BACKUP_ID | RESTORE_ID | IMPORT_DOMAIN_ID
+            | EXPORT_DOMAIN_ID | UPDATE_LEXICON_ID) => id,
             id @ (390
             | 391
             | 392
@@ -1200,6 +1205,8 @@ struct SettingsControls {
     update_lexicon: HWND,
     domain_combo: HWND,
     domain_enabled: HWND,
+    import_domain: HWND,
+    export_domain: HWND,
     dictionary_status: HWND,
     word_label: HWND,
     word_edit: HWND,
@@ -1263,6 +1270,8 @@ impl Default for SettingsControls {
             update_lexicon: HWND::default(),
             domain_combo: HWND::default(),
             domain_enabled: HWND::default(),
+            import_domain: HWND::default(),
+            export_domain: HWND::default(),
             dictionary_status: HWND::default(),
             word_label: HWND::default(),
             word_edit: HWND::default(),
@@ -1454,6 +1463,8 @@ unsafe fn handle_settings_message(
                     | PAUSE_HISTORY_ID
                     | BACKUP_ID
                     | RESTORE_ID
+                    | IMPORT_DOMAIN_ID
+                    | EXPORT_DOMAIN_ID
                     | CLEAR_LEARNING_ID
                     | DOMAIN_ENABLED_ID
                     | WORD_APPLY_ID
@@ -2148,6 +2159,18 @@ fn initialize_controls(hwnd: HWND, state: &RefCell<SettingsUiState>) -> Result<(
             windows::Win32::UI::WindowsAndMessaging::BS_AUTOCHECKBOX as u32,
         ),
         (
+            IMPORT_DOMAIN_ID,
+            windows::core::w!("BUTTON"),
+            windows::core::w!("导入 TSV…"),
+            windows::Win32::UI::WindowsAndMessaging::BS_OWNERDRAW as u32,
+        ),
+        (
+            EXPORT_DOMAIN_ID,
+            windows::core::w!("BUTTON"),
+            windows::core::w!("导出所选…"),
+            windows::Win32::UI::WindowsAndMessaging::BS_OWNERDRAW as u32,
+        ),
+        (
             DICTIONARY_STATUS_ID,
             windows::core::w!("STATIC"),
             PCWSTR::null(),
@@ -2177,6 +2200,8 @@ fn initialize_controls(hwnd: HWND, state: &RefCell<SettingsUiState>) -> Result<(
             RESTORE_ID => controls.restore = control,
             DOMAIN_COMBO_ID => controls.domain_combo = control,
             DOMAIN_ENABLED_ID => controls.domain_enabled = control,
+            IMPORT_DOMAIN_ID => controls.import_domain = control,
+            EXPORT_DOMAIN_ID => controls.export_domain = control,
             _ => controls.dictionary_status = control,
         })?;
     }
@@ -2190,6 +2215,8 @@ fn initialize_controls(hwnd: HWND, state: &RefCell<SettingsUiState>) -> Result<(
             c.restore,
             c.domain_combo,
             c.domain_enabled,
+            c.import_domain,
+            c.export_domain,
             c.word_edit,
             c.word_action,
             c.word_apply,
@@ -2658,7 +2685,9 @@ fn control_layout(c: SettingsControls) -> Vec<(HWND, [i32; 4])> {
         (c.headings[5], [536, 98, 290, 30]),
         (c.domain_combo, [536, 146, 292, 144]),
         (c.domain_enabled, [536, 192, 292, 28]),
-        (c.dictionary_status, [536, 232, 292, 102]),
+        (c.dictionary_status, [536, 222, 292, 54]),
+        (c.import_domain, [536, 278, 140, 34]),
+        (c.export_domain, [688, 278, 140, 34]),
         (c.word_label, [216, 360, 606, 28]),
         (c.word_edit, [216, 398, 304, 36]),
         (c.word_action, [536, 398, 182, 130]),
@@ -2775,6 +2804,8 @@ fn replace_font(state: &RefCell<SettingsUiState>, dpi: u32) -> Result<(), Window
         controls.update_lexicon,
         controls.domain_combo,
         controls.domain_enabled,
+        controls.import_domain,
+        controls.export_domain,
         controls.dictionary_status,
         controls.word_label,
         controls.word_edit,
@@ -3071,10 +3102,19 @@ fn poll_initial_dictionary(hwnd: HWND, state: &RefCell<SettingsUiState>) {
 }
 
 fn render_dictionary(hwnd: HWND, state: &RefCell<SettingsUiState>, result: DictionaryResult) {
+    render_dictionary_selection(hwnd, state, result, None)
+}
+
+fn render_dictionary_selection(
+    hwnd: HWND,
+    state: &RefCell<SettingsUiState>,
+    result: DictionaryResult,
+    preferred: Option<String>,
+) {
     let Ok(controls) = state.try_borrow().map(|state| state.controls) else {
         return;
     };
-    let selected = selected_domain(state, controls.domain_combo);
+    let selected = preferred.or_else(|| selected_domain(state, controls.domain_combo));
     state.borrow_mut().dictionary_ready = result.is_ok();
     for control in [
         controls.word_edit,
@@ -3082,6 +3122,7 @@ fn render_dictionary(hwnd: HWND, state: &RefCell<SettingsUiState>, result: Dicti
         controls.word_apply,
         controls.backup,
         controls.restore,
+        controls.import_domain,
     ] {
         unsafe {
             let _ = windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow(
@@ -3166,9 +3207,13 @@ fn render_dictionary(hwnd: HWND, state: &RefCell<SettingsUiState>, result: Dicti
                     controls.domain_enabled,
                     windows::Win32::Foundation::BOOL::from(!data.domains.is_empty()),
                 );
+                let _ = windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow(
+                    controls.export_domain,
+                    windows::Win32::Foundation::BOOL::from(!data.domains.is_empty()),
+                );
             }
             let status = format!(
-                "手工 {} · 自动词 {} · 排序 {} · 词库 {}\n选中词库：{}。立即保存，切换输入法生效。",
+                "手工 {} · 自动词 {} · 排序 {}\n专业库 {} 个 · 当前{}",
                 data.entries.len(),
                 data.auto_phrases.len(),
                 data.rankings.len(),
@@ -3180,7 +3225,7 @@ fn render_dictionary(hwnd: HWND, state: &RefCell<SettingsUiState>, result: Dicti
                     } else {
                         "已停用"
                     })
-                    .unwrap_or("无")
+                    .unwrap_or("无选择")
             );
             let _ = set_control_text(hwnd, DICTIONARY_STATUS_ID, &status);
         }
@@ -3212,18 +3257,58 @@ fn render_dictionary(hwnd: HWND, state: &RefCell<SettingsUiState>, result: Dicti
                 controls.clear_learning,
                 controls.domain_combo,
                 controls.domain_enabled,
+                controls.export_domain,
             ] {
                 let _ = unsafe {
                     windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow(control, FALSE)
                 };
             }
-            let _ = set_control_text(hwnd, DICTIONARY_STATUS_ID,
-                &format!("用户词典读取失败：{error}\n未重建或覆盖文件；词典操作不可用。请修复文件后重新打开设置。"));
+            let _ = set_control_text(
+                hwnd,
+                DICTIONARY_STATUS_ID,
+                &format!("用户词典读取失败，文件未改写。\n{error}"),
+            );
         }
     }
 }
 
-fn select_backup_file(hwnd: HWND, restore: bool) -> Result<Option<std::path::PathBuf>, String> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DictionaryFile {
+    Backup,
+    Restore,
+    Import,
+    Export,
+}
+
+// Domain names can also come from the CLI. Never treat a stored name as a
+// directory, drive, device name or alternate stream in a native save dialog.
+fn export_file_name(name: &str) -> Option<String> {
+    let stem = name.split('.').next()?.trim().to_ascii_uppercase();
+    if stem.is_empty()
+        || matches!(stem.as_str(), "CON" | "PRN" | "NUL" | "AUX")
+        || ["COM", "LPT"].iter().any(|prefix| {
+            stem.strip_prefix(*prefix).is_some_and(|suffix| {
+                matches!(
+                    suffix,
+                    "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+                )
+            })
+        })
+        || name.encode_utf16().count() > 240
+        || !name
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, ' ' | '-' | '_' | '.'))
+    {
+        return None;
+    }
+    Some(format!("{name}.tsv"))
+}
+
+fn select_dictionary_file(
+    hwnd: HWND,
+    action: DictionaryFile,
+    export_name: Option<&str>,
+) -> Result<Option<std::path::PathBuf>, String> {
     use std::ffi::OsString;
     use std::os::windows::ffi::OsStringExt;
     use windows::core::PWSTR;
@@ -3240,24 +3325,43 @@ fn select_backup_file(hwnd: HWND, restore: bool) -> Result<Option<std::path::Pat
         | OFN_PATHMUSTEXIST
         | OFN_DONTADDTORECENT
         | OFN_NODEREFERENCELINKS;
-    let title = if restore {
+    let opening = matches!(action, DictionaryFile::Restore | DictionaryFile::Import);
+    let (extension, filter) = match action {
+        DictionaryFile::Backup | DictionaryFile::Restore => (
+            "flowerbak",
+            windows::core::w!("Flower 词典备份 (*.flowerbak)\0*.flowerbak\0"),
+        ),
+        DictionaryFile::Import | DictionaryFile::Export => {
+            ("tsv", windows::core::w!("UTF-8 词条表格 (*.tsv)\0*.tsv\0"))
+        }
+    };
+    let title = match action {
+        DictionaryFile::Restore => windows::core::w!("选择要恢复的 Flower 词典备份"),
+        DictionaryFile::Backup => {
+            windows::core::w!("备份 Flower 词典到新文件（含未加密的学习历史）")
+        }
+        DictionaryFile::Import => windows::core::w!("导入专业词库（使用文件名作为词库名）"),
+        DictionaryFile::Export => windows::core::w!("导出选中的专业词库到新文件"),
+    };
+    if opening {
         flags |= OFN_FILEMUSTEXIST;
-        windows::core::w!("选择要恢复的 Flower 词典备份")
     } else {
         // The store alone creates files, and never replaces an existing one.
         flags |= OFN_NOTESTFILECREATE;
         let stamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
-        let name = wide_null(&format!("Flower-{stamp}.flowerbak"));
+        let title = export_name
+            .and_then(export_file_name)
+            .unwrap_or_else(|| format!("Flower-{stamp}.{extension}"));
+        let name = wide_null(&title);
         buffer[..name.len()].copy_from_slice(&name);
-        windows::core::w!("备份 Flower 词典到新文件（含未加密的学习历史）")
-    };
+    }
     let mut dialog = OPENFILENAMEW {
         lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
         hwndOwner: hwnd,
         lpstrTitle: title,
-        lpstrFilter: windows::core::w!("Flower 词典备份 (*.flowerbak)\0*.flowerbak\0"),
+        lpstrFilter: filter,
         nFilterIndex: 1,
         lpstrFile: PWSTR(buffer.as_mut_ptr()),
         nMaxFile: buffer.len() as u32,
@@ -3267,7 +3371,7 @@ fn select_backup_file(hwnd: HWND, restore: bool) -> Result<Option<std::path::Pat
     // SAFETY: both dialogs are modal. All strings, the owner and the writable
     // UTF-16 buffer remain live until the native call returns.
     let ok = unsafe {
-        if restore {
+        if opening {
             GetOpenFileNameW(&mut dialog)
         } else {
             GetSaveFileNameW(&mut dialog)
@@ -3287,13 +3391,14 @@ fn select_backup_file(hwnd: HWND, restore: bool) -> Result<Option<std::path::Pat
         .filter(|n| *n != 0)
         .ok_or("未选择有效文件。")?;
     let mut path = std::path::PathBuf::from(OsString::from_wide(&buffer[..count]));
-    if !restore
+    if !opening
         && !path
             .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("flowerbak"))
+            .is_some_and(|ext| ext.eq_ignore_ascii_case(extension))
     {
         let mut name = path.into_os_string();
-        name.push(".flowerbak");
+        name.push(".");
+        name.push(extension);
         path = name.into();
     }
     Ok(Some(path))
@@ -3302,14 +3407,16 @@ fn select_backup_file(hwnd: HWND, restore: bool) -> Result<Option<std::path::Pat
 fn dictionary_file_error(error: crate::user_dictionary::DictionaryError) -> String {
     use crate::user_dictionary::DictionaryError::*;
     match error {
+        InvalidTsv { .. } | EmptyTsv | StaleImport => return error.to_string(),
+        UnknownDomain => "未找到选中的专业词库，请重新选择。",
         BackupMismatch => "文件校验失败，请使用完整、未损坏的词典备份。",
         InvalidData | UnsupportedVersion => "词典或备份内容无效，或格式版本不受支持。",
         MissingDictionary => "还没有已保存的用户词典，请先添加个人词或保存学习设置。",
         Io(ref e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-            "文件已存在。请重新备份，选择一个新文件名。"
+            "文件已存在。请选择一个新文件名。"
         }
         UnsafePath => "请选择本机磁盘上的普通文件。",
-        LimitExceeded => "词典或备份超过容量上限。",
+        LimitExceeded => "词表或合并后的词典超过容量上限。",
         _ => "操作失败，请检查词典是否被占用，以及文件访问权限和剩余磁盘空间。",
     }
     .to_owned()
@@ -3343,17 +3450,90 @@ fn restore_after_confirmation(
     Ok(Some(result))
 }
 
-fn dictionary_file_action(hwnd: HWND, state: &RefCell<SettingsUiState>, restore: bool) {
+fn import_domain_after_confirmation(
+    store: &DictionaryStore,
+    source: &std::path::Path,
+    confirm: impl FnOnce(&str) -> bool,
+) -> Result<Option<(String, String)>, String> {
+    let name = source
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| {
+            !s.is_empty() && s.trim() == *s && s.len() <= 256 && !s.chars().any(char::is_control)
+        })
+        .ok_or("请先使用简短且不含首尾空格的文件名作为词库名。")?;
+    let preview = store
+        .preview_import(source, Some(name))
+        .map_err(dictionary_file_error)?;
+    let report = preview.report();
+    if !report.changed() {
+        return Ok(Some((
+            name.to_owned(),
+            format!("「{name}」的词条没有变化，未写入。\n{report}"),
+        )));
+    }
+    let operation = match preview.existing_domain_enabled() {
+        Some(true) => "合并到已有词库，保持启用。",
+        Some(false) => "合并到已有词库，保持停用。",
+        None => "新建专业词库，默认停用。",
+    };
+    let prompt = format!("专业词库「{name}」\n{operation}\n\n{report}\n同一读音和词语以文件中最后一行的权重为准。\n\n确定导入吗？");
+    if !confirm(&prompt) {
+        return Ok(None);
+    }
+    store.apply_import(preview).map_err(dictionary_file_error)?;
+    Ok(Some((
+        name.to_owned(),
+        format!("已导入「{name}」。{operation}\n{report}\n启用后请重新切换到 Flower。"),
+    )))
+}
+
+fn dictionary_file_action(hwnd: HWND, state: &RefCell<SettingsUiState>, action: DictionaryFile) {
     let result = (|| {
-        let Some(path) = select_backup_file(hwnd, restore)? else {
+        let export_name = if action == DictionaryFile::Export {
+            let combo = state.borrow().controls.domain_combo;
+            Some(selected_domain(state, combo).ok_or("请先选择专业词库。")?)
+        } else {
+            None
+        };
+        let Some(path) = select_dictionary_file(hwnd, action, export_name.as_deref())? else {
             return Ok(None);
         };
         if !window_is_owned(hwnd, state) {
             return Ok(None);
         }
         let store = state.borrow().dictionary_store.clone();
-        if restore {
-            restore_after_confirmation(&store, &path, |prompt| {
+        match action {
+            DictionaryFile::Import => {
+                let imported = import_domain_after_confirmation(&store, &path, |prompt| {
+                    message_box(
+                        hwnd,
+                        prompt,
+                        "导入专业词库",
+                        MB_YESNO | windows::Win32::UI::WindowsAndMessaging::MB_DEFBUTTON2,
+                    ) == IDYES
+                        && window_is_owned(hwnd, state)
+                })?;
+                if let Some((name, message)) = imported {
+                    render_dictionary_selection(
+                        hwnd,
+                        state,
+                        store.load().map_err(|e| e.to_string()),
+                        Some(name),
+                    );
+                    Ok(Some(message))
+                } else {
+                    Ok(None)
+                }
+            }
+            DictionaryFile::Export => {
+                let name = export_name.ok_or("请先选择专业词库。")?;
+                store
+                    .export_tsv(&path, Some(&name))
+                    .map_err(dictionary_file_error)?;
+                Ok(Some(format!("已导出「{name}」。\n\n{}", path.display())))
+            }
+            DictionaryFile::Restore => restore_after_confirmation(&store, &path, |prompt| {
                 message_box(
                     hwnd,
                     prompt,
@@ -3361,13 +3541,14 @@ fn dictionary_file_action(hwnd: HWND, state: &RefCell<SettingsUiState>, restore:
                     MB_YESNO | windows::Win32::UI::WindowsAndMessaging::MB_DEFBUTTON2,
                 ) == IDYES
                     && window_is_owned(hwnd, state)
-            })
-        } else {
-            store.backup(&path).map_err(dictionary_file_error)?;
-            Ok(Some(format!(
-                "已备份完整词典。文件含未加密的学习历史，请妥善保管。\n\n{}",
-                path.display()
-            )))
+            }),
+            DictionaryFile::Backup => {
+                store.backup(&path).map_err(dictionary_file_error)?;
+                Ok(Some(format!(
+                    "已备份完整词典。文件含未加密的学习历史，请妥善保管。\n\n{}",
+                    path.display()
+                )))
+            }
         }
     })();
     if !window_is_owned(hwnd, state) {
@@ -3375,7 +3556,7 @@ fn dictionary_file_action(hwnd: HWND, state: &RefCell<SettingsUiState>, restore:
     }
     match result {
         Ok(Some(message)) => {
-            if restore {
+            if action == DictionaryFile::Restore {
                 refresh_dictionary(hwnd, state);
                 let _ =
                     set_control_text(hwnd, NOTICE_ID, "已恢复用户词典，重新切换 Flower 后生效。");
@@ -3399,8 +3580,15 @@ fn dictionary_action(hwnd: HWND, state: &RefCell<SettingsUiState>, id: i32) {
     let Ok(controls) = state.try_borrow().map(|state| state.controls) else {
         return;
     };
-    if matches!(id, BACKUP_ID | RESTORE_ID) {
-        dictionary_file_action(hwnd, state, id == RESTORE_ID);
+    let file_action = match id {
+        BACKUP_ID => Some(DictionaryFile::Backup),
+        RESTORE_ID => Some(DictionaryFile::Restore),
+        IMPORT_DOMAIN_ID => Some(DictionaryFile::Import),
+        EXPORT_DOMAIN_ID => Some(DictionaryFile::Export),
+        _ => None,
+    };
+    if let Some(action) = file_action {
+        dictionary_file_action(hwnd, state, action);
         return;
     }
     if id == WORD_APPLY_ID {
@@ -4428,6 +4616,84 @@ mod tests {
     }
 
     #[test]
+    fn settings_domain_preview_merge_cancel_and_export_use_only_the_named_domain() {
+        let dir = std::env::temp_dir().join(format!(
+            "flower-domain-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let store = DictionaryStore::new(dir.join("dictionary.json"));
+        let tsv = dir.join("技术 1.tsv");
+        std::fs::write(&tsv, "shu'ju\t数据\t1\nshu ju\t数据\t8\n").unwrap();
+        assert_eq!(
+            import_domain_after_confirmation(&store, &tsv, |prompt| {
+                assert!(prompt.contains("新建专业词库"));
+                assert!(prompt.contains("重复 1 行"));
+                false
+            })
+            .unwrap(),
+            None
+        );
+        assert!(!store.path().exists());
+        let (name, _) = import_domain_after_confirmation(&store, &tsv, |_| true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(name, "技术 1");
+        assert!(!store.load().unwrap().domains[0].enabled);
+        assert!(
+            import_domain_after_confirmation(&store, &tsv, |_| panic!("unchanged"))
+                .unwrap()
+                .unwrap()
+                .1
+                .contains("未写入")
+        );
+        store.set_domain_enabled(&name, true).unwrap();
+        std::fs::write(&tsv, "shu'ju\t数据\t10\n").unwrap();
+        import_domain_after_confirmation(&store, &tsv, |prompt| {
+            assert!(prompt.contains("保持启用") && prompt.contains("更新 1 条"));
+            true
+        })
+        .unwrap();
+        let data = store.load().unwrap();
+        assert!(data.domains[0].enabled);
+        assert!(data.entries.is_empty());
+        store.set_domain_enabled(&name, false).unwrap();
+        store
+            .manage_word("xiao yu", "小宇", crate::user_dictionary::WordAction::Add)
+            .unwrap();
+        let dest = dir.join("export.tsv");
+        store.export_tsv(&dest, Some(&name)).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&dest).unwrap(),
+            "shu'ju\t数据\t10\n"
+        );
+        std::fs::write(&tsv, "# header\ninvalid\n").unwrap();
+        assert!(
+            import_domain_after_confirmation(&store, &tsv, |_| panic!("invalid"))
+                .unwrap_err()
+                .contains("第 2 行")
+        );
+        assert_eq!(export_file_name(&name).as_deref(), Some("技术 1.tsv"));
+        for unsafe_name in [
+            "..",
+            "con",
+            "NUL.test",
+            "C:drive",
+            r"..\bad",
+            "bad/folder",
+            "a|b",
+            "LPT1",
+        ] {
+            assert!(export_file_name(unsafe_name).is_none());
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn settings_restore_honors_cancel_and_applies_only_the_reviewed_backup() {
         let dir = std::env::temp_dir().join(format!(
             "flower-settings-restore-{}-{}",
@@ -4798,6 +5064,8 @@ mod tests {
                 c.restore,
                 c.domain_combo,
                 c.domain_enabled,
+                c.import_domain,
+                c.export_domain,
             ]
         } {
             assert!(!unsafe {
@@ -4816,6 +5084,8 @@ mod tests {
             CLEAR_LEARNING_ID,
             BACKUP_ID,
             RESTORE_ID,
+            IMPORT_DOMAIN_ID,
+            EXPORT_DOMAIN_ID,
             DOMAIN_ENABLED_ID,
         ] {
             dictionary_action(preview.hwnd, preview.state.as_ref(), id);
@@ -5004,6 +5274,34 @@ mod tests {
                 !paused
             );
         }
+        let controls = preview.state.borrow().controls;
+        assert!(!unsafe {
+            windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled(controls.export_domain)
+        }
+        .as_bool());
+        for group in ["办公", "技术"] {
+            let path = directory.join(format!("{group}.tsv"));
+            std::fs::write(&path, "shu'ju\t数据\t300\n").unwrap();
+            let (name, _) = import_domain_after_confirmation(&dictionary, &path, |_| true)
+                .unwrap()
+                .unwrap();
+            render_dictionary_selection(
+                preview.hwnd,
+                preview.state.as_ref(),
+                Ok(dictionary.load().unwrap()),
+                Some(name),
+            );
+            assert_eq!(
+                selected_domain(preview.state.as_ref(), controls.domain_combo).as_deref(),
+                Some(group)
+            );
+            assert!(!is_checked(controls.domain_enabled));
+            assert!(unsafe {
+                windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled(controls.export_domain)
+            }
+            .as_bool());
+        }
+        write_preview_bitmap(preview.hwnd, &directory.join("settings-imported.bmp"));
         std::fs::write(dictionary.path(), b"invalid fixture json").unwrap();
         refresh_dictionary(preview.hwnd, preview.state.as_ref());
         assert!(!is_checked(learning));
@@ -5017,6 +5315,8 @@ mod tests {
             CLEAR_LEARNING_ID,
             BACKUP_ID,
             RESTORE_ID,
+            IMPORT_DOMAIN_ID,
+            EXPORT_DOMAIN_ID,
             DOMAIN_ENABLED_ID,
         ] {
             dictionary_action(preview.hwnd, preview.state.as_ref(), id);
@@ -5468,6 +5768,8 @@ mod tests {
             (controls.clear_learning, CLEAR_LEARNING_ID),
             (controls.backup, BACKUP_ID),
             (controls.restore, RESTORE_ID),
+            (controls.import_domain, IMPORT_DOMAIN_ID),
+            (controls.export_domain, EXPORT_DOMAIN_ID),
             (controls.page_edit, SAVE_BUTTON_ID),
             (controls.save_button, SAVE_BUTTON_ID),
             (controls.categories[2], CATEGORY_ID + 2),
@@ -5477,7 +5779,15 @@ mod tests {
             (controls.model_api_settings, 392),
             (controls.restore_send_confirmation, 391),
         ] {
-            if [controls.clear_learning, controls.backup, controls.restore].contains(&target) {
+            if [
+                controls.clear_learning,
+                controls.backup,
+                controls.restore,
+                controls.import_domain,
+                controls.export_domain,
+            ]
+            .contains(&target)
+            {
                 show_category(state, 3);
             } else if target == controls.reset_shortcuts || target == controls.shortcuts[2] {
                 show_category(state, 2);
@@ -5745,6 +6055,7 @@ mod tests {
             c.shortcuts[2],
             c.backup,
             c.restore,
+            c.import_domain,
             c.pause_history,
             c.online_settings,
             c.model_api_settings,
