@@ -166,7 +166,7 @@ fn real_model_spelling_and_correct_controls() {
         if kind == "omission" {
             // Changing 新栽 to 现在 would also change the unedited zai.
             // Check the real local repair instead of accepting an invalid span.
-            assert_eq!(request.text, "新栽在那里上班");
+            assert_eq!(request.text, "新栽在哪里上班");
             assert!(result.corrected.is_none());
             assert!(session.candidates_on_current_page()[1].is_spelling());
             assert_eq!(

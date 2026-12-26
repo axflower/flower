@@ -43,12 +43,14 @@ fn real_packaged_ai_client_accepts_cold_result_and_joins() {
     }
     let mut client = AiClient::start(helper).unwrap();
     let mut requests = Vec::new();
-    for raw in [
-        "xuanzaizainalishangban",
-        "xainzaizainalishangban",
-        "xinzaizainalishangban",
-        "xiaanzaizainalishangban",
-        "xianzaizainalishangban",
+    // A single spelling correction cannot also change an unedited
+    // 那 into 哪. The local question repair remains separately selectable.
+    for (raw, expected) in [
+        ("xuanzaizainalishangban", Some("现在在那里上班")),
+        ("xainzaizainalishangban", Some("现在在哪里上班")),
+        ("xinzaizainalishangban", None),
+        ("xiaanzaizainalishangban", Some("现在在那里上班")),
+        ("xianzaizainalishangban", None),
     ] {
         use flower::engine::{EngineRouter, Key, KeyEvent};
         let mut router = EngineRouter::new().unwrap();
@@ -59,11 +61,17 @@ fn real_packaged_ai_client_accepts_cold_result_and_joins() {
         let input = router
             .ai_input()
             .expect("actual complete builtin candidate");
-        let correct = raw == "xianzaizainalishangban";
-        let reading = if correct || raw == "xinzaizainalishangban" {
-            ""
-        } else {
+        if raw != "xianzaizainalishangban" && expected != Some("现在在哪里上班") {
+            assert!(router
+                .session()
+                .candidates_on_current_page()
+                .iter()
+                .any(|c| { c.is_spelling() && c.text == "现在在哪里上班" }));
+        }
+        let reading = if expected.is_some() {
             "xian'zai'zai'na'li'shang'ban"
+        } else {
+            ""
         };
         requests.push((
             Request {
@@ -72,7 +80,7 @@ fn real_packaged_ai_client_accepts_cold_result_and_joins() {
                 raw: input.raw,
                 reading: input.reading,
             },
-            (!correct).then_some("现在在哪里上班"),
+            expected,
             reading,
         ));
     }
@@ -95,6 +103,16 @@ fn real_packaged_ai_client_accepts_cold_result_and_joins() {
             "",
         ),
         (4, "今天心情很好", "", "", None, ""),
+        (5, "今天联系王锴", "", "", None, ""),
+        (6, "请问刘犇", "qingwenliuben", "qing'wen'liu'ben", None, ""),
+        (
+            7,
+            "这个问题很容意解决",
+            "",
+            "",
+            Some("这个问题很容易解决"),
+            "",
+        ),
     ] {
         requests.push((
             Request {
@@ -125,6 +143,11 @@ fn real_packaged_ai_client_accepts_cold_result_and_joins() {
             );
             std::thread::sleep(Duration::from_millis(2));
         };
+        assert!(
+            broker.0.try_wait().unwrap().is_none(),
+            "broker exited at request {id}"
+        );
+        assert!(flower::ai::valid_response(&request, &response));
         assert_eq!(response.id, id);
         assert_eq!(response.corrected.as_deref(), expected);
         assert_eq!(response.reading, expected_reading);

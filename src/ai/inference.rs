@@ -102,7 +102,7 @@ impl Corrector {
         if !eligible_text(text) {
             return Err("AI input ineligible".into());
         }
-        let ids = self.encode(text)?;
+        let ids = self.encode(text).ok_or("AI character unsupported")?;
         let logits = self.raw_logits(&ids)?;
         filter_logits(
             text,
@@ -113,13 +113,16 @@ impl Corrector {
         )
     }
 
-    fn encode(&self, text: &str) -> Result<Vec<i64>, String> {
-        let mut ids = vec![101];
+    // A legal Han character can be outside the model vocabulary. Do not
+    // replace it with [UNK] or drop it and shift the correction span.
+    fn encode(&self, text: &str) -> Option<Vec<i64>> {
+        let mut ids = Vec::with_capacity(text.chars().count() + 2);
+        ids.push(101);
         for c in text.chars() {
-            ids.push(*self.ids.get(&c).ok_or("AI character unsupported")?);
+            ids.push(*self.ids.get(&c)?);
         }
         ids.push(102);
-        Ok(ids)
+        Some(ids)
     }
 
     fn raw_logits(&mut self, ids: &[i64]) -> Result<Vec<f32>, String> {
@@ -165,7 +168,11 @@ impl Corrector {
             reading: String::new(),
         };
         // Reuse this unmasked forward for both the unchanged CSC and spelling gates.
-        let source = self.encode(&request.text)?;
+        // The broker treats inference errors as fatal. An out-of-vocabulary
+        // request needs no suggestion and must leave the loaded model alive.
+        let Some(source) = self.encode(&request.text) else {
+            return Ok(response);
+        };
         let logits = self.raw_logits(&source)?;
         let mut budget = Budget { start, calls: 1 };
         response.corrected = if eligible_text(&request.text) {
@@ -187,19 +194,21 @@ impl Corrector {
             .candidates_with_source(&request.raw, 8, &request.text, &request.reading)
             .into_iter()
             .filter_map(|c| {
-                spelling_change_span(
+                let span = spelling_change_span(
                     &request.raw,
                     &request.text,
                     &request.reading,
                     &c.text,
                     &c.reading,
-                )
-                .map(|span| (c, span))
+                )?;
+                // Skip only this spelling before allocating the four slots.
+                let target = self.encode(&c.text)?;
+                Some((c, span, target))
             })
             .collect();
         let mut local_order: Vec<_> = (0..candidates.len()).collect();
         local_order.sort_by_key(|&i| {
-            let (_, (old, new)) = &candidates[i];
+            let (_, (old, new), _) = &candidates[i];
             (old.len().max(new.len()), old.len() + new.len())
         });
         let mut order = Vec::new();
@@ -216,7 +225,7 @@ impl Corrector {
         }
         let candidates: Vec<_> = order.into_iter().map(|i| candidates[i].clone()).collect();
         let mut best: Option<(f64, f64)> = None;
-        for (candidate, (old, new)) in candidates.into_iter().take(SPELLING_CANDIDATES) {
+        for (candidate, (old, new), target) in candidates.into_iter().take(SPELLING_CANDIDATES) {
             if !budget.available() {
                 break;
             }
@@ -239,7 +248,6 @@ impl Corrector {
             if uncertainty >= 0.90 {
                 continue;
             }
-            let target = self.encode(&candidate.text)?;
             let old_window = window(old.clone(), source.len() - 2);
             let new_window = window(new.clone(), target.len() - 2);
             let mut changed_probabilities = Vec::new();

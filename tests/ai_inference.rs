@@ -156,6 +156,44 @@ fn missing_assets_fail_before_ort_initialization() {
 
 #[test]
 #[ignore = "requires explicit fixed offline bundle; never downloads assets"]
+fn unsupported_han_is_a_request_local_miss_and_the_next_correction_works() {
+    use flower::ai::{eligible_request, valid_response, Request};
+
+    let bundle = std::env::var_os("FLOWER_AI_TEST_BUNDLE").expect("explicit test bundle");
+    let mut model = inference::Corrector::load(std::path::Path::new(&bundle)).unwrap();
+    for (id, text, raw, reading) in [
+        (1, "今天联系王锴", "", ""),
+        (2, "请问刘犇", "qingwenliuben", "qing'wen'liu'ben"),
+        (3, "王锴", "wangkai", "wang'kai"),
+    ] {
+        let request = Request {
+            id,
+            text: text.into(),
+            raw: raw.into(),
+            reading: reading.into(),
+        };
+        assert!(eligible_request(&request));
+        let response = model.correct_request(&request).unwrap();
+        assert!(valid_response(&request, &response));
+        assert_eq!(response.corrected, None);
+        assert_eq!(response.id, id);
+        assert!(response.reading.is_empty());
+    }
+    let mut request = Request {
+        id: 4,
+        text: "这个问题很容意解决".into(),
+        raw: String::new(),
+        reading: String::new(),
+    };
+    let response = model.correct_request(&request).unwrap();
+    assert!(valid_response(&request, &response));
+    assert_eq!(response.corrected.as_deref(), Some("这个问题很容易解决"));
+    request.text = "invalid".into();
+    assert!(model.correct_request(&request).is_err());
+}
+
+#[test]
+#[ignore = "requires explicit fixed offline bundle; never downloads assets"]
 fn real_fixed_model_probe() {
     let bundle = std::env::var_os("FLOWER_AI_TEST_BUNDLE").expect("explicit test bundle");
     let mut model = inference::Corrector::load(std::path::Path::new(&bundle)).unwrap();
