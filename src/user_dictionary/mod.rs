@@ -501,14 +501,7 @@ fn default_adaptive_ranking_enabled() -> bool {
 }
 
 fn validate_auto_pair(pinyin: &str, text: &str) -> Result<(), DictionaryError> {
-    validate_pair(pinyin, text)?;
-    if !(2..=32).contains(&text.chars().count())
-        || !text.chars().all(|c| matches!(c, '\u{4e00}'..='\u{9fff}'))
-        || pinyin.bytes().filter(|b| *b != b'\'').count() > 128
-        || !pinyin
-            .split('\'')
-            .all(|s| s.bytes().any(|b| b"aeiouv".contains(&b)))
-    {
+    if !crate::engine::learnable_auto_phrase(pinyin, text) {
         return Err(DictionaryError::InvalidData);
     }
     Ok(())

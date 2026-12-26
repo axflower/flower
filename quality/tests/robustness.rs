@@ -6,12 +6,23 @@ fn random_typing_never_breaks_the_session() {
     let report = flower_quality::fuzz::run(40, 80, 0x5eed_1234_abcd, &scratch)
         .expect("fuzz harness must run");
     assert!(
-        report.failures.is_empty(),
-        "random typing found {} problem(s):\n{}",
-        report.failures.len(),
-        report.failures.join("\n")
+        report.passed(),
+        "random typing found failures: {:?}, rejected writes: {:?}",
+        report.failures,
+        report.rejected_examples
     );
     assert_eq!(report.cases, 40);
+}
+
+#[test]
+fn rare_character_selections_do_not_lose_learning_batches() {
+    // Reproduce cases 92 and 238 from the 300 x 150 CI run independently.
+    for seed in [12_319_531_293_933_094_819, 12_823_178_807_110_483_111] {
+        let scratch = flower_quality::scratch_root().join(format!("rare-{seed}"));
+        let report = flower_quality::fuzz::run(1, 150, seed, &scratch).unwrap();
+        assert!(report.passed(), "seed {seed}: {report:?}");
+        assert_eq!(report.keys, 150);
+    }
 }
 
 #[test]

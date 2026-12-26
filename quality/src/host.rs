@@ -180,6 +180,12 @@ impl Host {
         self.last_persistence_error.as_deref()
     }
 
+    /// Consume a refusal once for event-based diagnostics. Scenario assertions
+    /// still read the last result without changing it.
+    pub(crate) fn take_persistence_error(&mut self) -> Option<String> {
+        self.last_persistence_error.take()
+    }
+
     /// Keys the session refused, exactly as the platform refuses them.
     pub fn rejected_keys(&self) -> usize {
         self.rejected_keys

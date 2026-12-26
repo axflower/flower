@@ -51,6 +51,19 @@ pub(crate) fn learnable_pair(pinyin: &str, text: &str) -> bool {
     chars.next().is_none()
 }
 
+/// Automatic phrases have stricter storage rules than individual learned
+/// words. Check before batching so a disallowed phrase cannot discard the
+/// valid word and ranking evidence from the same selection.
+pub(crate) fn learnable_auto_phrase(pinyin: &str, text: &str) -> bool {
+    learnable_pair(pinyin, text)
+        && text.chars().nth(1).is_some()
+        && text.chars().all(|c| matches!(c, '\u{4e00}'..='\u{9fff}'))
+        && pinyin.bytes().filter(|&b| b != b'\'').count() <= 128
+        && pinyin
+            .split('\'')
+            .all(|s| s.bytes().any(|b| b"aeiouv".contains(&b)))
+}
+
 /// A bounded dictionary reconstruction for one full-pinyin typing mistake.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SpellingCandidate {

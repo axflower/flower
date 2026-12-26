@@ -18,6 +18,22 @@ pub struct FuzzReport {
     pub rejected_examples: Vec<String>,
 }
 
+impl FuzzReport {
+    pub fn passed(&self) -> bool {
+        self.failures.is_empty() && self.rejected_learning == 0
+    }
+
+    fn check_learning(&mut self, host: &mut Host, case: usize, step: usize) {
+        if let Some(reason) = host.take_persistence_error() {
+            self.rejected_learning += 1;
+            if self.rejected_examples.len() < 5 {
+                self.rejected_examples
+                    .push(format!("case {case} step {step}: {reason}"));
+            }
+        }
+    }
+}
+
 struct Rng(u64);
 
 impl Rng {
@@ -83,18 +99,7 @@ pub fn run(
                 break;
             }
             report.keys += 1;
-            if host.last_persistence_error().is_some() {
-                report.rejected_learning += 1;
-                if report.rejected_examples.len() < 5 {
-                    let reason = host
-                        .last_persistence_error()
-                        .unwrap_or_default()
-                        .to_string();
-                    report
-                        .rejected_examples
-                        .push(format!("case {case} step {step}: {reason}"));
-                }
-            }
+            report.check_learning(&mut host, case, step);
             // A refused key is normal platform behaviour: the application
             // receives it and the session stays exactly as it was.
             if let Some(update) = host.last_update().cloned() {
@@ -122,6 +127,7 @@ pub fn run(
                             .push(format!("case {case} step {step}: pick {choice}: {error}"));
                         break;
                     }
+                    report.check_learning(&mut host, case, step);
                 }
             }
         }

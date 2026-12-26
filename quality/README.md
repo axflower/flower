@@ -48,6 +48,8 @@ cargo test --manifest-path quality/Cargo.toml
 
 Simulated personal dictionaries live under `FLOWER_QUALITY_SCRATCH` (default:
 the system temp directory). The harness never opens the real user dictionary.
+The fuzz command counts each refused learning write once, including direct
+candidate picks. A refusal fails the run even if typing was able to continue.
 `FLOWER_QUALITY_PERF_BUDGET_MS` overrides the keystroke latency budget.
 
 ## Scenario files

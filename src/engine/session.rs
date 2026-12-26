@@ -1216,15 +1216,7 @@ impl PinyinSession {
             .map(|s| s.reading.as_str())
             .collect::<Vec<_>>()
             .join("'");
-        let characters = text.chars().count();
-        if !(2..=32).contains(&characters)
-            || !super::learnable_pair(&pinyin, &text)
-            || pinyin.bytes().filter(|&b| b != b'\'').count() > 128
-            || !pinyin.split('\'').all(|s| {
-                !s.is_empty()
-                    && s.bytes().all(|b| b.is_ascii_lowercase())
-                    && s.bytes().any(|b| b"aeiouv".contains(&b))
-            })
+        if !super::learnable_auto_phrase(&pinyin, &text)
             || self.lexicon.contains_exact_pair(&pinyin, &text)
             || self
                 .auto_phrase_lexicon

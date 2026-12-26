@@ -226,7 +226,7 @@ fn command_fuzz(options: &[(String, Option<String>)]) -> Result<ExitCode, String
     for example in &report.rejected_examples {
         println!("fuzz: rejected learning batch: {example}");
     }
-    if report.failures.is_empty() {
+    if report.passed() {
         Ok(ExitCode::SUCCESS)
     } else {
         Ok(ExitCode::from(1))

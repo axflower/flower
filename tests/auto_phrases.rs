@@ -137,6 +137,47 @@ fn direct_whole_choice_and_raw_commit_do_not_learn_while_punctuation_excludes_it
 }
 
 #[test]
+fn a_rare_character_keeps_valid_word_and_ranking_evidence_without_an_invalid_phrase() {
+    let mut s = PinyinSession::from_lexicon_tsv("e\t𥔲\t100\nta\t她\t110\nta\t他\t100", 9).unwrap();
+    type_text(&mut s, "et");
+    assert!(choose(&mut s, "𥔲").commit.is_none());
+    assert_eq!(choose(&mut s, "他").commit.as_deref(), Some("𥔲他"));
+    assert_eq!(s.pending_learning().len(), 2);
+    assert_eq!(s.pending_promotions().len(), 1);
+
+    let fixture = Fixture::new();
+    let store = DictionaryStore::new(fixture.0.join("dictionary.json"));
+    let generation = store.load().unwrap().generation;
+    store
+        .commit_selection_if_generation(
+            generation,
+            s.pending_promotions(),
+            s.pending_phrase_learning(),
+            s.pending_learning(),
+            "",
+        )
+        .unwrap();
+    let saved = store.load().unwrap();
+    assert!(s.pending_phrase_learning().is_empty());
+    assert!(saved.auto_phrases.is_empty());
+    assert_eq!(saved.rankings.len(), 1);
+    for word in ["𥔲", "他"] {
+        assert!(saved.recent_words.iter().any(|w| w.text == word));
+        assert!(saved.learned.iter().any(|w| w.text == word && w.count == 1));
+    }
+
+    // Imported or externally supplied invalid phrases must still be refused atomically.
+    let invalid = LearningEvent {
+        pinyin: "e'ta".into(),
+        text: "𥔲他".into(),
+    };
+    assert!(store
+        .commit_if_generation(saved.generation, &[], &[invalid])
+        .is_err());
+    assert_eq!(store.load().unwrap(), saved);
+}
+
+#[test]
 fn multi_character_segments_and_initials_use_selected_full_readings() {
     let words = "xing'he\t星河\t100\njuan'zong\t卷宗\t100";
     // Existing partial selection uses full Pinyin for the prefix; the final
