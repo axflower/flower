@@ -65,6 +65,74 @@ fn long_candidate_lists_keep_word_learning_for_first_and_deep_pages() {
 }
 
 #[test]
+fn deleting_a_word_keeps_the_relative_order_of_other_candidates() {
+    use flower::user_dictionary::WordAction;
+    let fixture = Fixture::new();
+    let store = fixture.store();
+    store.promote_if_generation(0, &[promotion(4)]).unwrap();
+    store.manage_word("ni", "三", WordAction::Delete).unwrap();
+    let after = store.load().unwrap();
+    assert_eq!(after.rankings.len(), 1);
+    let order = &after.rankings[0];
+    assert_eq!(
+        order
+            .candidates
+            .iter()
+            .map(|c| c.text.as_str())
+            .collect::<Vec<_>>(),
+        ["一", "二", "五", "四"]
+    );
+}
+
+#[test]
+fn forget_one_reading_keeps_manual_choices_and_blocks_stale_learning() {
+    use flower::engine::CandidatePreference::{Hide, Lower, Pin};
+    use flower::user_dictionary::WordAction::{Add, Forget, Prefer};
+    let event = |p: &str, w: &str| LearningEvent {
+        pinyin: p.into(),
+        text: w.into(),
+    };
+    let target = event("hui'yi", "会议");
+    let other = event("hui'yi", "回忆");
+    for preference in [Pin, Lower, Hide] {
+        let fixture = Fixture::new();
+        let store = fixture.store();
+        store.manage_word("hui yi", "会议", Add).unwrap();
+        store
+            .manage_word("hui yi", "会议", Prefer(preference))
+            .unwrap();
+        let generation = store.load().unwrap().generation;
+        let save = |words: &[LearningEvent]| {
+            store
+                .commit_selection_if_generation(generation, &[], words, words, "之前")
+                .unwrap();
+        };
+        save(std::slice::from_ref(&target));
+        save(std::slice::from_ref(&other));
+        let before = store.load().unwrap();
+        assert_eq!(before.auto_phrases.len(), 2);
+        assert_eq!(before.recent_words.len(), 2);
+        assert!(before.word_links.iter().any(|l| l.text == target.text));
+        store.manage_word("hui'yi", "会议", Forget).unwrap();
+        let after = store.load().unwrap();
+        assert_eq!(after.generation, generation + 1);
+        assert_eq!(after.preferences, before.preferences);
+        assert_eq!(after.entries, before.entries);
+        assert_eq!(after.domains, before.domains);
+        assert_eq!(after.auto_phrases.len(), 1);
+        assert_eq!(after.auto_phrases[0].text, other.text);
+        assert_eq!(after.recent_words.len(), 1);
+        assert_eq!(after.recent_words[0].text, other.text);
+        assert!(after.word_links.iter().all(|l| l.text != target.text));
+        let ranking = after.ranking_snapshot();
+        assert_eq!(ranking.learned_count("hui'yi", "会议"), 0);
+        assert_eq!(ranking.learned_count("hui'yi", "回忆"), 1);
+        save(std::slice::from_ref(&target));
+        assert_eq!(store.load().unwrap(), after);
+    }
+}
+
+#[test]
 fn explicit_word_actions_survive_restart_without_learning_and_can_be_reversed() {
     use flower::engine::CandidatePreference::*;
     use flower::user_dictionary::WordAction::*;

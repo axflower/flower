@@ -616,6 +616,20 @@ const WORD_LABEL_ID: i32 = 127;
 const WORD_EDIT_ID: i32 = 128;
 const WORD_ACTION_ID: i32 = 129;
 const WORD_APPLY_ID: i32 = 130;
+
+const WORD_ACTIONS: &[(&str, crate::user_dictionary::WordAction)] = {
+    use crate::engine::CandidatePreference::*;
+    use crate::user_dictionary::WordAction::*;
+    &[
+        ("添加个人词", Add),
+        ("置顶", Prefer(Pin)),
+        ("降权", Prefer(Lower)),
+        ("隐藏", Prefer(Hide)),
+        ("恢复排序", Reset),
+        ("删除个人记录", Delete),
+        ("仅忘记学习", Forget),
+    ]
+};
 const SAVE_BUTTON_ID: i32 = IDOK.0;
 const CANCEL_BUTTON_ID: i32 = IDCANCEL.0;
 
@@ -2037,17 +2051,7 @@ fn initialize_controls(hwnd: HWND, state: &RefCell<SettingsUiState>) -> Result<(
         c.word_action = action;
         c.word_apply = apply;
     })?;
-    for (index, name) in [
-        "添加个人词",
-        "置顶",
-        "降权",
-        "隐藏",
-        "恢复排序",
-        "删除个人记录",
-    ]
-    .iter()
-    .enumerate()
-    {
+    for (index, (name, _)) in WORD_ACTIONS.iter().enumerate() {
         let wide = wide_null(name);
         if unsafe {
             SendMessageW(
@@ -3160,8 +3164,7 @@ fn dictionary_action(hwnd: HWND, state: &RefCell<SettingsUiState>, id: i32) {
         return;
     };
     if id == WORD_APPLY_ID {
-        use crate::engine::CandidatePreference::*;
-        use crate::user_dictionary::WordAction::*;
+        use crate::user_dictionary::WordAction::{Delete, Forget};
         let result = (|| -> Result<bool, String> {
             let mut buffer = [0u16; 321];
             let n = unsafe { GetWindowTextW(controls.word_edit, &mut buffer) };
@@ -3183,25 +3186,24 @@ fn dictionary_action(hwnd: HWND, state: &RefCell<SettingsUiState>, id: i32) {
                 )
             }
             .0;
-            let action = match index {
-                0 => Add,
-                1 => Prefer(Pin),
-                2 => Prefer(Lower),
-                3 => Prefer(Hide),
-                4 => Reset,
-                5 => Delete,
-                _ => return Err("请选择个人词操作。".into()),
+            let &(_, action) = WORD_ACTIONS
+                .get(index as usize)
+                .ok_or("请选择个人词操作。")?;
+            let prompt = match action {
+                Delete => {
+                    Some("确定删除此读音下的个人词条、偏好和学习记录？内置和专业词库仍会保留。")
+                }
+                Forget => {
+                    Some("仅忘记此读音和词语的学习记录？手工词条、置顶、降权和隐藏设置都会保留。")
+                }
+                _ => None,
             };
-            if action == Delete
-                && (message_box(
-                    hwnd,
-                    "确定删除此读音下的个人词条和学习记录？内置和专业词库仍会保留。",
-                    "Flower 设置",
-                    MB_YESNO,
-                ) != IDYES
-                    || !window_is_owned(hwnd, state))
-            {
-                return Ok(false);
+            if let Some(prompt) = prompt {
+                if message_box(hwnd, prompt, "Flower 设置", MB_YESNO) != IDYES
+                    || !window_is_owned(hwnd, state)
+                {
+                    return Ok(false);
+                }
             }
             let store = state
                 .try_borrow()

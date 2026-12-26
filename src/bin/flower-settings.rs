@@ -38,7 +38,7 @@ const USAGE: &str = "Flower 设置程序
   flower-settings dictionary remove <canonical-pinyin> <text> [--domain <name>]
   flower-settings dictionary domain <name> on|off
   flower-settings dictionary learning on|off
-  flower-settings dictionary word <add|pin|lower|hide|reset|delete> <canonical-pinyin> <text>
+  flower-settings dictionary word <add|pin|lower|hide|reset|forget|delete> <canonical-pinyin> <text>
   flower-settings dictionary clear-learning
   flower-settings unicode U+<hex>
 
@@ -55,6 +55,7 @@ const USAGE: &str = "Flower 设置程序
 导入/导出使用三列 TSV（拼音、文字、正整数权重）；读音以单引号分音。
 选词顺序默认本地保存；成功选中前移一位，完整逐段组词可记忆。
 关闭停止新增；清空删除自动词和排序，保留手工个人词条及专业词库。
+word forget 只清除该读音下的自动学习，保留手工词和置顶、降权或隐藏设置。
 修改后请重新切换到 Flower 输入法使设置生效。";
 
 #[derive(Debug, PartialEq)]
@@ -157,6 +158,7 @@ fn parse(args: &[OsString]) -> Result<Command, String> {
                     "lower" => WordAction::Prefer(CandidatePreference::Lower),
                     "hide" => WordAction::Prefer(CandidatePreference::Hide),
                     "reset" => WordAction::Reset,
+                    "forget" => WordAction::Forget,
                     "delete" => WordAction::Delete,
                     _ => return Err("个人词操作无效。".to_owned()),
                 };
@@ -540,6 +542,11 @@ mod tests {
         assert!(command(&["dictionary", "status", "--help"]).is_err());
         assert!(command(&["--help", "extra"]).is_err());
         assert!(command(&["dictionary", "learning", "yes"]).is_err());
+        assert_eq!(
+            command(&["dictionary", "word", "forget", "hui'yi", "会议"]).unwrap(),
+            Command::Word(WordAction::Forget, "hui'yi".into(), "会议".into())
+        );
+        assert!(command(&["dictionary", "word", "forget", "hui'yi"]).is_err());
         assert!(command(&["dictionary", "import", "a.tsv", "--domain"]).is_err());
         assert_eq!(
             command(&["dictionary", "remove", "ni'hao", "你好", "--domain", "医学"]).unwrap(),

@@ -126,6 +126,8 @@ pub enum WordAction {
     Add,
     Prefer(CandidatePreference),
     Reset,
+    /// Remove automatic evidence for this reading only, retaining manual edits.
+    Forget,
     Delete,
 }
 
@@ -980,12 +982,14 @@ impl DictionaryStore {
         let pinyin = normalize_pair(pinyin, text)?;
         self.update(true, |d| {
             let pair = |p: &str, t: &str| p == pinyin && t == text;
-            d.preferences.retain(|item| {
-                !pair(&item.pinyin, &item.text)
-                    && !(action == WordAction::Prefer(CandidatePreference::Pin)
-                        && item.preference == CandidatePreference::Pin
-                        && item.pinyin == pinyin)
-            });
+            if action != WordAction::Forget {
+                d.preferences.retain(|item| {
+                    !pair(&item.pinyin, &item.text)
+                        && !(action == WordAction::Prefer(CandidatePreference::Pin)
+                            && item.preference == CandidatePreference::Pin
+                            && item.pinyin == pinyin)
+                });
+            }
             match action {
                 WordAction::Add => {
                     if !d.entries.iter().any(|e| pair(&e.pinyin, &e.text)) {
@@ -1002,15 +1006,21 @@ impl DictionaryStore {
                     preference,
                 }),
                 WordAction::Reset => {}
-                WordAction::Delete => {
-                    d.entries.retain(|e| !pair(&e.pinyin, &e.text));
+                WordAction::Forget | WordAction::Delete => {
+                    if action == WordAction::Delete {
+                        d.entries.retain(|e| !pair(&e.pinyin, &e.text));
+                        d.word_links.retain(|e| e.prefix != text);
+                    }
                     d.auto_phrases.retain(|e| !pair(&e.pinyin, &e.text));
                     d.learned.retain(|e| !pair(&e.pinyin, &e.text));
                     d.recent_words.retain(|e| !pair(&e.pinyin, &e.text));
-                    d.word_links
-                        .retain(|e| !pair(&e.pinyin, &e.text) && e.prefix != text);
-                    d.rankings
-                        .retain(|r| !r.candidates.iter().any(|c| pair(&c.pinyin, &c.text)));
+                    d.word_links.retain(|e| !pair(&e.pinyin, &e.text));
+                    // The same reading may appear in full and abbreviated lists.
+                    // Preserve the relative order of every other identity.
+                    d.rankings.retain_mut(|order| {
+                        order.candidates.retain(|c| !pair(&c.pinyin, &c.text));
+                        !order.candidates.is_empty()
+                    });
                 }
             }
             Ok(true)
