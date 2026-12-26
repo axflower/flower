@@ -510,6 +510,18 @@ pub(super) fn spelling_link_bonus(left: &str, right: &str, reading: &str) -> i64
     bonus
 }
 
+// An invitation ending in 吧 refers to a specific place. Both the
+// fused verb (见面吧) and the split form (集合 | 吧) carry this cue.
+pub(super) fn invitation_bonus(place: &str, action: &str) -> i64 {
+    if matches!(action, "见面" | "集合" | "吃饭" | "开会")
+        && (place.ends_with("那里") || place.ends_with("那儿"))
+    {
+        896
+    } else {
+        0
+    }
+}
+
 fn phrase_link_bonus(prefix: &str, text: &str) -> i64 {
     let Some(last) = prefix.chars().next_back() else {
         return 0;
@@ -546,6 +558,50 @@ fn phrase_link_bonus(prefix: &str, text: &str) -> i64 {
         "电脑" | "手机" | "网站" | "网页" | "软件" if follows(&["打开", "关闭"]) => {
             1152
         }
+        // Choosing a venue and describing a hanging object share xuan'zai.
+        // Keep both readings available; score only the adjoining evidence.
+        "选在"
+            if matches!(
+                prefix,
+                "我们" | "你们" | "他们" | "大家" | "活动" | "会议" | "聚会" | "地点" | "时间"
+            ) =>
+        {
+            640
+        }
+        "哪里" | "哪儿" if follows(&["选在", "选择", "定在", "约在", "安排在"]) => {
+            896
+        }
+        "这里" | "这儿" | "那里" | "那儿"
+            if follows(&["选在", "选择", "定在", "约在", "安排在"]) =>
+        {
+            704
+        }
+        "心头" | "门口" | "空中" | "半空" | "半空中" | "头顶" | "头上" | "上方" | "上面"
+        | "左边" | "右边" | "中间" | "墙上" | "肩上" | "肩头"
+            if prefix.ends_with("悬在") =>
+        {
+            960
+        }
+        // A yes/no question or an invitation refers to a specific location.
+        // Handle both cuts of 在那里 | 吗 and 在 | 那里吗.
+        "那里吗" | "那儿吗" | "那里吧" | "那儿吧" if last == '在' => 1024,
+        "吗" | "吧" | "等你" | "等我" if follows(&["那里", "那儿"]) => 896,
+        "上班" | "工作"
+            if matches!(
+                prefix,
+                "我们在哪里"
+                    | "你在哪里"
+                    | "你们在哪里"
+                    | "我们在哪儿"
+                    | "你在哪儿"
+                    | "你们在哪儿"
+                    | "我在那里"
+                    | "我在那儿"
+            ) =>
+        {
+            384
+        }
+        "在哪里" | "在哪儿" if follows(&["请问", "请问你", "请问您"]) => 1024,
         // Courtesy prefix in a closing line: 请予以 | 确认.
         "确认" | "确认一下" | "考虑" if prefix.ends_with("请予以") => 1024,
         // A spoken instruction ending on the action: 到楼下 | 给我打电话.
@@ -690,7 +746,9 @@ fn phrase_link_bonus(prefix: &str, text: &str) -> i64 {
         {
             384
         }
-        _ => 0,
+        _ => text
+            .strip_suffix('吧')
+            .map_or(0, |verb| invitation_bonus(prefix, verb)),
     }
 }
 

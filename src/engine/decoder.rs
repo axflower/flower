@@ -715,7 +715,9 @@ fn pairs_supported(events: &[LearningEvent]) -> bool {
 fn sentence_opener(text: &str) -> bool {
     // A whole event may absorb a subject and a time word (我明天 | 去医院)
     // or a polite request (请帮我 | 确认). Keep unrelated nouns out.
-    if super::ranking::subject_time(text) || matches!(text, "请帮" | "请帮我") {
+    if super::ranking::subject_time(text)
+        || matches!(text, "请帮" | "请帮我" | "请问" | "请问你" | "请问您")
+    {
         return true;
     }
     [
@@ -1038,6 +1040,9 @@ fn choice_bonus(choice: &Choice, snapshot: &RankingSnapshot, prefix: &str) -> i6
             && is_object_pair(&choice.events[index - 2], &choice.events[index - 1])
         {
             bonus += SPOKEN_BOUNDARY_COST;
+        }
+        if index >= 2 && event.text == "吧" {
+            bonus += super::ranking::invitation_bonus(&choice.events[index - 2].text, previous);
         }
         bonus += super::ranking::dialogue_bonus(&event.pinyin, &event.text)
             + snapshot.word_bonus(&event.pinyin, &event.text)
@@ -2077,6 +2082,38 @@ mod tests {
         let choices = decode_ranked(&lexicon, "jianwangqiu", &snapshot, "");
         assert_eq!(choices[0].candidate.text, "捡网球");
         assert!(!choices.iter().any(|c| c.candidate.text == "见网球"));
+    }
+
+    #[test]
+    fn locations_use_neighboring_words_without_losing_the_other_reading() {
+        let lexicon = Lexicon::builtin().unwrap();
+        let snapshot = RankingSnapshot::default();
+        for (raw, expected) in [
+            ("womenxuanzainalijianmian", "我们选在哪里见面"),
+            ("huodongxuanzaibeijing", "活动选在北京"),
+            ("xuanzaixintou", "悬在心头"),
+            ("womenxuanzaikongzhong", "我们悬在空中"),
+            ("womenzainalijianmian", "我们在哪里见面"),
+            ("womenzainalijianmianba", "我们在那里见面吧"),
+            ("womenzainalijiheba", "我们在那里集合吧"),
+            ("nizainalima", "你在那里吗"),
+            ("qingwennizainalishangban", "请问你在哪里上班"),
+        ] {
+            let choices = decode_ranked(&lexicon, raw, &snapshot, "");
+            let first = choices
+                .iter()
+                .find(|c| c.consumed == raw.len())
+                .expect("complete candidate");
+            assert_eq!(first.candidate.text, expected, "{raw}");
+            assert_eq!(first.candidate.comment.replace('\'', ""), raw);
+        }
+        let choices = decode_ranked(&lexicon, "xuanzainali", &snapshot, "");
+        for alternative in ["选在哪里", "选在那里", "悬在那里"] {
+            assert!(
+                choices.iter().any(|c| c.candidate.text == alternative),
+                "{alternative}"
+            );
+        }
     }
 
     #[test]

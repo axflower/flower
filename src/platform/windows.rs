@@ -13906,7 +13906,7 @@ mod windows_exports {
                     ("xiaanzaizainalishangban", "下岸再在那里上班", None),
                     ("xinzaizainalishangban", "新栽在哪里上班", None),
                     ("xianzaizainalishangban", "现在在哪里上班", None),
-                    ("womenxuanzainalijianmian", "我们悬在那里见面", None),
+                    ("womenxuanzainalijianmian", "我们选在哪里见面", None),
                 ] {
                     if overlap
                         && ![
