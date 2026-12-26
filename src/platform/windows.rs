@@ -5754,35 +5754,33 @@ mod windows_exports {
                     if ranking_data.auto_phrases != *active.auto_phrases {
                         ranking_data.auto_phrases.clone_from(&active.auto_phrases);
                     }
-                    let index = ranking_data
-                        .remember_commit(&events, &phrase_events, &word_events, &word_prefix)
-                        .and_then(|()| {
-                            if ranking_data.auto_phrases == *active.auto_phrases {
-                                Ok(active.auto_phrase_lexicon.clone())
+                    let staged = ranking_data
+                        .with_commit(&events, &phrase_events, &word_events, &word_prefix)
+                        .and_then(|data| {
+                            let index = if data.auto_phrases == *active.auto_phrases {
+                                active.auto_phrase_lexicon.clone()
                             } else {
-                                auto_phrase_index(&ranking_data.auto_phrases)
+                                auto_phrase_index(&data.auto_phrases)?
+                            };
+                            // A refused batch must not change the next candidate
+                            // list. Never block the host waiting for disk I/O.
+                            if let Some(worker) = active.learning.as_ref() {
+                                worker.submit_selection_commit(
+                                    &events,
+                                    &phrase_events,
+                                    &word_events,
+                                    &word_prefix,
+                                )?;
                             }
+                            Ok((data, index))
                         });
-                    match index {
-                        Ok(index) => {
+                    match staged {
+                        Ok((ranking_data, index)) => {
                             active.rankings = Arc::new(ranking_data.rankings.clone());
                             active.auto_phrases = Arc::new(ranking_data.auto_phrases.clone());
                             active.ranking_snapshot = Arc::new(ranking_data.ranking_snapshot());
                             active.ranking_data = ranking_data;
                             active.auto_phrase_lexicon = index;
-                            if let Some(worker) = active.learning.as_ref() {
-                                if worker
-                                    .submit_selection_commit(
-                                        &events,
-                                        &phrase_events,
-                                        &word_events,
-                                        &word_prefix,
-                                    )
-                                    .is_err()
-                                {
-                                    active.local_data_error = true;
-                                }
-                            }
                         }
                         _ => active.local_data_error = true,
                     }
@@ -11034,7 +11032,9 @@ mod windows_exports {
             ));
             assert!(!path.exists());
             let store = DictionaryStore::new(&path);
-            for restored in [false, true] {
+            // Failed queue admission must leave a successful host commit
+            // visible without publishing an unpersisted personal preference.
+            for (restored, stopped) in [(false, true), (false, false), (true, false)] {
                 let scope: IUnknown = TestScope(vec![0]).into();
                 let owner: IUnknown = ScopeOwner {
                     value: RefCell::new(VARIANT::from(scope)),
@@ -11056,6 +11056,9 @@ mod windows_exports {
                     active.ranking_data = data.clone();
                     active.learning =
                         Some(LearningWorker::start(store.clone(), data.generation).unwrap());
+                    if stopped {
+                        active.learning.as_mut().unwrap().shutdown().unwrap();
+                    }
                 }
                 let sink: ITfKeyEventSink = service.cast().unwrap();
                 for key in b"HUIYI" {
@@ -11079,14 +11082,19 @@ mod windows_exports {
                     }
                     assert_eq!(
                         candidates()[0].text,
-                        "回忆",
+                        if stopped { "会议" } else { "回忆" },
                         "next input in the same context"
                     );
                 }
                 send_key(&sink, &host.context, 0x1B);
                 let mut active = shared.borrow_mut().take().unwrap();
                 active.learning.as_mut().unwrap().shutdown().unwrap();
-                assert!(!active.local_data_error);
+                assert_eq!(active.local_data_error, stopped);
+                if stopped {
+                    assert!(active.ranking_data.learned.is_empty());
+                    assert!(active.rankings.is_empty());
+                    assert!(!path.exists());
+                }
             }
             let persisted = store.load().unwrap();
             assert_eq!(

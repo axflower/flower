@@ -290,6 +290,43 @@ fn old_schemas_preserve_all_fields_without_rewriting() {
 }
 
 #[test]
+fn rejected_in_memory_learning_keeps_the_entire_previous_snapshot() {
+    use flower::user_dictionary::{DictionaryEntry, UserDictionary, MAX_RECORDS};
+    let full = UserDictionary {
+        entries: (0..MAX_RECORDS as u32)
+            .map(|n| DictionaryEntry {
+                pinyin: "ni'hao".into(),
+                text: format!(
+                    "{}{}",
+                    char::from_u32(0x4e00 + n / 20000).unwrap(),
+                    char::from_u32(0x4e00 + n % 20000).unwrap()
+                ),
+                weight: 1,
+            })
+            .collect(),
+        ..Default::default()
+    };
+    for batch in 0..3 {
+        let mut data = full.clone();
+        let result = match batch {
+            0 => data.remember_commit(&[promotion(1)], &[], &[], ""),
+            1 => data.remember_commit(&[], &[event()], &[event()], "之前"),
+            _ => data.remember_selection(&[event()], "之前"),
+        };
+        assert!(matches!(result, Err(DictionaryError::LimitExceeded)));
+        assert!(
+            data == full,
+            "rejected batch {batch} mutated the live snapshot"
+        );
+        data.entries.truncate(1);
+        data.remember_commit(&[promotion(1)], &[event()], &[event()], "之前")
+            .unwrap();
+        assert_eq!(data.selection_sequence, 1);
+        assert_eq!(data.learned[0].count, 1);
+    }
+}
+
+#[test]
 fn compound_commit_is_atomic_and_worker_drains_with_generation_gates() {
     let fixture = Fixture::new();
     let store = fixture.store();

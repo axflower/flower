@@ -189,6 +189,7 @@ impl UserDictionary {
         snapshot
     }
 
+    /// Publish all learning evidence together or leave this snapshot unchanged.
     pub fn remember_commit(
         &mut self,
         promotions: &[PromotionEvent],
@@ -196,17 +197,32 @@ impl UserDictionary {
         words: &[LearningEvent],
         prefix: &str,
     ) -> Result<(), DictionaryError> {
+        *self = self
+            .clone()
+            .with_commit(promotions, phrases, words, prefix)?;
+        Ok(())
+    }
+
+    // Windows already stages a private snapshot. Take ownership of that copy
+    // so its edit path does not clone the entire dictionary twice.
+    pub(crate) fn with_commit(
+        mut self,
+        promotions: &[PromotionEvent],
+        phrases: &[LearningEvent],
+        words: &[LearningEvent],
+        prefix: &str,
+    ) -> Result<Self, DictionaryError> {
         validate_selection_commit(promotions, phrases, words, prefix)?;
         self.apply_commit(promotions, phrases, words, prefix)?;
         self.validate()?;
-        if serde_json::to_vec_pretty(self)
+        if serde_json::to_vec_pretty(&self)
             .map_err(|_| DictionaryError::InvalidData)?
             .len()
             > MAX_FILE_BYTES
         {
             return Err(DictionaryError::LimitExceeded);
         }
-        Ok(())
+        Ok(self)
     }
 
     // Callers validate the entire batch before mutation, then validate and
@@ -229,19 +245,17 @@ impl UserDictionary {
         Ok(())
     }
 
-    /// Called on a private transaction snapshot, after the successful-edit gate.
-    /// The store invokes this only while holding its interprocess update lock.
+    /// Apply a successful selection with the same atomic size and data checks
+    /// as a compound commit.
     pub fn remember_selection(
         &mut self,
         events: &[LearningEvent],
         prefix: &str,
     ) -> Result<(), DictionaryError> {
-        validate_selection(events, prefix)?;
         if events.is_empty() {
-            return Ok(());
+            return validate_selection(events, prefix);
         }
-        self.apply_selection(events, prefix);
-        self.validate()
+        self.remember_commit(&[], &[], events, prefix)
     }
 
     fn apply_selection(&mut self, events: &[LearningEvent], prefix: &str) {
