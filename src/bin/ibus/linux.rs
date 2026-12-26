@@ -65,9 +65,15 @@ unsafe extern "C" fn flower_ibus_key(
 ) -> c_int {
     // SAFETY: This is the owning IBus object's live router or null on init failure.
     if let Some(router) = unsafe { router.as_mut() } {
-        if let Some(update) = process_key(router, keyval, state) {
-            publish(engine, router, &update);
-            return 1;
+        match process_key(router, keyval, state) {
+            Ok(Some(update)) => {
+                publish(engine, router, &update);
+                return 1;
+            }
+            // Keep the current preedit intact. Returning 0 would let the
+            // application insert a stray character ahead of it.
+            Err(flower::EngineError::InputTooLong) => return 1,
+            Ok(None) | Err(_) => {}
         }
     }
     0

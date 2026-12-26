@@ -218,6 +218,21 @@ int main(void)
     g_assert_cmpstr(state.commit, ==, "‘");
     g_assert_cmpuint(state.commit_count, ==, 13);
 
+    // An additional letter or separator must not escape into the host.
+    for (guint i = 0; i < 128; ++i)
+        key(context, IBUS_KEY_z, 0, TRUE);
+    g_assert_cmpuint(g_utf8_strlen(state.preedit, -1), ==, 128);
+    key(context, IBUS_KEY_x, 0, TRUE);
+    key(context, '\'', 0, TRUE);
+    key(context, IBUS_KEY_x, IBUS_CONTROL_MASK, FALSE);
+    g_assert_cmpuint(g_utf8_strlen(state.preedit, -1), ==, 128);
+    key(context, IBUS_KEY_BackSpace, 0, TRUE);
+    key(context, IBUS_KEY_x, 0, TRUE);
+    g_assert_true(g_str_has_suffix(state.preedit, "zx"));
+    key(context, IBUS_KEY_Escape, 0, TRUE);
+    g_assert_cmpstr(state.preedit, ==, "");
+    g_assert_cmpuint(state.commit_count, ==, 13);
+
     ibus_input_context_focus_out(context);
     g_free(state.preedit);
     g_free(state.commit);

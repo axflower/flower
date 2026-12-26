@@ -392,9 +392,7 @@ impl PinyinSession {
                     && self.raw.as_bytes()[self.raw_caret - 1] != b'\''
                     && self.raw.as_bytes().get(self.raw_caret) != Some(&b'\'')
                 {
-                    if self.raw.len() + self.confirmed.iter().map(|s| s.raw.len()).sum::<usize>()
-                        >= 128
-                    {
+                    if self.at_input_limit() {
                         return Err(EngineError::InputTooLong);
                     }
                     self.pending_learning.clear();

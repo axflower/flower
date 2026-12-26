@@ -6509,11 +6509,13 @@ mod windows_exports {
             None => Ok(entry.router.commit_raw()),
         } {
             Ok(update) => update,
-            Err(_) => {
+            Err(error) => {
                 if let Some(old_entry) = old_entry {
                     restore_activation_context(shared, token, key, old_entry);
                 }
-                return Ok(FALSE);
+                // A full spelling still owns the key. Forwarding the next
+                // letter would insert it outside the live composition.
+                return Ok(BOOL::from(error == crate::EngineError::InputTooLong));
             }
         };
 
@@ -6804,7 +6806,10 @@ mod windows_exports {
                 .get(&key)
                 .filter(|e| !e.composition_terminated())
             {
-                return Ok(BOOL::from(entry.router.test_key(event).unwrap_or(false)));
+                return Ok(BOOL::from(matches!(
+                    entry.router.test_key(event),
+                    Ok(true) | Err(crate::EngineError::InputTooLong)
+                )));
             }
             // No context yet. Predict from an empty router, never load data.
             let Ok(router) = EngineRouter::from_lexicon(
@@ -10504,6 +10509,42 @@ mod windows_exports {
                 assert!(implementation.trace.borrow().contains(&"set-text"));
                 assert!(implementation.trace.borrow().contains(&"set-selection"));
                 assert!(!implementation.locked.get());
+                shared.borrow_mut().take();
+            }
+
+            #[test]
+            fn native_host_boundary_full_spelling_is_not_forwarded() {
+                unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }
+                    .ok()
+                    .unwrap();
+                let _apartment = Apartment;
+                let (host, store) = writable_document();
+                let (service, shared) = basic_service(&host);
+                let sink: ITfKeyEventSink = service.cast().unwrap();
+                let implementation = unsafe { <ITextStoreACP as AsImpl<Store>>::as_impl(&store) };
+                for _ in 0..128 {
+                    send_key(&sink, &host.context, b'Z');
+                }
+                send_key(&sink, &host.context, 0x25);
+                assert_eq!(read_selection(&host), 127);
+                implementation.trace.borrow_mut().clear();
+                for key in [b'X', 0xde] {
+                    send_key(&sink, &host.context, key);
+                }
+                assert!(!implementation.trace.borrow().contains(&"set-text"));
+                assert!(!implementation.trace.borrow().contains(&"set-selection"));
+                assert_eq!(read_document(&host, None), "z".repeat(128));
+                assert_eq!(read_selection(&host), 127);
+                send_key(&sink, &host.context, 0x08);
+                send_key(&sink, &host.context, b'X');
+                send_key(&sink, &host.context, 0x0d);
+                assert_eq!(read_document(&host, None), "z".repeat(126) + "xz");
+                assert_eq!(read_selection(&host), 128);
+                assert!(
+                    !shared.borrow().as_ref().unwrap().contexts[&context_key(&host.context)]
+                        .router
+                        .is_composing()
+                );
                 shared.borrow_mut().take();
             }
 

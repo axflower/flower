@@ -19,8 +19,10 @@ pub(super) fn process_key(
     router: &mut EngineRouter,
     keyval: u32,
     state: u32,
-) -> Option<CompositionUpdate> {
-    let event = map_key(keyval, state)?;
+) -> Result<Option<CompositionUpdate>, EngineError> {
+    let Some(event) = map_key(keyval, state) else {
+        return Ok(None);
+    };
     const LOCK: u32 = 1 << 1;
     if let Key::Char(ch) = event.key {
         // IBus has already resolved Caps Lock (including Shift + Lock).
@@ -29,11 +31,11 @@ pub(super) fn process_key(
             && (state & LOCK != 0 || (ch.is_ascii_uppercase() && !event.modifiers.shift))
         {
             if !router.is_composing() {
-                return None;
+                return Ok(None);
             }
             let mut update = router.commit_raw();
-            update.commit.as_mut()?.push(ch);
-            return Some(update);
+            update.commit.get_or_insert_with(String::new).push(ch);
+            return Ok(Some(update));
         }
     }
     // Without surrounding text we cannot distinguish a period from a decimal
@@ -41,12 +43,10 @@ pub(super) fn process_key(
     if !router.is_composing()
         && matches!(event.key, Key::Char(c) if c.is_ascii_punctuation() && c != '\'')
     {
-        return None;
+        return Ok(None);
     }
-    router
-        .process_key(event)
-        .ok()
-        .filter(|update| update.handled)
+    let update = router.process_key(event)?;
+    Ok(update.handled.then_some(update))
 }
 
 // IBus keysyms follow X11. Map the layout-resolved keyval, not the hardware

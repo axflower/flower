@@ -83,6 +83,14 @@ fn windows_punctuation_and_numpad_preserve_modifiers() {
 #[path = "../src/bin/ibus/input.rs"]
 mod ibus_input;
 
+fn ibus_key(
+    router: &mut flower::EngineRouter,
+    keyval: u32,
+    state: u32,
+) -> Option<flower::CompositionUpdate> {
+    ibus_input::process_key(router, keyval, state).unwrap()
+}
+
 fn composing_ni(page_size: usize) -> PinyinSession {
     let mut session =
         PinyinSession::from_lexicon_tsv("ni\t你\t100\nni\t泥\t90", page_size).unwrap();
@@ -154,13 +162,49 @@ fn shifted_keypad_paging_shortcuts_stay_with_the_host() {
 }
 
 #[test]
+fn ibus_full_composition_keeps_selected_prefix_and_edits_in_order() {
+    let mut r = flower::EngineRouter::from_lexicon_tsv("ni\t你\t100", 7).unwrap();
+    for c in "niz".chars() {
+        ibus_key(&mut r, c.into(), 0).unwrap();
+    }
+    assert!(ibus_key(&mut r, '1'.into(), 0).unwrap().commit.is_none());
+    for _ in 1..126 {
+        ibus_key(&mut r, 'z'.into(), 0).unwrap();
+    }
+    let original = "你".to_owned() + &"z".repeat(126);
+    assert_eq!(r.preedit(), original);
+    for c in ['x', '\''] {
+        assert_eq!(
+            ibus_input::process_key(&mut r, c.into(), 0),
+            Err(flower::EngineError::InputTooLong)
+        );
+        assert_eq!(r.preedit(), original);
+    }
+    assert!(ibus_key(&mut r, 'x'.into(), 1 << 2).is_none());
+    assert!(r.pending_learning().is_empty());
+    let mut caps = r.clone();
+    let literal = ibus_key(&mut caps, 'X'.into(), 2).unwrap();
+    assert_eq!(
+        literal.commit,
+        Some("ni".to_owned() + &"z".repeat(126) + "X")
+    );
+    assert!(caps.pending_learning().is_empty());
+    ibus_key(&mut r, 0xff08, 0).unwrap();
+    let edited = ibus_key(&mut r, 'x'.into(), 0).unwrap();
+    assert_eq!(edited.preedit, "你".to_owned() + &"z".repeat(125) + "x");
+    let commit = ibus_key(&mut r, 0xff0d, 0).unwrap();
+    assert_eq!(commit.commit, Some(edited.preedit));
+    assert!(r.pending_learning().is_empty());
+}
+
+#[test]
 fn ibus_layout_resolved_digits_and_symbols_are_not_shifted_twice() {
     for (symbol, expected) in [('2', "泥"), ('@', "你@"), ('!', "你！")] {
         let mut r = flower::EngineRouter::from_lexicon_tsv("ni\t你\t100\nni\t泥\t90", 7).unwrap();
         for c in "ni".chars() {
-            ibus_input::process_key(&mut r, c.into(), 0).unwrap();
+            ibus_key(&mut r, c.into(), 0).unwrap();
         }
-        let event = ibus_input::process_key(&mut r, symbol.into(), 1).unwrap();
+        let event = ibus_key(&mut r, symbol.into(), 1).unwrap();
         assert_eq!(event.commit.as_deref(), Some(expected));
         assert!(!r.is_composing());
     }
@@ -170,16 +214,16 @@ fn ibus_layout_resolved_digits_and_symbols_are_not_shifted_twice() {
 fn ibus_caps_lock_preserves_case_and_unfinished_spelling() {
     let mut r = flower::EngineRouter::from_lexicon_tsv("ni\t你\t100", 7).unwrap();
     for (symbol, mask) in [('N', 2), ('n', 3), ('N', 0)] {
-        assert!(ibus_input::process_key(&mut r, symbol.into(), mask).is_none());
+        assert!(ibus_key(&mut r, symbol.into(), mask).is_none());
         assert!(!r.is_composing());
         for c in "ni".chars() {
-            ibus_input::process_key(&mut r, c.into(), 0).unwrap();
+            ibus_key(&mut r, c.into(), 0).unwrap();
         }
         for flag in [1 << 2, 1 << 3, 1 << 6, 1 << 30] {
-            assert!(ibus_input::process_key(&mut r, symbol.into(), mask | flag).is_none());
+            assert!(ibus_key(&mut r, symbol.into(), mask | flag).is_none());
             assert_eq!(r.pending_input(), "ni");
         }
-        let event = ibus_input::process_key(&mut r, symbol.into(), mask).unwrap();
+        let event = ibus_key(&mut r, symbol.into(), mask).unwrap();
         assert_eq!(event.commit, Some(format!("ni{symbol}")));
         assert!(!r.is_composing());
         assert!(r.pending_learning().is_empty() && r.pending_promotions().is_empty());
@@ -190,18 +234,18 @@ fn ibus_caps_lock_preserves_case_and_unfinished_spelling() {
 fn ibus_leaves_idle_separators_in_the_host() {
     let mut router = flower::EngineRouter::from_lexicon_tsv("ni\t你\t100", 9).unwrap();
     for c in "3.14 12:30 // \\ _".chars() {
-        assert!(ibus_input::process_key(&mut router, c.into(), 0).is_none());
+        assert!(ibus_key(&mut router, c.into(), 0).is_none());
     }
     for c in "https".chars() {
-        ibus_input::process_key(&mut router, c.into(), 0).unwrap();
+        ibus_key(&mut router, c.into(), 0).unwrap();
     }
-    let prefix = ibus_input::process_key(&mut router, ':'.into(), 1).unwrap();
+    let prefix = ibus_key(&mut router, ':'.into(), 1).unwrap();
     assert_eq!(prefix.commit.as_deref(), Some("https:"));
-    assert!(ibus_input::process_key(&mut router, '/'.into(), 0).is_none());
+    assert!(ibus_key(&mut router, '/'.into(), 0).is_none());
     for c in "ni".chars() {
-        ibus_input::process_key(&mut router, c.into(), 0).unwrap();
+        ibus_key(&mut router, c.into(), 0).unwrap();
     }
-    let update = ibus_input::process_key(&mut router, '.'.into(), 0).unwrap();
+    let update = ibus_key(&mut router, '.'.into(), 0).unwrap();
     assert_eq!(update.commit.as_deref(), Some("你。"));
 }
 
@@ -220,7 +264,7 @@ fn ibus_ranks_offline_words_and_commits_the_displayed_choice() {
         ] {
             let mut last = None;
             for c in raw.chars() {
-                last = ibus_input::process_key(&mut router, c.into(), 0);
+                last = ibus_key(&mut router, c.into(), 0);
             }
             let view = ibus_input::LookupView::new(&router, &last.unwrap()).unwrap();
             assert_eq!(view.cursor, 0);
@@ -230,7 +274,7 @@ fn ibus_ranks_offline_words_and_commits_the_displayed_choice() {
                 expected,
                 "{raw}/{size}"
             );
-            let committed = ibus_input::process_key(&mut router, 0x20, 0).unwrap();
+            let committed = ibus_key(&mut router, 0x20, 0).unwrap();
             assert_eq!(committed.commit.as_deref(), Some(expected), "{raw}/{size}");
             assert!(!router.is_composing());
         }
