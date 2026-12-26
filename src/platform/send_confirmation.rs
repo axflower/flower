@@ -382,9 +382,16 @@ mod tests {
         )
         .unwrap());
         assert!(confirmation_required(Some(&store)));
-        let mut latest = store.load().unwrap();
-        latest.writing_shortcuts.draft.key = 0x33;
+        let original = store.load().unwrap();
+        let mut latest = original.clone();
+        latest.writing_shortcuts.draft = latest.writing_shortcuts.expand.unwrap();
         latest.online_polish.enabled = true;
+        assert!(matches!(
+            store.save(&latest),
+            Err(crate::settings::SettingsError::InvalidWritingShortcuts)
+        ));
+        assert_eq!(store.load().unwrap(), original);
+        latest.writing_shortcuts.draft.key = 0x34;
         store.save(&latest).unwrap();
         assert!(apply_decision(
             Some(&store),

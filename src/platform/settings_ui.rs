@@ -134,6 +134,13 @@ const SYMBOL_CATEGORY_INDEX: usize = 4;
 const SYMBOL_SHORTCUT_LABEL_ID: i32 = 425;
 const SYMBOL_CATEGORY_LABEL_ID: i32 = 426;
 const SYMBOL_HINT_ID: i32 = 427;
+const SHORTCUT_LABELS: [&str; 4] = ["AI 帮写", "AI 润色", "AI 扩写", "特殊符号"];
+const WRITING_SHORTCUT_HINT: PCWSTR = windows::core::w!(
+    "点击右侧按键录制，按 Esc 取消。修改或恢复默认后请保存。\n录制扩写快捷键时，单按 Backspace 或 Delete 可停用该快捷键。\n快捷键仅在使用 Flower 时有效。单独的 Ctrl 组合留给当前应用。\nWindows 可能会优先处理 Win 组合或 Ctrl+Space。"
+);
+const SYMBOL_SHORTCUT_HINT: PCWSTR = windows::core::w!(
+    "点击上方按键录制，按 Esc 取消。单按 Backspace 或 Delete 可停用快捷键。\n点击下方符号可插入到刚才打字的位置，输入时也可按快捷键打开符号面板。"
+);
 const SHORTCUT_IDS: [i32; 4] = [
     DRAFT_SHORTCUT_ID,
     411,
@@ -987,6 +994,45 @@ fn settings_key_route(
     SettingsKeyRoute::Command(command)
 }
 
+fn restore_shortcut_hints(c: SettingsControls) {
+    use windows::Win32::UI::WindowsAndMessaging::SetWindowTextW;
+    unsafe {
+        let _ = SetWindowTextW(c.shortcut_hint, WRITING_SHORTCUT_HINT);
+        let _ = SetWindowTextW(c.symbol_hint, SYMBOL_SHORTCUT_HINT);
+    }
+}
+
+fn shortcut_error(
+    index: usize,
+    value: WritingShortcut,
+    writing: WritingShortcuts,
+    symbol: Option<WritingShortcut>,
+) -> String {
+    let bindings = [
+        Some(writing.draft),
+        Some(writing.polish),
+        writing.expand,
+        symbol,
+    ];
+    if let Some((other, _)) = bindings
+        .into_iter()
+        .enumerate()
+        .find(|(i, v)| *i != index && *v == Some(value))
+    {
+        format!(
+            "{} 已分配给「{}」，原值未更改。",
+            value.label(),
+            SHORTCUT_LABELS[other]
+        )
+    } else if value == WritingShortcut::new(0x46, 5) {
+        "Ctrl+Shift+F 已用于简繁切换，原值未更改。".into()
+    } else if value.modifiers == crate::settings::SHORTCUT_CTRL {
+        "单独的 Ctrl 组合留给当前应用，原值未更改。".into()
+    } else {
+        "组合不支持或已由系统保留，原值未更改。".into()
+    }
+}
+
 fn capture_shortcut(hwnd: HWND, state: &RefCell<SettingsUiState>, message: &MSG) -> bool {
     use windows::Win32::UI::Input::KeyboardAndMouse::{GetFocus, GetKeyState};
     use windows::Win32::UI::WindowsAndMessaging::{WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP};
@@ -1042,10 +1088,11 @@ fn capture_shortcut(hwnd: HWND, state: &RefCell<SettingsUiState>, message: &MSG)
         state.borrow_mut().controls.pending_modifiers |= mods;
         return true;
     }
-    // The symbol chord may be switched off: Backspace or Delete clears it.
-    if index == 3 && down && !modifier && matches!(key, 0x08 | 0x2e) {
+    // Only a bare key clears an optional chord. Modified keys still go
+    // through the normal collision and reserved-key checks below.
+    if matches!(index, 2 | 3) && down && mods == 0 && matches!(key, 0x08 | 0x2e) {
         restore();
-        select_symbol_shortcut(c, None);
+        show_shortcut_control(c.shortcuts[index], None);
         return true;
     }
     let value = if modifier && !down && mods == 0 && c.pending_modifiers != 0 {
@@ -1079,14 +1126,15 @@ fn capture_shortcut(hwnd: HWND, state: &RefCell<SettingsUiState>, message: &MSG)
             select_shortcuts(c, values);
             select_symbol_shortcut(c, symbol);
         } else {
-            let text = wide_null("组合不支持、为系统保留或与另一功能冲突；原值未更改。");
+            let text = wide_null(&shortcut_error(index, value, values, symbol));
+            let hint = if index == 3 {
+                c.symbol_hint
+            } else {
+                c.shortcut_hint
+            };
             unsafe {
                 let _ = windows::Win32::UI::WindowsAndMessaging::SetWindowTextW(
-                    c.shortcut_hint,
-                    PCWSTR(text.as_ptr()),
-                );
-                let _ = windows::Win32::UI::WindowsAndMessaging::SetWindowTextW(
-                    c.symbol_hint,
+                    hint,
                     PCWSTR(text.as_ptr()),
                 );
             }
@@ -1397,8 +1445,12 @@ unsafe fn handle_settings_message(
                         .position(|id| *id == control_id)
                         .unwrap();
                     let c = state.borrow().controls;
+                    restore_shortcut_hints(c);
                     if let Ok(values) = read_shortcuts(c) {
                         select_shortcuts(c, values);
+                    }
+                    if let Ok(symbol) = read_symbol_shortcut(c) {
+                        select_symbol_shortcut(c, symbol);
                     }
                     state.borrow_mut().controls.recording = Some(index);
                     state.borrow_mut().controls.pending_modifiers = 0;
@@ -1414,11 +1466,10 @@ unsafe fn handle_settings_message(
             } else if control_id == RESET_SHORTCUTS_ID && notification == BN_CLICKED {
                 if let Some(state) = unsafe { settings_state_pointer(hwnd).as_ref() } {
                     state.borrow_mut().controls.recording = None;
-                    select_shortcuts(state.borrow().controls, WritingShortcuts::default());
-                    select_symbol_shortcut(
-                        state.borrow().controls,
-                        Some(crate::settings::DEFAULT_SYMBOL_SHORTCUT),
-                    );
+                    let c = state.borrow().controls;
+                    select_shortcuts(c, WritingShortcuts::default());
+                    select_symbol_shortcut(c, Some(crate::settings::DEFAULT_SYMBOL_SHORTCUT));
+                    restore_shortcut_hints(c);
                 }
             } else if control_id == 392 && notification == BN_CLICKED {
                 if let Some(state) = unsafe { settings_state_pointer(hwnd).as_ref() } {
@@ -2292,10 +2343,7 @@ fn initialize_controls(hwnd: HWND, state: &RefCell<SettingsUiState>) -> Result<(
         433,
     )?;
     state.borrow_mut().controls.shortcut_title = title;
-    for (index, caption) in ["AI 帮写", "AI 润色", "AI 扩写", "特殊符号"]
-        .into_iter()
-        .enumerate()
-    {
+    for (index, caption) in SHORTCUT_LABELS.into_iter().enumerate() {
         let text = wide_null(caption);
         let label = create_control(
             hwnd,
@@ -2331,9 +2379,14 @@ fn initialize_controls(hwnd: HWND, state: &RefCell<SettingsUiState>) -> Result<(
         RESET_SHORTCUTS_ID,
     )?;
     state.borrow_mut().controls.reset_shortcuts = reset;
-    let hint = create_control(hwnd, instance, windows::core::w!("STATIC"),
-        windows::core::w!("点击右侧按键录制组合，按 Esc 取消。恢复默认后也需保存。\n\n快捷键仅在使用 Flower 时有效。单独的 Ctrl 组合留给当前应用。\nWindows 可能会优先处理 Win 组合或 Ctrl+Space。"),
-        WS_CHILD.0 | WS_VISIBLE.0, 422)?;
+    let hint = create_control(
+        hwnd,
+        instance,
+        windows::core::w!("STATIC"),
+        WRITING_SHORTCUT_HINT,
+        WS_CHILD.0 | WS_VISIBLE.0,
+        422,
+    )?;
     state.borrow_mut().controls.shortcut_hint = hint;
     select_shortcuts(state.borrow().controls, settings.writing_shortcuts);
     // 「特殊符号」页：快捷键录制 + 分类下拉 + 可直接点击的 8 x 5 符号网格。
@@ -2341,7 +2394,7 @@ fn initialize_controls(hwnd: HWND, state: &RefCell<SettingsUiState>) -> Result<(
         hwnd,
         instance,
         windows::core::w!("STATIC"),
-        windows::core::w!("点击上方按键录制组合，按 Esc 取消，按 Backspace 或 Delete 停用。\n点下方符号即插入到刚才打字的光标处；输入时也可按快捷键呼出符号面板。"),
+        SYMBOL_SHORTCUT_HINT,
         WS_CHILD.0 | WS_VISIBLE.0,
         SYMBOL_HINT_ID,
     )?;
@@ -4774,6 +4827,37 @@ mod tests {
     }
 
     #[test]
+    fn shortcut_errors_identify_the_conflicting_action_and_reserved_keys() {
+        let writing = WritingShortcuts::default();
+        let symbol = crate::settings::DEFAULT_SYMBOL_SHORTCUT;
+        for (owner, key) in [
+            writing.draft,
+            writing.polish,
+            writing.expand.unwrap(),
+            symbol,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            for recording in 0..SHORTCUT_IDS.len() {
+                if recording == owner {
+                    continue;
+                }
+                let warning = shortcut_error(recording, key, writing, Some(symbol));
+                assert!(warning.contains(SHORTCUT_LABELS[owner]));
+                assert!(warning.contains(&key.label()));
+            }
+        }
+        for (key, reason) in [
+            (WritingShortcut::new(0x46, 5), "简繁切换"),
+            (WritingShortcut::new(0x20, 1), "当前应用"),
+            (WritingShortcut::new(0x73, 2), "系统保留"),
+        ] {
+            assert!(shortcut_error(0, key, writing, Some(symbol)).contains(reason));
+        }
+    }
+
+    #[test]
     fn settings_symbol_grid_stays_inside_the_content_column() {
         let mut rects = Vec::new();
         for cell in 0..SYMBOL_CELLS {
@@ -5686,7 +5770,77 @@ mod tests {
                 LPARAM(0),
             );
         };
-        select_shortcuts(c, WritingShortcuts::default());
+        let text = |control| {
+            let mut buffer = [0; 256];
+            let len = unsafe { GetWindowTextW(control, &mut buffer) } as usize;
+            String::from_utf16(&buffer[..len]).unwrap()
+        };
+        let reset = || unsafe {
+            SendMessageW(
+                hwnd,
+                WM_COMMAND,
+                WPARAM(RESET_SHORTCUTS_ID as usize),
+                LPARAM(0),
+            );
+        };
+        let writing_hint = text(c.shortcut_hint);
+        let symbol_hint = text(c.symbol_hint);
+        let defaults = WritingShortcuts::default();
+        select_shortcuts(c, defaults);
+        select_symbol_shortcut(c, Some(crate::settings::DEFAULT_SYMBOL_SHORTCUT));
+        begin(0);
+        assert!(send(0, 0x33, 5, true));
+        assert_eq!(read_shortcuts(c).unwrap(), defaults);
+        assert!(text(c.shortcut_hint).contains("AI 扩写"));
+        assert_eq!(text(c.symbol_hint), symbol_hint);
+        begin(2);
+        assert_eq!(text(c.shortcut_hint), writing_hint);
+        assert!(send(2, 0x08, 5, true));
+        assert_eq!(
+            read_shortcuts(c).unwrap().expand,
+            Some(WritingShortcut::new(0x08, 5))
+        );
+        for key in [0x08, 0x2e] {
+            begin(2);
+            assert!(send(2, key, 0, true));
+            assert_eq!(read_shortcuts(c).unwrap().expand, None);
+            assert_eq!(text(c.shortcuts[2]), "未设置");
+            begin(0);
+            assert!(send(0, 0x33, 5, true));
+            assert_eq!(read_shortcuts(c).unwrap().draft, defaults.expand.unwrap());
+            assert_eq!(text(c.shortcut_hint), writing_hint);
+            reset();
+            assert_eq!(read_shortcuts(c).unwrap(), defaults);
+        }
+        show_category(state, SYMBOL_CATEGORY_INDEX);
+        begin(3);
+        assert!(send(3, 0x31, 5, true));
+        assert!(text(c.symbol_hint).contains("AI 帮写"));
+        assert_eq!(text(c.shortcut_hint), writing_hint);
+        assert_eq!(
+            read_symbol_shortcut(c).unwrap(),
+            Some(crate::settings::DEFAULT_SYMBOL_SHORTCUT)
+        );
+        begin(3);
+        assert_eq!(text(c.symbol_hint), symbol_hint);
+        assert!(send(3, 0x2e, 5, true));
+        assert_eq!(
+            read_symbol_shortcut(c).unwrap(),
+            Some(WritingShortcut::new(0x2e, 5))
+        );
+        begin(3);
+        assert!(send(3, 0x2e, 0, true));
+        assert_eq!(read_symbol_shortcut(c).unwrap(), None);
+        begin(3);
+        assert!(send(3, 0x46, 5, true));
+        assert!(text(c.symbol_hint).contains("简繁切换"));
+        show_category(state, 2);
+        reset();
+        assert_eq!(text(c.symbol_hint), symbol_hint);
+        assert_eq!(
+            read_symbol_shortcut(c).unwrap(),
+            Some(crate::settings::DEFAULT_SYMBOL_SHORTCUT)
+        );
         begin(2);
         assert!(send(2, 0x41, 5, true));
         assert_eq!(
@@ -5706,6 +5860,7 @@ mod tests {
             assert_eq!(send(2, cancel, 0, true), cancel != 0x09);
             assert!(state.borrow().controls.recording.is_none());
             assert_eq!(read_shortcuts(c).unwrap(), expanded);
+            assert_eq!(text(c.shortcut_hint), writing_hint);
         }
         select_shortcuts(c, WritingShortcuts::default());
         begin(0);

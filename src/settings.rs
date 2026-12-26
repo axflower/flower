@@ -743,7 +743,7 @@ fn wide_null(path: &Path) -> Vec<u16> {
 pub enum SettingsError {
     #[error("model API settings are invalid")]
     InvalidModelApi,
-    #[error("AI快捷键必须是两个不同的有效组合，特殊符号快捷键必须有效且不能与它们冲突；Ctrl+Shift+F保留简繁切换，系统保留组合不能使用")]
+    #[error("帮写、润色、扩写和特殊符号的快捷键不能重复，也不能使用系统保留组合。Ctrl+Shift+F 已用于简繁切换。")]
     InvalidWritingShortcuts,
     #[error("candidate page size must be between {min} and {max}, got {actual}")]
     InvalidCandidatePageSize {
