@@ -54,7 +54,7 @@ fn broad_correction_quality_report() {
         .unwrap();
     let mut corrector = inference::Corrector::load(std::path::Path::new(&bundle)).unwrap();
     let lexicon = Lexicon::builtin().unwrap();
-    let idx = SpellingIndex::new(&lexicon);
+    let idx = SpellingIndex::builtin().unwrap();
     let mut rows = Vec::new();
     let mut user_pass = std::collections::HashMap::new();
     for c in cases() {
@@ -221,7 +221,7 @@ fn broad_correction_quality_report() {
 fn user_examples_probe() {
     let bundle = std::env::var_os("FLOWER_AI_TEST_BUNDLE").unwrap();
     let mut c = inference::Corrector::load(std::path::Path::new(&bundle)).unwrap();
-    let idx = SpellingIndex::new(&Lexicon::builtin().unwrap());
+    let idx = SpellingIndex::builtin().unwrap();
     for raw in [
         "xuexo",
         "xueerunishuixingzhou",

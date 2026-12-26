@@ -1,4 +1,5 @@
 //! Bounded, background-only full-pinyin repair candidate generation.
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::{decoder::lexical_score, EngineError, Lexicon, SpellingCandidate};
@@ -17,13 +18,78 @@ struct Node {
     words: Vec<Word>,
 }
 struct Word {
-    text: String,
-    reading: String,
+    text: Cow<'static, str>,
+    reading: Cow<'static, str>,
     score: i64,
 }
 
 pub struct SpellingIndex {
-    nodes: Vec<Node>,
+    tree: Tree,
+}
+
+enum Tree {
+    // Ad hoc lexicons can arrive out of order and need owned strings.
+    Owned(Vec<Node>),
+    // The verified builtin seed is sorted by compact reading. Store its
+    // edges and terminal words in two flat arrays and borrow the seed text.
+    Packed {
+        nodes: Vec<PackedNode>,
+        words: Vec<Word>,
+    },
+}
+
+#[derive(Default)]
+struct PackedNode {
+    first_child: u32,
+    next_sibling: u32,
+    first_word: u32,
+    word_count: u8,
+    letter: u8,
+}
+
+impl Tree {
+    fn words(&self, node: usize) -> &[Word] {
+        match self {
+            Self::Owned(nodes) => &nodes[node].words,
+            Self::Packed { nodes, words } => {
+                let n = &nodes[node];
+                let start = n.first_word as usize;
+                &words[start..start + n.word_count as usize]
+            }
+        }
+    }
+
+    // New children of a sorted key are appended in ascending byte order
+    // and linked at the head. Descending iteration preserves the exact
+    // stack visit order when a search runs out of its shared state budget.
+    fn children_desc(&self, node: usize) -> impl Iterator<Item = (u8, usize)> + '_ {
+        let (owned, packed, mut next) = match self {
+            Self::Owned(nodes) => (Some(nodes[node].children.iter().rev()), &[][..], 0),
+            Self::Packed { nodes, .. } => (None, nodes.as_slice(), nodes[node].first_child),
+        };
+        owned
+            .into_iter()
+            .flatten()
+            .map(|(&b, &id)| (b, id))
+            .chain(std::iter::from_fn(move || {
+                if next == 0 {
+                    return None;
+                }
+                let id = next as usize;
+                next = packed[id].next_sibling;
+                Some((packed[id].letter, id))
+            }))
+    }
+
+    fn child(&self, node: usize, byte: u8) -> Option<usize> {
+        match self {
+            Self::Owned(nodes) => nodes[node].children.get(&byte).copied(),
+            Self::Packed { .. } => self
+                .children_desc(node)
+                .take_while(|&(b, _)| b >= byte)
+                .find_map(|(b, id)| (b == byte).then_some(id)),
+        }
+    }
 }
 
 /// Construction-only cache: path[i] is the node after i compact bytes.
@@ -107,7 +173,7 @@ fn append_word(prefix: &Path, word: &Word) -> Option<Path> {
     (characters <= 64).then(|| Path {
         text: format!("{}{}", prefix.text, word.text),
         reading: if prefix.reading.is_empty() {
-            word.reading.clone()
+            word.reading.to_string()
         } else {
             format!("{}'{}", prefix.reading, word.reading)
         },
@@ -154,7 +220,7 @@ impl SpellingIndex {
             }
         }
         let (size, sha) = metadata::values();
-        Self::from_raw_seed(
+        Self::from_sorted_seed(
             include_str!(concat!(env!("OUT_DIR"), "/builtin-spelling.tsv")),
             size,
             &sha,
@@ -170,48 +236,139 @@ impl SpellingIndex {
         Self::from_raw_seed(text, size, sha)
     }
 
-    fn from_raw_seed(text: &str, size: usize, sha: &[u8; 32]) -> Result<Self, EngineError> {
+    fn verified_rows<'a>(
+        text: &'a str,
+        size: usize,
+        sha: &[u8; 32],
+    ) -> Result<impl Iterator<Item = Result<(&'a str, &'a str, u32), EngineError>>, EngineError>
+    {
         let invalid = || EngineError::invalid_line(0, "invalid builtin spelling seed");
-        if text.len() != size || Sha256::digest(text.as_bytes()).as_slice() != sha {
+        // One seed byte can add at most one node or one word. Node zero is
+        // the root, never a child, so it can also terminate a sibling list.
+        if text.len() != size
+            || size >= u32::MAX as usize
+            || text.is_empty()
+            || !text.ends_with('\n')
+            || Sha256::digest(text.as_bytes()).as_slice() != sha
+        {
             return Err(invalid());
         }
-        if text.is_empty() || !text.ends_with('\n') {
-            return Err(invalid());
+        Ok(text[..text.len() - 1]
+            .split('\n')
+            .map(move |row| spelling_seed::parse_row(row).ok_or_else(invalid)))
+    }
+
+    fn from_sorted_seed(
+        text: &'static str,
+        size: usize,
+        sha: &[u8; 32],
+    ) -> Result<Self, EngineError> {
+        let mut nodes = vec![PackedNode::default()];
+        let mut words = Vec::new();
+        let mut group = Vec::with_capacity(5);
+        let mut path = vec![0usize];
+        let mut previous = Vec::new();
+        let mut key = Vec::new();
+        let flush =
+            |idx: usize, nodes: &mut [PackedNode], words: &mut Vec<Word>, group: &mut Vec<Word>| {
+                nodes[idx].first_word = words.len() as u32;
+                nodes[idx].word_count = group.len() as u8;
+                words.append(group);
+            };
+        for row in Self::verified_rows(text, size, sha)? {
+            let (reading, text, weight) = row?;
+            key.clear();
+            key.extend(reading.bytes().filter(|&b| b != b'\''));
+            if key != previous {
+                if key < previous {
+                    return Err(EngineError::invalid_line(
+                        0,
+                        "unsorted builtin spelling seed",
+                    ));
+                }
+                flush(*path.last().unwrap(), &mut nodes, &mut words, &mut group);
+                let common = previous
+                    .iter()
+                    .zip(&key)
+                    .take_while(|(a, b)| a == b)
+                    .count();
+                path.truncate(common + 1);
+                for &letter in &key[common..] {
+                    let parent = *path.last().unwrap();
+                    let id = nodes.len();
+                    nodes.push(PackedNode {
+                        next_sibling: nodes[parent].first_child,
+                        letter,
+                        ..Default::default()
+                    });
+                    nodes[parent].first_child = id as u32;
+                    path.push(id);
+                }
+                std::mem::swap(&mut previous, &mut key);
+            }
+            Self::retain_word(
+                &mut group,
+                Word {
+                    text: Cow::Borrowed(text),
+                    reading: Cow::Borrowed(reading),
+                    score: lexical_score(weight, text.chars().count()),
+                },
+            );
         }
-        let mut result = Self {
-            nodes: vec![Node::default()],
-        };
+        flush(*path.last().unwrap(), &mut nodes, &mut words, &mut group);
+        Ok(Self {
+            tree: Tree::Packed { nodes, words },
+        })
+    }
+
+    #[cfg(test)]
+    fn from_raw_seed(text: &str, size: usize, sha: &[u8; 32]) -> Result<Self, EngineError> {
+        let mut nodes = vec![Node::default()];
         let mut cursor = BuildCursor::new();
-        for row in text[..text.len() - 1].split('\n') {
-            let (reading, text, weight) = spelling_seed::parse_row(row).ok_or_else(invalid)?;
-            result.insert(&mut cursor, reading, text, weight);
+        for row in Self::verified_rows(text, size, sha)? {
+            let (reading, text, weight) = row?;
+            Self::insert(&mut nodes, &mut cursor, reading, text, weight);
         }
-        Ok(result)
+        Ok(Self {
+            tree: Tree::Owned(nodes),
+        })
     }
 
     pub fn new(lexicon: &Lexicon) -> Self {
-        let mut result = Self {
-            nodes: vec![Node::default()],
-        };
+        let mut nodes = vec![Node::default()];
         let mut cursor = BuildCursor::new();
         for (reading, text, weight) in lexicon.spelling_entries() {
             if !spelling_seed::eligible(reading, text) {
                 continue;
             }
-            result.insert(&mut cursor, reading, text, weight);
+            Self::insert(&mut nodes, &mut cursor, reading, text, weight);
         }
-        result
+        Self {
+            tree: Tree::Owned(nodes),
+        }
     }
 
-    fn insert(&mut self, cursor: &mut BuildCursor, reading: &str, text: &str, weight: u32) {
+    fn insert(
+        nodes: &mut Vec<Node>,
+        cursor: &mut BuildCursor,
+        reading: &str,
+        text: &str,
+        weight: u32,
+    ) {
         let characters = text.chars().count();
-        let node = cursor.terminal(&mut self.nodes, reading);
-        let words = &mut self.nodes[node].words;
-        words.push(Word {
-            text: text.into(),
-            reading: reading.into(),
-            score: lexical_score(weight, characters),
-        });
+        let node = cursor.terminal(nodes, reading);
+        Self::retain_word(
+            &mut nodes[node].words,
+            Word {
+                text: Cow::Owned(text.to_owned()),
+                reading: Cow::Owned(reading.to_owned()),
+                score: lexical_score(weight, characters),
+            },
+        );
+    }
+
+    fn retain_word(words: &mut Vec<Word>, word: Word) {
+        words.push(word);
         words.sort_by(|a, b| {
             b.score
                 .cmp(&a.score)
@@ -295,11 +452,12 @@ impl SpellingIndex {
                     break;
                 }
                 states += 1;
-                if !self.nodes[node].words.is_empty() {
+                let terminal = self.tree.words(node);
+                if !terminal.is_empty() {
                     for (consumed, &cost) in row.iter().enumerate().skip(1) {
                         if cost <= 1 {
                             let words = edges.entry((start + consumed, cost)).or_default();
-                            words.extend(&self.nodes[node].words);
+                            words.extend(terminal);
                             words.sort_by(|a, b| {
                                 b.score
                                     .cmp(&a.score)
@@ -314,7 +472,7 @@ impl SpellingIndex {
                 if states == budget {
                     break;
                 }
-                for (&letter, &child) in self.nodes[node].children.iter().rev() {
+                for (letter, child) in self.tree.children_desc(node) {
                     let mut next = vec![(row[0] + 1).min(2); input.len() + 1];
                     for j in 1..=input.len() {
                         next[j] = (row[j] + 1)
@@ -414,12 +572,12 @@ impl SpellingIndex {
                     return std::mem::take(&mut paths[raw.len()]);
                 }
                 *states += 1;
-                let Some(&child) = self.nodes[node].children.get(byte) else {
+                let Some(child) = self.tree.child(node, *byte) else {
                     break;
                 };
                 node = child;
                 for prefix in &prefixes {
-                    for word in &self.nodes[node].words {
+                    for word in self.tree.words(node) {
                         if let Some(path) = append_word(prefix, word) {
                             if prefix_ok(&path, guide)
                                 && (end + 1 != raw.len() || complete_ok(&path, guide, original_raw))
@@ -467,15 +625,23 @@ mod tests {
 
     fn fingerprint(index: &SpellingIndex) -> [u8; 32] {
         let mut hash = Sha256::new();
-        hash.update((index.nodes.len() as u64).to_le_bytes());
-        for node in &index.nodes {
-            hash.update((node.children.len() as u64).to_le_bytes());
-            for (&byte, &child) in &node.children {
+        let count = match &index.tree {
+            Tree::Owned(nodes) => nodes.len(),
+            Tree::Packed { nodes, .. } => nodes.len(),
+        };
+        hash.update((count as u64).to_le_bytes());
+        let mut children = Vec::new();
+        for node in 0..count {
+            children.clear();
+            children.extend(index.tree.children_desc(node));
+            hash.update((children.len() as u64).to_le_bytes());
+            for &(byte, child) in children.iter().rev() {
                 hash.update([byte]);
                 hash.update((child as u64).to_le_bytes());
             }
-            hash.update((node.words.len() as u64).to_le_bytes());
-            for word in &node.words {
+            let words = index.tree.words(node);
+            hash.update((words.len() as u64).to_le_bytes());
+            for word in words {
                 for value in [&word.text, &word.reading] {
                     hash.update((value.len() as u64).to_le_bytes());
                     hash.update(value.as_bytes());
@@ -493,9 +659,7 @@ mod tests {
 
     // Independent original algorithm, deliberately not using BuildCursor or insert.
     fn root_walk_oracle(rows: &[(&str, &str, u32)]) -> SpellingIndex {
-        let mut result = SpellingIndex {
-            nodes: vec![Node::default()],
-        };
+        let mut nodes = vec![Node::default()];
         for &(reading, text, weight) in rows {
             let characters = text.chars().count();
             if characters == 0
@@ -508,20 +672,20 @@ mod tests {
             }
             let mut node = 0;
             for byte in reading.bytes().filter(|&b| b != b'\'') {
-                let next = if let Some(&next) = result.nodes[node].children.get(&byte) {
+                let next = if let Some(&next) = nodes[node].children.get(&byte) {
                     next
                 } else {
-                    let next = result.nodes.len();
-                    result.nodes.push(Node::default());
-                    result.nodes[node].children.insert(byte, next);
+                    let next = nodes.len();
+                    nodes.push(Node::default());
+                    nodes[node].children.insert(byte, next);
                     next
                 };
                 node = next;
             }
-            let words = &mut result.nodes[node].words;
+            let words = &mut nodes[node].words;
             words.push(Word {
-                text: text.into(),
-                reading: reading.into(),
+                text: text.to_owned().into(),
+                reading: reading.to_owned().into(),
                 score: lexical_score(weight, characters),
             });
             words.sort_by(|a, b| {
@@ -533,7 +697,9 @@ mod tests {
             words.dedup_by(|a, b| a.text == b.text && a.reading == b.reading);
             words.truncate(4);
         }
-        result
+        SpellingIndex {
+            tree: Tree::Owned(nodes),
+        }
     }
 
     #[test]
@@ -562,15 +728,16 @@ mod tests {
         variants.push(sorted);
         for rows in variants {
             let expected = fingerprint(&root_walk_oracle(&rows));
-            let mut index = SpellingIndex {
-                nodes: vec![Node::default()],
-            };
+            let mut nodes = vec![Node::default()];
             let mut cursor = BuildCursor::new();
             for &(reading, text, weight) in &rows {
                 if spelling_seed::eligible(reading, text) {
-                    index.insert(&mut cursor, reading, text, weight);
+                    SpellingIndex::insert(&mut nodes, &mut cursor, reading, text, weight);
                 }
             }
+            let index = SpellingIndex {
+                tree: Tree::Owned(nodes),
+            };
             assert_eq!(fingerprint(&index), expected);
             let seed = spelling_seed::encode(rows.iter().copied());
             assert_eq!(fingerprint(&fixture_seed(&seed).unwrap()), expected);
@@ -600,6 +767,75 @@ mod tests {
         let new = fixture_seed(&seed).unwrap();
         assert_eq!(fingerprint(&old), fingerprint(&new));
         assert_eq!(old.candidates("nihaoo", 8), new.candidates("nihaoo", 8));
+    }
+
+    #[test]
+    fn packed_matches_dynamic_order_words_and_every_search_cutoff() {
+        const RAW: &str = "a\t啊\t10\nni\t你\t20\nni\t尼\t40\nni\t拟\t55\nni\t你\t20\nni\t泥\t9\nni\t逆\t10\nni'an\t你安\t33\nnian\t年\t32\nni'hao\t你好\t100\nshi'jie\t世界\t60\nzai\t在\t40\n";
+        let sha = Sha256::digest(RAW).into();
+        let packed = SpellingIndex::from_sorted_seed(RAW, RAW.len(), &sha).unwrap();
+        let reference = SpellingIndex::from_raw_seed(RAW, RAW.len(), &sha).unwrap();
+        assert_eq!(fingerprint(&packed), fingerprint(&reference));
+        let Tree::Packed { nodes, words } = &packed.tree else {
+            panic!("expected flat storage")
+        };
+        assert!(std::mem::size_of::<PackedNode>() <= 16);
+        assert!(words
+            .iter()
+            .all(|w| matches!(w.text, Cow::Borrowed(_)) && matches!(w.reading, Cow::Borrowed(_))));
+        for node in 0..nodes.len() {
+            for letter in b'a'..=b'z' {
+                assert_eq!(
+                    packed.tree.child(node, letter),
+                    reference.tree.child(node, letter)
+                );
+            }
+        }
+        for (raw, guide) in [
+            ("nihaoo", None),
+            ("nain", None),
+            ("nihaoshijiee", Some(("你好世界鄂", "ni'hao'shi'jie'e"))),
+            ("nihasohijie", Some(("你好嗖界", "ni'hao'sou'jie"))),
+        ] {
+            let search = |index: &SpellingIndex, budget| {
+                index.search_guided(raw, 8, budget, guide, guide.is_some())
+            };
+            let (complete, states) = search(&reference, STATE_LIMIT);
+            assert!(!complete.is_empty(), "{raw}");
+            for budget in 0..=states {
+                assert_eq!(
+                    search(&packed, budget),
+                    search(&reference, budget),
+                    "{raw} {budget}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn packed_rejects_noncontiguous_or_invalid_rows_even_with_matching_digest() {
+        for bad in [
+            "ni\t你\t32\na\t啊\t10\n",
+            "ni\t你\t32\nnian\t年\t10\nni\t拟\t20\n",
+            "ni\t你\t32\nni'hao\t你\t4\n",
+            "ni\t你\t0\n",
+            "ni\t你\t1",
+            "",
+        ] {
+            assert!(
+                SpellingIndex::from_sorted_seed(bad, bad.len(), &Sha256::digest(bad).into())
+                    .is_err(),
+                "{bad:?}"
+            );
+        }
+        let valid = "ni\t你\t1\n";
+        assert!(SpellingIndex::from_sorted_seed(valid, valid.len(), &[0; 32]).is_err());
+        assert!(SpellingIndex::from_sorted_seed(
+            valid,
+            valid.len() + 1,
+            &Sha256::digest(valid).into()
+        )
+        .is_err());
     }
 
     #[test]
@@ -690,10 +926,11 @@ mod tests {
     #[ignore = "full builtin trie comparison; explicitly run with --ignored --nocapture"]
     fn builtin_seed_full_structure_matches_lexicon() {
         use std::time::Instant;
+        // Full pre-packing trie for the dictionary pinned in Cargo.lock.
         const BASELINE: [u8; 32] = [
-            0xe5, 0x4a, 0x1f, 0xdd, 0xe5, 0x8a, 0x82, 0x44, 0x7b, 0x5f, 0x7b, 0xc4, 0x49, 0x19,
-            0x76, 0x74, 0x10, 0xae, 0x84, 0xad, 0x95, 0xf0, 0x85, 0x21, 0x00, 0xa8, 0x52, 0xde,
-            0xf2, 0x64, 0xfc, 0x80,
+            0xdf, 0xfa, 0xbd, 0x3e, 0x17, 0x02, 0x5d, 0x7a, 0x7a, 0x3b, 0x31, 0xd2, 0x9c, 0x41,
+            0xdb, 0x4e, 0x43, 0x93, 0xf9, 0x66, 0xb5, 0xe3, 0x4c, 0x23, 0xbf, 0xa1, 0x57, 0x2c,
+            0x88, 0x45, 0x93, 0x73,
         ];
         let start = Instant::now();
         let lexicon = Lexicon::builtin().unwrap();
@@ -715,6 +952,15 @@ mod tests {
             start.elapsed()
         );
         let start = Instant::now();
+        if let Tree::Packed { nodes, words } = &index.tree {
+            eprintln!(
+                "Packed nodes={} words={} node_bytes={} word_bytes={}",
+                nodes.len(),
+                words.len(),
+                nodes.len() * std::mem::size_of::<PackedNode>(),
+                words.len() * std::mem::size_of::<Word>()
+            );
+        }
         let actual = fingerprint(&index);
         eprintln!("Raw seed trie fingerprint only: {:?}", start.elapsed());
         let start = Instant::now();

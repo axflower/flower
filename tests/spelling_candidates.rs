@@ -22,7 +22,7 @@ fn exact_single_edit_contract() {
 
 #[test]
 fn guided_builtin_user_examples_and_old_positives() {
-    let index = SpellingIndex::new(&Lexicon::builtin().unwrap());
+    let index = SpellingIndex::builtin().unwrap();
     for (raw, source, reading, gold, rank) in [
         (
             "xueerunishuixingzhou",
@@ -189,9 +189,8 @@ fn vowelless_syllables_are_filtered_only_from_repair() {
 
 #[test]
 fn builtin_gold_recall_and_timing() {
-    let lexicon = Lexicon::builtin().unwrap();
     let start = Instant::now();
-    let index = SpellingIndex::new(&lexicon);
+    let index = SpellingIndex::builtin().unwrap();
     eprintln!("cold index: {:?}", start.elapsed());
     let mut missing = Vec::new();
     for (raw, gold) in [
