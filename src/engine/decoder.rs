@@ -1052,6 +1052,77 @@ fn choice_bonus(choice: &Choice, snapshot: &RankingSnapshot, prefix: &str) -> i6
     bonus
 }
 
+#[derive(Clone, Copy)]
+struct ScoredEdge<'a> {
+    edge: &'a Choice,
+    best: i64,
+    bonuses: [i64; BEAM],
+}
+
+// Each destination is pruned independently. Keep only its best distinct
+// identities in stable order, carrying the exact per-path bonuses into the
+// expansion. A long list of mixed spellings need not be sorted or copied.
+fn best_edges<'a>(
+    edges: &'a [Choice],
+    paths: &[Path],
+    ranking: Option<(&RankingSnapshot, &str)>,
+) -> impl Iterator<Item = ScoredEdge<'a>> {
+    debug_assert!(paths.len() <= BEAM);
+    let longest = edges.iter().map(|edge| edge.consumed).max().unwrap_or(0);
+    let mut groups = vec![[None::<ScoredEdge>; EDGE_ALTERNATIVES]; longest + 1];
+    for edge in edges {
+        let group = &mut groups[edge.consumed];
+        let mut bonuses = [0; BEAM];
+        let best = if let Some((snapshot, prefix)) = ranking {
+            let contexts = paths.iter().map(|path| {
+                if path.text.is_empty() {
+                    prefix
+                } else {
+                    path.text.as_str()
+                }
+            });
+            // Single-word evidence is independent of the incoming path.
+            if let [word] = edge.events.as_slice() {
+                let base = super::ranking::dialogue_bonus(&word.pinyin, &word.text)
+                    + snapshot.word_bonus(&word.pinyin, &word.text);
+                for (bonus, context) in bonuses.iter_mut().zip(contexts) {
+                    *bonus = base + snapshot.link_bonus(context, &word.pinyin, &word.text);
+                }
+            } else {
+                for (bonus, context) in bonuses.iter_mut().zip(contexts) {
+                    *bonus = choice_bonus(edge, snapshot, context);
+                }
+            }
+            edge.score + bonuses[..paths.len()].iter().copied().max().unwrap_or(0)
+        } else {
+            // The unranked lane retains the original build order.
+            0
+        };
+        if group[EDGE_ALTERNATIVES - 1].is_some_and(|last| last.best >= best) {
+            continue;
+        }
+        let insert = group.partition_point(|slot| slot.is_some_and(|old| old.best >= best));
+        let remove = group
+            .iter()
+            .position(|slot| {
+                slot.as_ref()
+                    .is_some_and(|old| old.edge.candidate == edge.candidate)
+            })
+            .unwrap_or(EDGE_ALTERNATIVES - 1);
+        // A stronger (or earlier, tied) occurrence already owns this identity.
+        if remove < insert {
+            continue;
+        }
+        group[insert..=remove].rotate_right(1);
+        group[insert] = Some(ScoredEdge {
+            edge,
+            best,
+            bonuses,
+        });
+    }
+    groups.into_iter().flatten().flatten()
+}
+
 fn supplemental_cmp(a: &Path, b: &Path) -> std::cmp::Ordering {
     b.supplemental_score
         .cmp(&a.supplemental_score)
@@ -1283,91 +1354,25 @@ fn decode_ranked_lanes(
         // Exact/initial candidates keep their existing rank within equal abbreviation
         // counts. Sort before the per-end cap so less abbreviated mixed edges survive.
         edges.sort_by_key(|edge| edge.abbreviated);
-        if let Some((snapshot, prefix)) = ranking {
+        if ranking.is_some() {
             for edge in &mut edges {
                 edge.apply_ranked_base_score(spoken);
             }
             if spoken {
                 add_object_edges(lexicon, &raw[start..], start, &mut edges);
             }
-            // Evaluate every enumerated edge against surviving path contexts
-            // before the bounded per-end cap, not only after Top-K decoding.
-            edges.sort_by_cached_key(|edge| {
-                // Graph edges usually contain one word. Its lexical and personal
-                // evidence is invariant across the incoming beam.
-                if let [word] = edge.events.as_slice() {
-                    let base = super::ranking::dialogue_bonus(&word.pinyin, &word.text)
-                        + snapshot.word_bonus(&word.pinyin, &word.text);
-                    let link = graph[start]
-                        .iter()
-                        .map(|path| {
-                            snapshot.link_bonus(
-                                if path.text.is_empty() {
-                                    prefix
-                                } else {
-                                    &path.text
-                                },
-                                &word.pinyin,
-                                &word.text,
-                            )
-                        })
-                        .max()
-                        .unwrap_or(0);
-                    return std::cmp::Reverse(edge.score + base + link);
-                }
-                let bonus = graph[start]
-                    .iter()
-                    .map(|path| {
-                        choice_bonus(
-                            edge,
-                            snapshot,
-                            if path.text.is_empty() {
-                                prefix
-                            } else {
-                                &path.text
-                            },
-                        )
-                    })
-                    .max()
-                    .unwrap_or(0);
-                std::cmp::Reverse(edge.score + bonus)
-            });
         }
-        let mut per_end = std::collections::HashMap::new();
-        let mut edge_seen = HashSet::new();
         let paths = std::mem::take(&mut graph[start]);
-        for edge in edges {
-            let count = per_end.entry(edge.consumed).or_insert(0usize);
-            if *count >= EDGE_ALTERNATIVES {
-                continue;
-            }
-            if !edge_seen.insert((
-                edge.consumed,
-                edge.candidate.text.clone(),
-                edge.candidate.comment.clone(),
-            )) {
-                continue;
-            }
-            *count += 1;
+        for scored in best_edges(&edges, &paths, ranking) {
+            let edge = scored.edge;
             let end = start + edge.consumed;
-            let edge_events: Arc<[LearningEvent]> = edge.events.clone().into();
-            for path in &paths {
+            let edge_events: Arc<[LearningEvent]> = Arc::from(edge.events.as_slice());
+            for (path, bonus) in paths.iter().zip(scored.bonuses) {
                 let boundary_cost = if spoken && ranking.is_some() && path.words != 0 {
                     SPOKEN_BOUNDARY_COST
                 } else {
                     0
                 };
-                let bonus = ranking.map_or(0, |(snapshot, prefix)| {
-                    choice_bonus(
-                        &edge,
-                        snapshot,
-                        if path.text.is_empty() {
-                            prefix
-                        } else {
-                            &path.text
-                        },
-                    )
-                });
                 let score = path.score + edge.score + bonus - boundary_cost;
                 if ranking.is_some()
                     && graph[end].len() == BEAM
@@ -2383,6 +2388,88 @@ mod tests {
             }
         }
         assert!(saved, "no reusable prefix was produced");
+    }
+
+    #[test]
+    fn bounded_edge_selection_matches_stable_sort_with_duplicates_and_context() {
+        let mut snapshot = RankingSnapshot::default();
+        snapshot
+            .links
+            .insert(("准备".into(), "qu".into(), "取".into()), (3, 1));
+        let paths = ["", "先", "我明天", "准备", "北京", "学校", "打", "去"].map(|text| Path {
+            text: text.into(),
+            reading: String::new(),
+            events: vec![],
+            score: 0,
+            supplemental_score: 0,
+            words: 0,
+            abbreviated: 0,
+        });
+        let mut edges = Vec::new();
+        for (text, end, score) in [
+            ("取", 2, 0),
+            ("区", 1, 0),
+            ("曲", 2, 50),
+            ("去", 2, -10),
+            ("区", 2, 50),
+            ("屈", 2, 50),
+            ("曲", 2, 100),
+            ("区", 2, 50),
+            ("取", 2, -5),
+            ("趣", 2, 100),
+            ("去", 1, 10),
+            ("区", 1, 500),
+        ] {
+            let mut edge = Choice::word(Candidate::new(text, "qu"), end, 100);
+            edge.score = score;
+            edges.push(edge);
+        }
+        add_object_edges(&Lexicon::builtin().unwrap(), "quxuexiao", 0, &mut edges);
+        assert!(edges.iter().any(|e| e.events.len() > 1));
+        for size in [1, 4, BEAM] {
+            let paths = &paths[..size];
+            for ranking in [None, Some((&snapshot, "今晚"))] {
+                let reference = |edge: &Choice, path: &Path| {
+                    ranking.map_or(0, |(s, prefix)| {
+                        choice_bonus(
+                            edge,
+                            s,
+                            if path.text.is_empty() {
+                                prefix
+                            } else {
+                                &path.text
+                            },
+                        )
+                    })
+                };
+                let mut expected: Vec<_> = edges.iter().collect();
+                expected.sort_by_cached_key(|edge| {
+                    let best = if ranking.is_some() {
+                        edge.score + paths.iter().map(|p| reference(edge, p)).max().unwrap()
+                    } else {
+                        0
+                    };
+                    (edge.consumed, std::cmp::Reverse(best))
+                });
+                let mut seen = std::collections::HashMap::<usize, Vec<&Candidate>>::new();
+                expected.retain(|edge| {
+                    let kept = seen.entry(edge.consumed).or_default();
+                    if kept.len() == EDGE_ALTERNATIVES || kept.contains(&&edge.candidate) {
+                        return false;
+                    }
+                    kept.push(&edge.candidate);
+                    true
+                });
+                let actual: Vec<_> = best_edges(&edges, paths, ranking).collect();
+                assert_eq!(actual.len(), expected.len());
+                for (entry, edge) in actual.iter().zip(expected) {
+                    assert!(std::ptr::eq(entry.edge, edge));
+                    for (index, path) in paths.iter().enumerate() {
+                        assert_eq!(entry.bonuses[index], reference(edge, path));
+                    }
+                }
+            }
+        }
     }
 
     #[test]
