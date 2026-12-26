@@ -144,15 +144,18 @@ impl Lexicon {
         raw: &str,
         budget: &mut (usize, usize),
     ) -> Option<super::decoder::Choice> {
-        self.completion_matching(raw, budget, |_, _| true)
+        self.completion_matching(raw, budget, |_, _| Some(()))
+            .map(|(_, choice)| choice)
     }
 
-    pub(crate) fn completion_matching(
+    /// None rejects a descendant. Among eligible rows, explicit priority
+    /// precedes dictionary frequency, even when the pinned row is visited last.
+    pub(crate) fn completion_matching<P: Ord + Copy>(
         &self,
         raw: &str,
         budget: &mut (usize, usize),
-        accept: impl Fn(&str, &str) -> bool,
-    ) -> Option<super::decoder::Choice> {
+        priority: impl Fn(&str, &str) -> Option<P>,
+    ) -> Option<(P, super::decoder::Choice)> {
         const PREFIX_BUDGET: usize = 512;
         const DESCENDANT_BUDGET: usize = 4096;
         if raw.len() < 3
@@ -207,7 +210,7 @@ impl Lexicon {
         }
         let mut stack: Vec<_> = roots.into_iter().map(|n| (n, false)).collect();
         let mut seen = std::collections::HashSet::new();
-        let mut best: Option<LexiconEntry<'_>> = None;
+        let mut best: Option<(P, LexiconEntry<'_>)> = None;
         inspected = 0;
         while let Some((node, extended)) = stack.pop() {
             if !seen.insert((node, extended)) {
@@ -225,11 +228,16 @@ impl Lexicon {
                     }
                     budget.1 -= 1;
                     inspected += 1;
-                    if entry.text.chars().count() <= 64
-                        && best.map_or(true, |old| rank_entries(&entry, &old).is_lt())
-                        && accept(entry.text, entry.reading)
-                    {
-                        best = Some(entry);
+                    if entry.text.chars().count() > 64 {
+                        continue;
+                    }
+                    let Some(rank) = priority(entry.text, entry.reading) else {
+                        continue;
+                    };
+                    if best.map_or(true, |(old_rank, old)| {
+                        rank > old_rank || (rank == old_rank && rank_entries(&entry, &old).is_lt())
+                    }) {
+                        best = Some((rank, entry));
                     }
                 }
             }
@@ -243,11 +251,11 @@ impl Lexicon {
                 }
             }
         }
-        best.map(|entry| {
+        best.map(|(rank, entry)| {
             let mut choice = entry.choice(raw.len());
             choice.candidate.comment = format!("{}{}", Candidate::COMPLETION_PREFIX, entry.reading);
             choice.events.clear();
-            choice
+            (rank, choice)
         })
     }
     #[cfg(test)]

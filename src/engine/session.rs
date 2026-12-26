@@ -1385,32 +1385,7 @@ impl PinyinSession {
         };
         self.choices.splice(insertion..insertion, spelling);
         if self.raw_caret == self.raw.len() {
-            let mut completion_budget = (512, 4096);
-            // An unusable high-weight homophone must not shadow an eligible
-            // descendant. Rejected rows still consume the shared search budget.
-            let leading = self.choices.iter().find(|c| {
-                c.consumed == self.raw.len() && !c.candidate.is_spelling() && !c.candidate.is_ai()
-            });
-            let accept = |text: &str, reading: &str| {
-                leading.map_or(true, |c| text.starts_with(&c.candidate.text))
-                    && !self.ranking_snapshot.as_ref().is_some_and(|s| {
-                        matches!(
-                            s.preferences.get(text).and_then(|words| words.get(reading)),
-                            Some(Hide | Lower)
-                        )
-                    })
-            };
-            let completion = self
-                .lexicon
-                .completion_matching(&self.raw, &mut completion_budget, accept)
-                .or_else(|| {
-                    self.auto_phrase_lexicon.as_ref()?.completion_matching(
-                        &self.raw,
-                        &mut completion_budget,
-                        accept,
-                    )
-                });
-            if let Some(completion) = completion {
+            if let Some(completion) = self.local_completion() {
                 let prefix: String = self.confirmed.iter().map(|c| c.text.as_str()).collect();
                 let output =
                     Self::candidate_output(self.chinese_script, &prefix, &completion.candidate);
@@ -1442,6 +1417,50 @@ impl PinyinSession {
         };
         self.page_ranges.clear();
         self.rebuild_pages();
+    }
+
+    fn local_completion(&self) -> Option<Choice> {
+        use super::CandidatePreference::{Hide, Lower, Pin};
+        let leading = self.choices.iter().find(|c| {
+            c.consumed == self.raw.len() && !c.candidate.is_spelling() && !c.candidate.is_ai()
+        });
+        let priority = |text: &str, reading: &str| {
+            if leading.is_some_and(|c| {
+                text.len() <= c.candidate.text.len() || !text.starts_with(&c.candidate.text)
+            }) {
+                return None;
+            }
+            match self
+                .ranking_snapshot
+                .as_ref()
+                .and_then(|s| s.preferences.get(text)?.get(reading))
+            {
+                Some(Hide | Lower) => None,
+                Some(Pin) => Some(true),
+                None => Some(false),
+            }
+        };
+        // Spend at most a quarter of this key's shared search budget on the
+        // small personal trie. Return unused work to the builtin dictionary.
+        let mut budget = (512, 4096);
+        let personal = self.auto_phrase_lexicon.as_ref().and_then(|lexicon| {
+            let mut allowance = (128, 1024);
+            let found = lexicon.completion_matching(&self.raw, &mut allowance, priority);
+            budget.0 -= 128 - allowance.0;
+            budget.1 -= 1024 - allowance.1;
+            found
+        });
+        if let Some((true, choice)) = personal {
+            return Some(choice);
+        }
+        let builtin = self
+            .lexicon
+            .completion_matching(&self.raw, &mut budget, priority);
+        match (personal, builtin) {
+            (_, Some((true, pinned))) => Some(pinned),
+            (Some((_, learned)), _) => Some(learned),
+            (_, fallback) => fallback.map(|(_, choice)| choice),
+        }
     }
 
     /// Keeps at most one emoticon (颜文字) candidate per candidate window page.

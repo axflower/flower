@@ -60,6 +60,74 @@ fn unusable_higher_weight_descendants_do_not_hide_the_next_completion() {
 }
 
 #[test]
+fn matching_personal_phrases_and_explicit_pins_win_the_single_completion_slot() {
+    use flower::engine::CandidatePreference::{Hide, Lower, Pin};
+    use flower::user_dictionary::{PreferredWord, UserDictionary};
+    use std::sync::Arc;
+
+    let builtin = "xiang'mu'zu\t项目组\t900\nxiang'mu'zu'cheng'yuan\t项目组成员\t8000\nxiang'mu'zu'li'hui\t项目组例会\t10";
+    let personal = Arc::new(
+        Lexicon::from_tsv(
+            "xiang'mu'zu'zhou'bao\t项目组周报\t50\nxiang'mu'zu'li'hui\t项木组例会\t9999",
+        )
+        .unwrap(),
+    );
+    for (use_personal, preference, expected) in [
+        (false, None, "项目组成员"),
+        (true, None, "项目组周报"),
+        (false, Some(Pin), "项目组例会"),
+        (true, Some(Pin), "项目组例会"),
+        (true, Some(Hide), "项目组成员"),
+        (true, Some(Lower), "项目组成员"),
+    ] {
+        let mut r = EngineRouter::from_lexicon_tsv(builtin, 5).unwrap();
+        if use_personal {
+            r.set_auto_phrase_lexicon(Some(personal.clone()));
+        }
+        let mut data = UserDictionary::default();
+        if let Some(preference) = preference {
+            let (reading, text) = if preference == Pin {
+                ("xiang'mu'zu'li'hui", "项目组例会")
+            } else {
+                ("xiang'mu'zu'zhou'bao", "项目组周报")
+            };
+            data.preferences.push(PreferredWord {
+                pinyin: reading.into(),
+                text: text.into(),
+                preference,
+            });
+        }
+        r.set_ranking_snapshot(Arc::new(data.ranking_snapshot()));
+        type_into(&mut r, "xiangmuzu");
+        let page = r.session().candidates_on_current_page();
+        assert_eq!(page[0].text, "项目组");
+        assert_eq!(page.iter().filter(|c| c.is_completion()).count(), 1);
+        assert_eq!(
+            select_completion(&mut r),
+            expected,
+            "{use_personal} {preference:?}"
+        );
+    }
+}
+
+#[test]
+fn a_busy_personal_trie_cannot_starve_builtin_completion() {
+    let mut personal = String::new();
+    for i in 0..600u32 {
+        let a = char::from(b'a' + (i / 26) as u8);
+        let b = char::from(b'a' + (i % 26) as u8);
+        let ch = char::from_u32(0x4e00 + i).unwrap();
+        personal.push_str(&format!("jun'bu'jian'h{a}{b}\t军部建{ch}\t10\n"));
+    }
+    let mut r = EngineRouter::from_lexicon_tsv(WORDS, 7).unwrap();
+    r.set_auto_phrase_lexicon(Some(std::sync::Arc::new(
+        Lexicon::from_tsv(&personal).unwrap(),
+    )));
+    type_into(&mut r, "junbujian");
+    assert_eq!(select_completion(&mut r), "君不见黄河");
+}
+
+#[test]
 fn prefix_completion_is_explicit_preserves_first_and_never_learns() {
     for (raw, expected) in [
         ("junbujian", "君不见黄河"),
