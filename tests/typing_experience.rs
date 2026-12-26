@@ -47,6 +47,97 @@ fn transpositions_and_repeated_keys_have_a_safe_default() {
 }
 
 #[test]
+fn strong_abbreviations_beat_unrelated_word_pairs_and_commit_the_real_reading() {
+    for (raw, word, reading) in [
+        ("wzadh", "无障碍导航", "wu'zhang'ai'dao'hang"),
+        ("wuzadh", "无障碍导航", "wu'zhang'ai'dao'hang"),
+        ("w'z'a'd'h", "无障碍导航", "wu'zhang'ai'dao'hang"),
+        ("wzazm", "无障碍字幕", "wu'zhang'ai'zi'mu"),
+        ("wuzams", "无障碍模式", "wu'zhang'ai'mo'shi"),
+        ("wzacw", "无障碍车位", "wu'zhang'ai'che'wei"),
+        ("ajct", "按键冲突", "an'jian'chong'tu"),
+    ] {
+        let mut r = type_raw(raw, 5);
+        let first = &r.session().candidates_on_current_page()[0];
+        assert_eq!(first.text, word, "{raw}");
+        assert_eq!(first.comment, reading);
+        assert_eq!(r.select_candidate(0).unwrap().commit.as_deref(), Some(word));
+        assert_eq!(r.pending_learning().len(), 1);
+        assert_eq!(r.pending_learning()[0].pinyin, reading);
+        assert!(!r.is_composing());
+    }
+}
+
+#[test]
+fn mixed_spellings_offer_other_dictionary_words_without_stealing_the_default() {
+    for (raw, top, alternative) in [
+        ("huiyzx", "会议中心", "会议转写"),
+        ("wentfx", "问题分析", "问题复现"),
+        ("pingmld", "屏幕亮度", "屏幕朗读"),
+        ("qujdz", "取绝对值", "取件地址"),
+        ("huiyyq", "会议要求", "会议延期"),
+    ] {
+        for size in [5, 7, 9] {
+            let mut r = type_raw(raw, size);
+            let page = r.session().candidates_on_current_page();
+            assert_eq!(page[0].text, top);
+            let index = page
+                .iter()
+                .position(|c| c.text == alternative)
+                .unwrap_or_else(|| panic!("{raw} / {size}: {page:?}"));
+            assert_eq!(
+                r.session()
+                    .candidates()
+                    .iter()
+                    .filter(|c| c.text == alternative)
+                    .count(),
+                1
+            );
+            assert_eq!(
+                r.select_candidate(index).unwrap().commit.as_deref(),
+                Some(alternative)
+            );
+        }
+    }
+}
+
+#[test]
+fn abbreviated_competitors_respect_personal_preferences() {
+    use flower::engine::CandidatePreference::{Hide, Lower, Pin};
+    use flower::user_dictionary::PreferredWord;
+    for preference in [Hide, Lower, Pin] {
+        let mut data = UserDictionary::default();
+        data.preferences.push(PreferredWord {
+            pinyin: "hui'yi'zhuan'xie".into(),
+            text: "会议转写".into(),
+            preference,
+        });
+        let mut r = EngineRouter::with_page_size(5).unwrap();
+        r.set_ranking_snapshot(Arc::new(data.ranking_snapshot()));
+        for c in "huiyzx".chars() {
+            r.process_key(KeyEvent::plain(Key::Char(c))).unwrap();
+        }
+        let page = r.session().candidates_on_current_page();
+        match preference {
+            Pin => assert_eq!(page[0].text, "会议转写"),
+            Lower => {
+                assert!(page.iter().all(|c| c.text != "会议转写"));
+                assert!(r
+                    .session()
+                    .candidates()
+                    .iter()
+                    .any(|c| c.text == "会议转写"));
+            }
+            Hide => assert!(r
+                .session()
+                .candidates()
+                .iter()
+                .all(|c| c.text != "会议转写")),
+        }
+    }
+}
+
+#[test]
 fn abbreviated_endings_leave_room_for_a_word_and_a_character() {
     for raw in ["cflm", "chifanlm"] {
         let r = type_raw(raw, 7);

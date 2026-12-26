@@ -168,7 +168,9 @@ impl RankingSnapshot {
         self.phrase_bonus(prefix, pinyin, text) + public_link_bonus(prefix, text)
     }
 
-    fn phrase_bonus(&self, prefix: &str, pinyin: &str, text: &str) -> i64 {
+    // Includes personal links and explicit phrase rules. Excludes the
+    // much weaker two-character adjacency shared by unrelated phrases.
+    pub(super) fn phrase_bonus(&self, prefix: &str, pinyin: &str, text: &str) -> i64 {
         let local = phrase_link_bonus(prefix, text);
         if self.links.is_empty() {
             return local;

@@ -1592,7 +1592,25 @@ impl PinyinSession {
                                 .chars()
                                 .rev()
                                 .skip(1));
-                        (same_stem || next.candidate.comment == top.candidate.comment)
+                        // A mixed spelling can identify several dictionary
+                        // words (e.g. huiyzx). Keep close matches visible even
+                        // if their expanded syllables differ.
+                        let competing_word = ranked
+                            && self.page_size >= 5
+                            && top.abbreviated >= 2
+                            && top.abbreviated == next.abbreviated
+                            && top.weight > 0
+                            && next.weight > 0
+                            && top.candidate.text.chars().count()
+                                == next.candidate.text.chars().count();
+                        (same_stem
+                            || competing_word
+                            || next.candidate.comment == top.candidate.comment)
+                            && self
+                                .ranking_snapshot
+                                .as_ref()
+                                .and_then(|s| s.preference(&next.candidate))
+                                != Some(super::CandidatePreference::Lower)
                             && next.candidate.text != top.candidate.text
                             && next.score >= top.score.saturating_sub(if wide { 1280 } else { 512 })
                     })

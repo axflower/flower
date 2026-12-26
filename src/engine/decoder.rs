@@ -14,6 +14,7 @@ const RANKED_WORD_COST: i64 = 1024;
 // An initial supplies less evidence than a fully typed syllable. Apply the
 // extra cost consistently to both edges and standalone candidates; otherwise
 // a high-weight word such as di'er can reinterpret a typed de as d + e.
+const INITIAL_COST: i64 = 512;
 const RANKED_ABBREVIATION_COST: i64 = 512;
 // A subtitle count attests a word, not every combination of it with its
 // neighbors. Charge the extra boundary so frequency cannot accumulate freely
@@ -497,8 +498,8 @@ impl Choice {
     }
 
     pub(crate) fn penalize_abbreviations(&mut self) {
-        self.score -= self.abbreviated as i64 * 512;
-        self.supplemental_score -= self.abbreviated as i64 * 512;
+        self.score -= self.abbreviated as i64 * INITIAL_COST;
+        self.supplemental_score -= self.abbreviated as i64 * INITIAL_COST;
     }
 
     fn apply_ranked_base_score(&mut self, spoken: bool) {
@@ -1526,6 +1527,11 @@ fn decode_ranked_lanes(
             .into_iter()
             .filter(|c| seen.insert((c.candidate.text.clone(), c.consumed))),
     );
+    if spoken && raw.len() >= 4 {
+        if let Some((snapshot, _)) = ranking {
+            balance_abbreviated_phrases(&mut output, raw.len(), snapshot);
+        }
+    }
     rank_choices(&mut output, ranking);
     // One syllable merges its single characters with the split words that share
     // its keystrokes in every host context. Explicit separators, pinned
@@ -1724,6 +1730,46 @@ fn favor_unsplit_syllable(
     *choices = placed;
 }
 
+// In wzadh, interpreting z+a as a full za saves two initial costs.
+// Neutralize that saving for at most one merged pair of initials and
+// only on speculative two-word alternatives. Keep sentences, exact readings,
+// learned links and the relative order of competing dictionary words intact.
+fn balance_abbreviated_phrases(choices: &mut [Choice], len: usize, snapshot: &RankingSnapshot) {
+    use super::CandidatePreference::{Hide, Lower};
+    // 128 is the normal weight of a manually supplied practical entry.
+    // This leaves the much larger tail of weight-one automatic readings
+    // unable to displace a composition.
+    let Some(initials) = choices
+        .iter()
+        .filter(|c| {
+            c.consumed == len
+                && c.abbreviated >= 3
+                && c.weight >= 128
+                && c.events.len() == 1
+                && c.candidate.text.chars().nth(3).is_some()
+                && !matches!(snapshot.preference(&c.candidate), Some(Hide | Lower))
+        })
+        .map(|c| c.abbreviated)
+        .max()
+    else {
+        return;
+    };
+    for c in choices {
+        if c.consumed != len || c.abbreviated < 2 || c.abbreviated >= initials || c.weight != 0 {
+            continue;
+        }
+        if let [left, right] = c.events.as_slice() {
+            if !sentence_shaped(&c.events)
+                && snapshot.phrase_bonus(&left.text, &right.pinyin, &right.text) == 0
+            {
+                let saved = (initials - c.abbreviated).min(2) as i64;
+                c.score -=
+                    saved * (INITIAL_COST + RANKED_ABBREVIATION_COST + SPOKEN_ABBREVIATION_COST);
+            }
+        }
+    }
+}
+
 fn rank_choices(choices: &mut [Choice], ranking: Option<(&RankingSnapshot, &str)>) {
     if let Some((snapshot, prefix)) = ranking {
         for choice in choices.iter_mut() {
@@ -1741,6 +1787,40 @@ fn rank_choices(choices: &mut [Choice], ranking: Option<(&RankingSnapshot, &str)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn abbreviation_balance_preserves_personal_links_and_noncompeting_readings() {
+        let lexicon = Lexicon::builtin().unwrap();
+        let mut snapshot = RankingSnapshot::default();
+        let raw = "wzadh";
+        let choices = decode_ranked(&lexicon, raw, &snapshot, "");
+        let find = |word| {
+            choices
+                .iter()
+                .find(|c| c.candidate.text == word)
+                .unwrap()
+                .clone()
+        };
+        let mut word = find("无障碍导航");
+        let pair = find("玩砸电话");
+        let score = |word: &Choice, pair: &Choice, snapshot: &RankingSnapshot| {
+            let mut choices = [word.clone(), pair.clone()];
+            balance_abbreviated_phrases(&mut choices, raw.len(), snapshot);
+            assert_eq!(choices[0], *word);
+            choices[1].score
+        };
+        assert!(score(&word, &pair, &snapshot) < pair.score);
+        let mut exact = pair.clone();
+        exact.abbreviated = 0;
+        assert_eq!(score(&word, &exact, &snapshot), exact.score);
+        word.weight = 1;
+        assert_eq!(score(&word, &pair, &snapshot), pair.score);
+        word.weight = 128;
+        snapshot
+            .links
+            .insert(("玩砸".into(), "dian'hua".into(), "电话".into()), (3, 1));
+        assert_eq!(score(&word, &pair, &snapshot), pair.score);
+    }
 
     #[test]
     fn single_syllable_merges_split_words_by_calibrated_frequency() {
