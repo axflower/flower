@@ -460,6 +460,44 @@ fn payment_context(prefix: &str) -> bool {
         .any(|w| subject.ends_with(w))
 }
 
+// Score only a proposed repair. Do not grant a new boundary to the
+// ordinary decoder or let personal history attest an unrelated phrase.
+pub(super) fn spelling_link_bonus(left: &str, right: &str, reading: &str) -> i64 {
+    let prefix = left
+        .strip_prefix(['我', '你', '他', '她'])
+        .filter(|rest| matches!(*rest, "今晚" | "明晚" | "昨晚" | "今天" | "明天" | "先"))
+        .unwrap_or(left);
+    let mut bonus = phrase_link_bonus(prefix, right);
+    // Recognize an already attested object behind a measure phrase, e.g.
+    // 想买 | 一部新手机. Match both text and syllables, never rewrite them.
+    if right.starts_with('一') {
+        for (quantity, syllables) in [
+            ("一部", "yi'bu'"),
+            ("一台", "yi'tai'"),
+            ("一本", "yi'ben'"),
+            ("一辆", "yi'liang'"),
+            ("一张", "yi'zhang'"),
+            ("一个", "yi'ge'"),
+        ] {
+            let (Some(noun), Some(pronunciation)) = (
+                right.strip_prefix(quantity),
+                reading.strip_prefix(syllables),
+            ) else {
+                continue;
+            };
+            let (noun, pronunciation) = noun
+                .strip_prefix('新')
+                .zip(pronunciation.strip_prefix("xin'"))
+                .unwrap_or((noun, pronunciation));
+            if super::decoder::object_pair_suffix(left, pronunciation, noun) {
+                bonus = bonus.max(384);
+            }
+            break;
+        }
+    }
+    bonus
+}
+
 fn phrase_link_bonus(prefix: &str, text: &str) -> i64 {
     let Some(last) = prefix.chars().next_back() else {
         return 0;
@@ -715,6 +753,34 @@ pub fn promote_order(orders: &mut Vec<RankingOrder>, event: &PromotionEvent) -> 
 #[cfg(test)]
 mod dialogue_tests {
     use super::*;
+
+    #[test]
+    fn spelling_context_uses_the_actual_time_or_measure_boundary() {
+        for (left, right, reading) in [
+            ("你今天", "去学校", "qu'xue'xiao"),
+            ("我想买", "一部新手机", "yi'bu'xin'shou'ji"),
+            ("需要买", "一台电脑", "yi'tai'dian'nao"),
+            ("请读", "一本书", "yi'ben'shu"),
+        ] {
+            assert!(
+                spelling_link_bonus(left, right, reading) > 0,
+                "{left} {right}"
+            );
+        }
+        for (left, right, reading) in [
+            ("市中心", "区图书馆", "qu'tu'shu'guan"),
+            ("我想起", "一部新手机", "yi'bu'xin'shou'ji"),
+            ("我想买", "一部新手机", "yi'bu'xin'shou'qi"),
+            ("我想买", "一部新手机", "yi'pu'xin'shou'ji"),
+            ("我想买", "一部小说", "yi'bu'xiao'shuo"),
+        ] {
+            assert_eq!(
+                spelling_link_bonus(left, right, reading),
+                0,
+                "{left} {right}"
+            );
+        }
+    }
 
     #[test]
     fn borrowed_history_matches_owned_keys_and_small_suffix_scans() {

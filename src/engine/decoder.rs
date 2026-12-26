@@ -654,7 +654,7 @@ fn final_particle(text: &str) -> bool {
 
 /// Whether the verb of a curated verb-object pair sits at the end of the left
 /// text. A compound left word still carries its verb: 先去 | 公司.
-fn object_pair_suffix(left_text: &str, pinyin: &str, text: &str) -> bool {
+pub(super) fn object_pair_suffix(left_text: &str, pinyin: &str, text: &str) -> bool {
     OBJECTS
         .iter()
         .chain(COURTESY)

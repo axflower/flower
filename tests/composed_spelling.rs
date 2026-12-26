@@ -71,6 +71,76 @@ fn a_correct_word_survives_all_four_edit_types_in_the_other_word() {
 }
 
 #[test]
+fn sentence_repair_keeps_motion_verbs_and_long_dictionary_entries() {
+    use std::sync::Arc;
+    let mut failures = Vec::new();
+    for (raw, expected) in [
+        ("womingqianqutushuguan", "我明天去图书馆"),
+        ("womingianqutushuguan", "我明天去图书馆"),
+        ("womingtianqutushuguann", "我明天去图书馆"),
+        ("qwomingtianqutushuguan", "我明天去图书馆"),
+        ("mingtainquxuexiao", "明天去学校"),
+        ("jintainqutushuguan", "今天去图书馆"),
+        ("woxiangqaiyibuxinshouji", "我想买一部新手机"),
+        ("woxiangqaiyitaidiannao", "我想买一台电脑"),
+        ("woxiangmaiyibuxinshoujii", "我想买一部新手机"),
+        ("xuerunishquixingzhou", "学如逆水行舟"),
+        ("xuerunishuixingzho", "学如逆水行舟"),
+        ("querunishuixingzhou", "学如逆水行舟"),
+    ] {
+        for ranked in [false, true] {
+            let mut s = PinyinSession::new().unwrap();
+            if ranked {
+                s.set_ranking_snapshot(Arc::new(Default::default()));
+            }
+            type_text(&mut s, raw);
+            let page = s.candidates_on_current_page();
+            let Some(pos) = page
+                .iter()
+                .position(|c| c.text == expected && c.is_spelling())
+            else {
+                failures.push((
+                    raw,
+                    ranked,
+                    page.iter()
+                        .find(|c| c.is_spelling())
+                        .map(|c| c.text.clone()),
+                ));
+                continue;
+            };
+            assert_eq!(page.iter().filter(|c| c.is_spelling()).count(), 1);
+            assert_eq!(
+                s.select_candidate(pos).unwrap().commit.as_deref(),
+                Some(expected)
+            );
+            assert!(s.pending_learning().is_empty() && s.pending_promotions().is_empty());
+            assert!(s.pending_phrase_learning().is_empty());
+        }
+    }
+    assert!(failures.is_empty(), "{failures:?}");
+}
+
+#[test]
+fn longer_words_keep_valid_input_and_explicit_syllables_intact() {
+    for raw in [
+        "xianzaizainalishangban",
+        "xuerunishuixingzhou",
+        "woxiangmaiyibuxinshouji",
+        "xue'runishquixingzhou",
+    ] {
+        let mut s = PinyinSession::new().unwrap();
+        s.set_ranking_snapshot(std::sync::Arc::new(Default::default()));
+        type_text(&mut s, raw);
+        assert!(
+            s.candidates().iter().all(|c| !c.is_spelling()),
+            "{raw}: {:?}",
+            s.candidates_on_current_page()
+        );
+        assert_eq!(s.commit_raw().commit.as_deref(), Some(raw));
+    }
+}
+
+#[test]
 fn correct_words_and_multiple_edits_do_not_invent_a_composed_repair() {
     let mut short = PinyinSession::from_lexicon_tsv(
         "ni\t你\t100\nhao\t好\t100\nni'he\t你和\t100\no\t哦\t100",

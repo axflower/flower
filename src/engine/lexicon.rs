@@ -685,7 +685,7 @@ impl Lexicon {
         None
     }
 
-    /// Bounded exact-key probes for standalone short-word spelling suggestions.
+    /// Bounded exact-key probes for one dictionary row (including long idioms).
     pub(crate) fn short_spelling_choices(&self, raw: &str) -> Vec<super::decoder::Choice> {
         if !(4..=24).contains(&raw.len())
             || !raw.bytes().all(|b| b.is_ascii_lowercase())
@@ -768,7 +768,7 @@ impl Lexicon {
             let key = std::str::from_utf8(&key[..len]).expect("lowercase ASCII spelling");
             if let Some(entries) = self.entries.get(key) {
                 words.extend(entries.into_iter().filter(|entry| {
-                    (2..=4).contains(&entry.text.chars().count())
+                    (2..=6).contains(&entry.text.chars().count())
                         && entry
                             .text
                             .chars()
@@ -798,7 +798,7 @@ impl Lexicon {
             return Vec::new();
         }
         let eligible = |entry: &LexiconEntry<'_>| {
-            (1..=4).contains(&entry.text.chars().count())
+            (1..=6).contains(&entry.text.chars().count())
                 && entry
                     .text
                     .chars()
@@ -882,7 +882,15 @@ impl Lexicon {
                             entry.text.chars().count(),
                         )
                     };
-                    candidates.push((score(&left) + score(&right), text, reading));
+                    // Alphabetical order alone puts 区 before 去. Reuse
+                    // attested phrase boundaries for the same pronunciation,
+                    // including a time word at the end of a longer subject.
+                    let link = if self.uses_spoken_ranking() {
+                        super::ranking::spelling_link_bonus(left.text, right.text, right.reading)
+                    } else {
+                        0
+                    };
+                    candidates.push((score(&left) + score(&right) + link, text, reading));
                 }
             }
         }
