@@ -1772,34 +1772,32 @@ impl LearningWorker {
             .spawn(move || {
                 let mut failed = false;
                 while let Ok(message) = receiver.recv() {
-                    match message {
-                        WorkerMessage::Commit(promotions, phrases, words, prefix) => {
-                            if !failed
-                                && store
-                                    .commit_selection_if_generation(
-                                        generation,
-                                        &promotions,
-                                        &phrases,
-                                        &words,
-                                        &prefix,
-                                    )
-                                    .is_err()
-                            {
-                                failed = true;
-                            }
-                        }
+                    let result = match message {
+                        WorkerMessage::Commit(promotions, phrases, words, prefix) => store
+                            .commit_selection_if_generation(
+                                generation,
+                                &promotions,
+                                &phrases,
+                                &words,
+                                &prefix,
+                            ),
                         WorkerMessage::Stop => break,
                         WorkerMessage::Learn(events) => {
-                            if !failed && store.learn_if_generation(generation, &events).is_err() {
-                                failed = true;
-                            }
+                            store.learn_if_generation(generation, &events)
                         }
                         WorkerMessage::Promote(events) => {
-                            if !failed && store.promote_if_generation(generation, &events).is_err()
-                            {
-                                failed = true;
-                            }
+                            store.promote_if_generation(generation, &events)
                         }
+                    };
+                    match result {
+                        Ok(()) => {}
+                        // A smaller transaction or a repeated word may still fit.
+                        // Never replay the rejected batch. Report it on shutdown.
+                        Err(DictionaryError::LimitExceeded) => failed = true,
+                        // A broken store or timed-out lock must not be retried
+                        // once per queued message. Disconnect so later callers
+                        // see WorkerStopped instead of a false acknowledgement.
+                        Err(_) => return true,
                     }
                 }
                 failed
@@ -1813,9 +1811,7 @@ impl LearningWorker {
 
     /// Nonblocking and bounded in both queued batches and events per batch.
     pub fn submit(&self, events: Vec<LearningEvent>) -> Result<(), DictionaryError> {
-        if events.len() > MAX_BATCH {
-            return Err(DictionaryError::LimitExceeded);
-        }
+        validate_selection(&events, "")?;
         self.sender
             .as_ref()
             .ok_or(DictionaryError::WorkerStopped)?

@@ -289,11 +289,10 @@ fn old_schemas_preserve_all_fields_without_rewriting() {
     }
 }
 
-#[test]
-fn rejected_in_memory_learning_keeps_the_entire_previous_snapshot() {
-    use flower::user_dictionary::{DictionaryEntry, UserDictionary, MAX_RECORDS};
-    let full = UserDictionary {
-        entries: (0..MAX_RECORDS as u32)
+fn dictionary_with_entries(count: usize) -> flower::user_dictionary::UserDictionary {
+    use flower::user_dictionary::{DictionaryEntry, UserDictionary};
+    UserDictionary {
+        entries: (0..count as u32)
             .map(|n| DictionaryEntry {
                 pinyin: "ni'hao".into(),
                 text: format!(
@@ -305,7 +304,12 @@ fn rejected_in_memory_learning_keeps_the_entire_previous_snapshot() {
             })
             .collect(),
         ..Default::default()
-    };
+    }
+}
+
+#[test]
+fn rejected_in_memory_learning_keeps_the_entire_previous_snapshot() {
+    let full = dictionary_with_entries(flower::user_dictionary::MAX_RECORDS);
     for batch in 0..3 {
         let mut data = full.clone();
         let result = match batch {
@@ -896,6 +900,83 @@ fn worker_shutdown_and_drop_drain_and_join() {
         worker.submit(vec![event(); 3]).unwrap();
     }
     assert_eq!(store.load().unwrap().learned[0].count, 8);
+}
+
+#[test]
+fn invalid_learning_is_rejected_before_queueing_without_poisoning_the_worker() {
+    let fixture = Fixture::new();
+    let store = fixture.store();
+    store.set_learning_enabled(true).unwrap();
+    let mut worker =
+        LearningWorker::start(store.clone(), store.load().unwrap().generation).unwrap();
+    let bad = LearningEvent {
+        pinyin: "n'h".into(),
+        text: "not a word".into(),
+    };
+    assert!(matches!(
+        worker.submit(vec![event(), bad]),
+        Err(DictionaryError::InvalidData)
+    ));
+    worker.submit(vec![event()]).unwrap();
+    worker.shutdown().unwrap();
+    assert_eq!(store.load().unwrap().learned[0].count, 1);
+}
+
+#[test]
+fn one_capacity_failure_does_not_discard_later_valid_learning() {
+    let fixture = Fixture::new();
+    let store = fixture.store();
+    // Leave one free record. A combined update needs a phrase, word and
+    // recency record. A subsequent frequency-only update still fits.
+    let mut data = dictionary_with_entries(flower::user_dictionary::MAX_RECORDS - 1);
+    data.learning_enabled = true;
+    fs::write(store.path(), serde_json::to_vec(&data).unwrap()).unwrap();
+    let mut worker = LearningWorker::start(store.clone(), data.generation).unwrap();
+    worker
+        .submit_selection_commit(&[], &[event()], &[event()], "")
+        .unwrap();
+    worker.submit(vec![event()]).unwrap();
+    // The first failure is still reported at shutdown, even after recovery.
+    assert!(matches!(
+        worker.shutdown(),
+        Err(DictionaryError::WorkerFailed)
+    ));
+    let saved = store.load().unwrap();
+    assert!(saved.auto_phrases.is_empty());
+    assert!(saved.recent_words.is_empty());
+    assert_eq!(saved.selection_sequence, 0);
+    assert_eq!(saved.ranking_snapshot().learned_count("ni'hao", "你好"), 1);
+    assert_eq!(saved.entries.len(), data.entries.len());
+}
+
+#[test]
+fn full_dictionary_still_accepts_repeat_selections_after_a_rejected_phrase() {
+    let fixture = Fixture::new();
+    let store = fixture.store();
+    let mut data = dictionary_with_entries(flower::user_dictionary::MAX_RECORDS - 2);
+    data.remember_selection(&[event()], "").unwrap();
+    fs::write(store.path(), serde_json::to_vec(&data).unwrap()).unwrap();
+
+    let mut worker = LearningWorker::start(store.clone(), data.generation).unwrap();
+    worker
+        .submit_selection_commit(&[], &[event()], &[event()], "")
+        .unwrap();
+    worker
+        .submit_selection_commit(&[], &[], &[event()], "")
+        .unwrap();
+    assert!(matches!(
+        worker.shutdown(),
+        Err(DictionaryError::WorkerFailed)
+    ));
+
+    let saved = store.load().unwrap();
+    data.remember_selection(&[event()], "").unwrap();
+    assert_eq!(saved.selection_sequence, 2);
+    assert_eq!(saved.learned[0].count, 2);
+    assert!(
+        saved == data,
+        "rejected phrase changed the saved dictionary"
+    );
 }
 
 #[test]

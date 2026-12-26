@@ -4603,7 +4603,7 @@ mod windows_exports {
         use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONWARNING, MB_OK};
         unsafe {
             let _ = MessageBoxW(None,
-            windows::core::w!("Flower 的本地词典加载或词频保存失败；已提交的文字不受影响。请打开 Flower 设置检查用户词典，原文件不会被重建或覆盖。"),
+            windows::core::w!("Flower 未能加载本地词典或保存部分学习记录。已上屏的文字不受影响。请检查词典容量和文件访问权限，然后重新切换到 Flower。"),
             windows::core::w!("Flower 本地词典"), MB_OK | MB_ICONWARNING);
         }
     }
