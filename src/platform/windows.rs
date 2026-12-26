@@ -7290,6 +7290,39 @@ mod windows_exports {
                     )
                     .ok()
                     .unwrap();
+                    // Opt in only on an interactive desktop. A background
+                    // console may not be allowed to take foreground. Give the
+                    // tester time to activate this synthetic host normally.
+                    // All focus, TSF and write-back assertions still run.
+                    if std::env::var("FLOWER_WRITING_INTERACTIVE").as_deref() == Ok("1") {
+                        let _ = ShowWindow(root, SW_SHOWNORMAL);
+                        if GetForegroundWindow() != root && !SetForegroundWindow(root).as_bool() {
+                            eprintln!("Activate the Flower isolated writing fixture window.");
+                            let start = std::time::Instant::now();
+                            // Let the activation gesture finish before opening
+                            // the panel, so its trailing events cannot redirect
+                            // focus back to the host during the test.
+                            let mut focused_since = None;
+                            loop {
+                                if GetForegroundWindow() == root {
+                                    let since =
+                                        focused_since.get_or_insert_with(std::time::Instant::now);
+                                    if since.elapsed() >= std::time::Duration::from_millis(400) {
+                                        break;
+                                    }
+                                } else {
+                                    focused_since = None;
+                                }
+                                assert!(IsWindow(root).as_bool(), "isolated host closed");
+                                assert!(
+                                    start.elapsed() < std::time::Duration::from_secs(60),
+                                    "interactive host did not receive foreground"
+                                );
+                                writing_pump_owned_messages();
+                                std::thread::sleep(std::time::Duration::from_millis(20));
+                            }
+                        }
+                    }
                     fixture.focus(host);
                     fixture
                 }
@@ -7346,6 +7379,7 @@ mod windows_exports {
         fn writing_arm_reentry(
             shared: &SharedActivation,
             host: &NativeDocument,
+            task: crate::writing::Task,
         ) -> Rc<RefCell<Vec<(bool, usize)>>> {
             let observed = Rc::new(RefCell::new(Vec::new()));
             let results = Rc::clone(&observed);
@@ -7355,7 +7389,7 @@ mod windows_exports {
             WRITING_REENTRY.with(|slot| {
                 *slot.borrow_mut() = Some(Box::new(move || {
                     for _ in 0..2 {
-                        open_writing_panel(&shared, &context, crate::writing::Task::polish());
+                        open_writing_panel(&shared, &context, task);
                         let busy = WRITING_BUSY.with(|busy| busy.borrow().contains(&token));
                         results.borrow_mut().push((busy, writing_window_count()));
                     }
@@ -7373,7 +7407,34 @@ mod windows_exports {
                 .ok()
                 .unwrap();
             let _apartment = Apartment;
-            for case in 0..6 {
+            // Polish now uses an inline popup. Foreground panels are used by
+            // expansion (nonempty range) and drafting (insertion point).
+            #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+            enum Case {
+                Expand,
+                Insert,
+                SelectionChanged,
+                TextChanged,
+                NewActivation,
+                ClosedHost,
+                Deactivated,
+                BackgroundPanel,
+            }
+            for case in [
+                Case::Expand,
+                Case::Insert,
+                Case::SelectionChanged,
+                Case::TextChanged,
+                Case::NewActivation,
+                Case::ClosedHost,
+                Case::Deactivated,
+                Case::BackgroundPanel,
+            ] {
+                let task = if case == Case::Insert {
+                    crate::writing::Task::draft()
+                } else {
+                    crate::writing::Task::expand()
+                };
                 let scope: IUnknown = TestScope(vec![0]).into();
                 let owner: IUnknown = ScopeOwner {
                     value: RefCell::new(VARIANT::from(scope)),
@@ -7386,12 +7447,12 @@ mod windows_exports {
                 // This isolated application client is not a registered TIP.
                 // Do not register an IME merely to advise its keyboard sink.
                 let window = WritingHostWindow::new(&host);
-                writing_fixture_edit(&host, Some("隔离原文🙂"), true);
+                writing_fixture_edit(&host, Some("隔离原文🙂"), case != Case::Insert);
                 let token = shared.borrow().as_ref().unwrap().token;
                 let _panel_cleanup = WritingPanelCleanup(token);
                 let object_baseline = OBJECT_COUNT.load(Ordering::SeqCst);
-                let opening = writing_arm_reentry(&shared, &host);
-                open_writing_panel(&shared, &host.context, crate::writing::Task::polish());
+                let opening = writing_arm_reentry(&shared, &host, task);
+                open_writing_panel(&shared, &host.context, task);
                 writing_pump_owned_messages();
                 assert_eq!(
                     &*opening.borrow(),
@@ -7422,7 +7483,7 @@ mod windows_exports {
                 // generation command, credential access, clipboard or network.
                 unsafe {
                     let edit = GetDlgItem(panel, 111).unwrap();
-                    SetWindowTextW(edit, windows::core::w!("合成结果")).unwrap();
+                    SetWindowTextW(edit, windows::core::w!("合成后的测试结果")).unwrap();
                 }
                 writing_pump_owned_messages();
                 assert!(!binding.invalid.get(), "panel editing is not a source edit");
@@ -7431,8 +7492,8 @@ mod windows_exports {
                     !binding.invalid.get(),
                     "focus-only return cannot revoke the binding"
                 );
-                let showing = writing_arm_reentry(&shared, &host);
-                open_writing_panel(&shared, &host.context, crate::writing::Task::polish());
+                let showing = writing_arm_reentry(&shared, &host, task);
+                open_writing_panel(&shared, &host.context, task);
                 writing_pump_owned_messages();
                 assert_eq!(
                     &*showing.borrow(),
@@ -7444,23 +7505,23 @@ mod windows_exports {
                 assert!(!binding.invalid.get());
 
                 match case {
-                    1 => {
+                    Case::SelectionChanged => {
                         writing_fixture_edit(&host, None, false);
                         writing_fixture_edit(&host, None, true);
                         assert!(binding.invalid.get(), "selection restored still invalid");
                     }
-                    2 => {
+                    Case::TextChanged => {
                         writing_fixture_edit(&host, Some("临时更改"), true);
                         writing_fixture_edit(&host, Some("隔离原文🙂"), true);
                         assert!(binding.invalid.get(), "text restored still invalid");
                     }
-                    3 => {
+                    Case::NewActivation => {
                         shared.borrow_mut().as_mut().unwrap().token = next_activation_token();
                     }
-                    4 => {
+                    Case::ClosedHost => {
                         unsafe { DestroyWindow(window.root) }.unwrap();
                     }
-                    5 => {
+                    Case::Deactivated => {
                         // Model the activation removal and panel shutdown at
                         // the beginning of Deactivate without registering a TIP.
                         let active = shared.borrow_mut().take();
@@ -7469,28 +7530,39 @@ mod windows_exports {
                         assert!(shared.borrow().is_none());
                         assert!(WRITING_PANELS.with(|panels| !panels.borrow().contains_key(&token)));
                     }
-                    _ => {}
+                    Case::BackgroundPanel => {
+                        window.focus(&host);
+                        assert!(!binding.invalid.get());
+                        assert_eq!(unsafe { GetForegroundWindow() }, window.root);
+                    }
+                    Case::Expand | Case::Insert => {}
                 }
                 let applied = apply_writing_binding(
                     Rc::clone(&binding),
                     &Rc::downgrade(&shared),
                     panel,
-                    "合成结果",
+                    "合成后的测试结果",
                 );
-                assert_eq!(applied.is_ok(), case == 0, "case {case}: {applied:?}");
-                if case == 0 {
+                let allowed = matches!(case, Case::Expand | Case::Insert);
+                assert_eq!(applied.is_ok(), allowed, "case {case:?}: {applied:?}");
+                if allowed {
+                    let expected = if case == Case::Insert {
+                        "隔离原文🙂合成后的测试结果"
+                    } else {
+                        "合成后的测试结果"
+                    };
                     assert_eq!(unsafe { GetFocus() }, window.control);
                     assert_eq!(unsafe { GetForegroundWindow() }, window.root);
                     assert_eq!(
                         focused_context_key(&host.manager),
                         Some(context_key(&host.context))
                     );
-                    assert_eq!(read_document(&host, None), "合成结果");
+                    assert_eq!(read_document(&host, None), expected);
                     // Even coming back to this same panel cannot reuse authority.
                     let leased = WRITING_PANELS
                         .with(|panels| panels.borrow_mut().remove(&token))
                         .unwrap();
-                    leased.window.show(crate::writing::Task::polish()).unwrap();
+                    leased.window.show(task).unwrap();
                     assert_eq!(unsafe { GetForegroundWindow() }, panel);
                     let old =
                         WRITING_PANELS.with(|panels| panels.borrow_mut().insert(token, leased));
@@ -7499,10 +7571,10 @@ mod windows_exports {
                         Rc::clone(&binding),
                         &Rc::downgrade(&shared),
                         panel,
-                        "不应再写"
+                        "不应再次写入原文"
                     )
                     .is_err());
-                    assert_eq!(read_document(&host, None), "合成结果");
+                    assert_eq!(read_document(&host, None), expected);
                 } else {
                     assert_eq!(read_document(&host, None), "隔离原文🙂");
                 }
@@ -7517,7 +7589,7 @@ mod windows_exports {
                     invalid.upgrade().is_none(),
                     "UnadviseSink must release observer and its state"
                 );
-                if case != 5 {
+                if case != Case::Deactivated {
                     shared.borrow_mut().as_mut().unwrap().token = token;
                     drop(shared.borrow_mut().take());
                 }
@@ -8985,6 +9057,18 @@ mod windows_exports {
                 WRITING_CAPTURE_CALLS.with(|c| assert_eq!(c.get(), 1));
                 assert_eq!(read_document(&host, None), "原文🙂");
                 let output = "文".repeat(801);
+                assert!(
+                    !binding.invalid.get(),
+                    "viewing the preview must not revoke the selection"
+                );
+                assert!(!binding.used.get());
+                assert_eq!(
+                    unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() },
+                    panel.unwrap(),
+                    "preview in foreground"
+                );
+                assert!(writing_windows_match(&binding));
+                assert!(writing_activation_valid(&shared, token).is_some());
                 apply_writing_binding(
                     Rc::clone(&binding),
                     &Rc::downgrade(&shared),

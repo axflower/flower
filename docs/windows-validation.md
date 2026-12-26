@@ -1,5 +1,19 @@
 # Flower Windows 验证记录
 
+## 0.7.21 写作窗口与原文写回
+
+扩写和帮写使用前台面板，润色使用独立的候选浮层。旧的窗口重入用例仍调用润色，无法继续验证前台面板。现在分别用扩写替换原选区、用帮写在原光标插入。用例还检查选区或文字被改后再恢复、切换激活实例、关闭原窗口、撤销激活和面板失去前台时必须拒绝写回。
+
+在 Windows 交互桌面上，将 `FLOWER_CONSENT_TEST_DIR` 指向专用空目录，再将 `FLOWER_WRITING_INTERACTIVE` 设为 `1`，运行以下命令。
+
+```powershell
+cargo test --locked --lib -- --ignored --test-threads=1 --nocapture native_expansion_shortcut_selection_preview_and_safe_replace native_writing_owned_window_foreground_roundtrip_and_cleanup
+```
+
+如果系统拒绝后台进程取得焦点，按提示在 60 秒内点击本次测试创建的 `Flower isolated writing fixture` 窗口，待前台稳定后让测试继续。每个用例都要核实前台窗口、编辑控件和 TSF 上下文。超时或前台不符仍会失败。未设置交互选项时保留原有的即时检查。
+
+两项测试已在自建窗口通过。另验证了扩写 801 字上屏、拒绝重复写入和退出后释放观察器。使用合成文本、临时设置和固定结果，未调用在线服务或注册输入法。真实应用中的安装、切换和选区兼容性需单独验证。
+
 ## 0.5.28 搜索框外观、设置入口、WOW64 和 Ctrl 快捷键
 
 - 更新基线为 `207a78c`，版本号 0.5.27。本机 `SearchHost.exe` 已加载该版本 `flower.dll`，进程令牌的 `TokenIsAppContainer` 为 1。开始菜单宿主与搜索宿主需分别核对。观察到的 WPS 12.1.0.29690 为 i386，未加载原来仅有的 AMD64 DLL。
