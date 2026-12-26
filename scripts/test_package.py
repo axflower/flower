@@ -1149,7 +1149,11 @@ class PackageTests(unittest.TestCase):
                 "--message-format=json-render-diagnostics",
             ],
         )
-        self.assertEqual(runner.calls[0][1], self.fixture.repo)
+        # Windows TEMP may use an 8.3 alias. The packager passes the resolved
+        # repository root to each Cargo and rustc invocation.
+        expected_root = self.fixture.repo.resolve(strict=True)
+        for command, cwd in runner.calls:
+            self.assertEqual(cwd, expected_root, command)
 
         with zipfile.ZipFile(result.zip_path) as archive:
             names = archive.namelist()
