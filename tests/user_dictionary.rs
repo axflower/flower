@@ -785,6 +785,180 @@ fn personal_and_domain_round_trip_preserves_boundaries() {
 }
 
 #[test]
+fn full_backup_restores_all_groups_and_history_and_creates_an_undo_copy() {
+    use flower::engine::CandidatePreference::Pin;
+    use flower::user_dictionary::WordAction::{Add, Prefer};
+    let source = Fixture::new();
+    let store = source.store();
+    store.manage_word("xiao yu", "小宇", Add).unwrap();
+    store.manage_word("xiao yu", "小宇", Prefer(Pin)).unwrap();
+    for name in ["启用", "停用"] {
+        store
+            .import_tsv(&source.tsv("shu'ju\t数据\t300\n"), Some(name))
+            .unwrap();
+    }
+    store.set_domain_enabled("启用", true).unwrap();
+    store
+        .commit_selection_if_generation(5, &[promotion(2)], &[event()], &[event()], "之前")
+        .unwrap();
+    store.set_history_paused(true).unwrap();
+    let mut data = store.load().unwrap();
+    assert_eq!(data.auto_phrases.len(), 1);
+    assert!(!data.word_links.is_empty());
+    let backup = source.path("个人 1.flowerbak");
+    let bytes = fs::read(store.path()).unwrap();
+    store.backup(&backup).unwrap();
+    assert_eq!(fs::read(store.path()).unwrap(), bytes);
+    assert_eq!(DictionaryStore::inspect_backup(&backup).unwrap(), data);
+
+    let target = Fixture::new();
+    let fresh = target.store();
+    assert_eq!(fresh.restore_backup(&backup).unwrap(), None);
+    data.generation = 1;
+    assert_eq!(fresh.load().unwrap(), data);
+    assert!(fresh.load_for_input().unwrap().auto_phrases.is_empty());
+    fresh.set_history_paused(false).unwrap();
+    fresh.clear_learning().unwrap();
+    fresh.manage_word("zi", "字", Add).unwrap();
+    let mut previous = fresh.load().unwrap();
+    let saved_generation = previous.generation;
+    let recovery = fresh.restore_backup(&backup).unwrap().unwrap();
+    assert_eq!(
+        DictionaryStore::inspect_backup(&recovery).unwrap(),
+        previous
+    );
+    data.generation = saved_generation + 1;
+    assert_eq!(fresh.load().unwrap(), data);
+    let recovered = fresh.restore_backup(&recovery).unwrap().unwrap();
+    assert_ne!(recovery, recovered);
+    assert_eq!(DictionaryStore::inspect_backup(&recovered).unwrap(), data);
+    previous.generation = data.generation + 1;
+    fresh
+        .commit_if_generation(saved_generation, &[], &[event()])
+        .unwrap();
+    assert_eq!(fresh.load().unwrap(), previous);
+    fresh
+        .commit_if_generation(previous.generation, &[], &[event()])
+        .unwrap();
+    assert_eq!(fresh.load().unwrap().auto_phrases.len(), 1);
+}
+
+#[test]
+fn missing_or_damaged_backups_never_replace_an_existing_dictionary() {
+    let fixture = Fixture::new();
+    let store = fixture.store();
+    let backup = fixture.path("data.flowerbak");
+    assert!(matches!(
+        store.backup(&backup),
+        Err(DictionaryError::MissingDictionary)
+    ));
+    assert!(!backup.exists());
+    store.set_learning_enabled(true).unwrap();
+    let original = fs::read(store.path()).unwrap();
+    assert!(store.restore_backup(&backup).is_err());
+    store.backup(&backup).unwrap();
+    let valid = fs::read(&backup).unwrap();
+    assert!(store.backup(&backup).is_err());
+    assert!(store.backup(store.path()).is_err());
+    assert_eq!(fs::read(&backup).unwrap(), valid);
+    let mut changed = valid.clone();
+    let offset = changed.windows(4).position(|v| v == b"true").unwrap();
+    changed[offset..offset + 4].copy_from_slice(b"null");
+    fs::write(&backup, changed).unwrap();
+    assert!(matches!(
+        store.restore_backup(&backup),
+        Err(DictionaryError::BackupMismatch)
+    ));
+    for bad in [
+        vec![],
+        original.clone(),
+        valid[..40].to_vec(),
+        valid[..valid.len() - 1].to_vec(),
+        vec![0; MAX_FILE_BYTES + 1024],
+    ] {
+        fs::write(&backup, bad).unwrap();
+        assert!(store.restore_backup(&backup).is_err());
+        assert!(DictionaryStore::inspect_backup(&backup).is_err());
+        assert_eq!(fs::read(store.path()).unwrap(), original);
+    }
+    fs::write(&backup, valid).unwrap();
+    fs::write(store.path(), b"bad dictionary").unwrap();
+    assert!(store.restore_backup(&backup).is_err());
+    assert_eq!(fs::read(store.path()).unwrap(), b"bad dictionary");
+    assert!(!fs::read_dir(&fixture.0).unwrap().any(|e| {
+        let name = e.unwrap().file_name();
+        let name = name.to_string_lossy();
+        name.contains("before-restore") || name.ends_with(".tmp")
+    }));
+}
+
+#[test]
+fn backup_checksum_does_not_bypass_schema_validation_or_generation_limits() {
+    use sha2::{Digest, Sha256};
+    let fixture = Fixture::new();
+    let backup = fixture.path("checked.flowerbak");
+    let store = fixture.store();
+    store.set_learning_enabled(true).unwrap();
+    let current = fs::read(store.path()).unwrap();
+    for json in [
+        br#"{"schema_version":5,"generation":0,"learning_enabled":false,"entries":[],"domains":[],"learned":[]}"#.as_slice(),
+        br#"{"schema_version":4,"generation":0,"learning_enabled":false,"entries":[{"pinyin":"ni","text":"\u4f60","weight":0}],"domains":[],"learned":[]}"#.as_slice(),
+    ] {
+        let mut bytes = format!("Flower dictionary backup v1\n{:x}\n", Sha256::digest(json)).into_bytes();
+        bytes.extend_from_slice(json);
+        fs::write(&backup, bytes).unwrap();
+        assert!(store.restore_backup(&backup).is_err());
+        assert_eq!(fs::read(store.path()).unwrap(), current);
+    }
+    let archive = fixture.path("saved.flowerbak");
+    store.backup(&archive).unwrap();
+    let mut exhausted = store.load().unwrap();
+    exhausted.generation = u64::MAX;
+    let bytes = serde_json::to_vec(&exhausted).unwrap();
+    fs::write(store.path(), &bytes).unwrap();
+    assert!(matches!(
+        store.restore_backup(&archive),
+        Err(DictionaryError::GenerationExhausted)
+    ));
+    assert_eq!(fs::read(store.path()).unwrap(), bytes);
+    assert!(!fs::read_dir(&fixture.0).unwrap().any(|entry| entry
+        .unwrap()
+        .file_name()
+        .to_string_lossy()
+        .contains("before-restore")));
+}
+
+#[test]
+fn concurrent_backups_publish_exactly_one_complete_file() {
+    let fixture = Fixture::new();
+    let store = fixture.store();
+    store.set_learning_enabled(true).unwrap();
+    let destination = fixture.path("concurrent.flowerbak");
+    std::thread::scope(|scope| {
+        let writers: Vec<_> = (0..8)
+            .map(|_| scope.spawn(|| store.backup(&destination)))
+            .collect();
+        assert_eq!(
+            writers
+                .into_iter()
+                .map(|t| t.join().unwrap())
+                .filter(Result::is_ok)
+                .count(),
+            1
+        );
+    });
+    assert_eq!(
+        DictionaryStore::inspect_backup(&destination).unwrap(),
+        store.load().unwrap()
+    );
+    assert!(!fs::read_dir(&fixture.0).unwrap().any(|e| e
+        .unwrap()
+        .path()
+        .extension()
+        .is_some_and(|x| x == "tmp")));
+}
+
+#[test]
 fn bad_tsv_is_transactional_and_never_advances_generation() {
     let fixture = Fixture::new();
     let store = fixture.store();

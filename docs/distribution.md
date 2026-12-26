@@ -1,8 +1,12 @@
 # Flower Windows x64 分发与使用
 
-Flower 支持 Windows 10/11 x64。当前版本为 0.7.13，提供完整离线 EXE
+Flower 支持 Windows 10/11 x64。当前版本为 0.7.14，提供完整离线 EXE
 测试安装器与 ZIP 包；下文安装示例使用本版本文件名。
 测试包尚未签名，校验哈希不等于验证发布者身份。支持 x64 和 WOW64 下的 x86 宿主，不支持 ARM64 宿主。
+
+## 0.7.14 更新
+
+- 新增 dictionary backup、check-backup 和 restore 命令，保留手工词、专业分组、开关、偏好与学习历史。恢复会先校验，再为已有词典创建可回退副本。备份和 TSV 导出都不会覆盖已有文件。备份包含明文学习数据，请妥善保管。
 
 ## 0.7.13 更新
 
@@ -208,7 +212,7 @@ Flower 支持 Windows 10/11 x64。当前版本为 0.7.13，提供完整离线 EX
 - 数字后的小数点、时间冒号和日期斜杠可在允许读取光标前文时保留英文形式。常见英文单词可直接按回车，网址和邮箱可用 ASCII 分隔符。其他英文内容可开启“回车提交原文”或用 Shift 切换。
 - 用方向键明确选中部分拼音后，若剩余部分有完整普通候选，标点和默认回车会一并完成转换。
 
-以下旧版本小节记录当时的安装限制。更新到 0.7.13 请以上面的升级说明为准。
+以下旧版本小节记录当时的安装限制。更新到 0.7.14 请以上面的升级说明为准。
 
 ## 0.5.28 搜索框、32 位 WPS 和复制粘贴
 
@@ -506,7 +510,7 @@ Flower 支持 Windows 10/11 x64。当前版本为 0.7.13，提供完整离线 EX
 
 1. 校验下载文件旁的 `.sha256`。例如：
    ```powershell
-    Get-FileHash .\flower-0.7.13-windows-x64-setup.exe -Algorithm SHA256
+    Get-FileHash .\flower-0.7.14-windows-x64-setup.exe -Algorithm SHA256
    ```
 2. EXE 安装器请求管理员权限来安装和注册。默认输入法选项由完成页以原始普通用户身份执行。
 3. 在普通用户桌面从开始菜单运行“启动 Flower”，再按 `Win + Space`
@@ -865,6 +869,26 @@ $rows = @("qing'xu'jia'zhi`t情绪价值`t1000", "da'zi`t搭子`t1000")
 在「词库与学习」中输入拼音和汉字，例如 `hui yi 会议`，选择「仅忘记学习」并点击「应用」。确认后重新切换 Flower。也可以运行 `.\flower-settings.exe dictionary word forget "hui'yi" "会议"`。
 
 这会删除该读音和词语的使用次数、最近选择、自动组词、选中它时的前文记录和它在已存列表中的位置。其他同音词之间的顺序保留。手工词条、专业词库和置顶、降权、隐藏等偏好不变。如只想取消手动偏好，选择「恢复排序」。
+
+### 备份和恢复完整词典
+
+0.7.14 起，可用 `.flowerbak` 文件在本机备份或迁移完整用户词典。备份含手工词条、已启用和已停用的专业词库及分组、学习开关和暂停状态、偏好、自动词、排序、词频与前文记录。它不包含程序设置、模型、API 密钥或内置词库。文件未经加密，请保存在受信任的本地目录，避免发送给他人。
+
+先切换离开 Flower，让正在写入的学习记录有机会保存。打开安装目录的 PowerShell，选择一个尚不存在的新文件名。只有已保存过词典时才能备份。
+
+```powershell
+$backup = Join-Path ([Environment]::GetFolderPath('MyDocuments')) 'flower-user.flowerbak'
+.\flower-settings.exe dictionary backup "$backup"
+.\flower-settings.exe dictionary check-backup "$backup"
+```
+
+`check-backup` 检查文件格式、SHA-256 和词典内容，只打印统计信息。校验用于发现文件损坏，不能证明来源。仅在确认要用受信任的备份**替换当前整份词典**时执行下列命令。
+
+```powershell
+.\flower-settings.exe dictionary restore "$backup" --replace
+```
+
+若已有词典，程序会在同一目录下先保存一份 `dictionary.json.before-restore-*.flowerbak`，并在成功后输出路径。可用相同命令恢复这份副本。副本创建失败、当前词典无法读取或源文件校验失败时不替换现有内容。恢复会使用本机的新代次，丢弃当前语义规则已不支持的前文搭配。完成后重新切换到 Flower。清空学习只影响当前词典，请单独管理以前的备份。
 
 ### 导入、导出个人词条
 

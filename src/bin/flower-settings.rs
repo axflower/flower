@@ -33,6 +33,9 @@ const USAGE: &str = "Flower 设置程序
   flower-settings --disable-startup
   flower-settings ai probe <bundle-directory>
   flower-settings dictionary status
+  flower-settings dictionary backup <new-file.flowerbak>
+  flower-settings dictionary check-backup <file.flowerbak>
+  flower-settings dictionary restore <file.flowerbak> --replace
   flower-settings dictionary import <path> [--domain <name>]
   flower-settings dictionary export <path> [--domain <name>]
   flower-settings dictionary remove <canonical-pinyin> <text> [--domain <name>]
@@ -53,6 +56,8 @@ const USAGE: &str = "Flower 设置程序
 扩写：选中1–500字按 Ctrl+Shift+3，选择约100–2000字，生成预览后明确替换原选区。
 帮写/润色/扩写快捷键可直接按键录入，默认 Ctrl+Shift+1 / Ctrl+Shift+2 / Ctrl+Shift+3。
 面板不自动联网生成，不读取剪贴板；独立启动时只提供手动输入和复制。
+backup 创建完整词典备份，含未加密的学习历史，请妥善保管。
+check-backup 只检查备份。restore --replace 会替换当前词典并先为现有词典保留恢复副本。
 导入/导出使用三列 TSV（拼音、文字、正整数权重）；读音以单引号分音。
 选词顺序默认本地保存；成功选中前移一位，完整逐段组词可记忆。
 关闭学习会停止新增。清空会删除自动词和排序，保留手工个人词条及专业词库。
@@ -77,6 +82,9 @@ enum Command {
     Help,
     Unicode(char),
     Status,
+    Backup(PathBuf),
+    CheckBackup(PathBuf),
+    Restore(PathBuf),
     Import(PathBuf, Option<String>),
     Export(PathBuf, Option<String>),
     Remove(String, String, Option<String>),
@@ -154,6 +162,13 @@ fn parse(args: &[OsString]) -> Result<Command, String> {
         [cmd, value] if cmd == "unicode" => Ok(Command::Unicode(unicode_scalar(&text(value)?)?)),
         [cmd, rest @ ..] if cmd == "dictionary" => match rest {
             [op] if op == "status" => Ok(Command::Status),
+            [op, path] if op == "backup" && !path.is_empty() => Ok(Command::Backup(path.into())),
+            [op, path] if op == "check-backup" && !path.is_empty() => {
+                Ok(Command::CheckBackup(path.into()))
+            }
+            [op, path, flag] if op == "restore" && !path.is_empty() && flag == "--replace" => {
+                Ok(Command::Restore(path.into()))
+            }
             [op, action, pinyin, word] if op == "word" => {
                 let action = match text(action)?.as_str() {
                     "add" => WordAction::Add,
@@ -328,6 +343,17 @@ fn execute(command: Command) -> Result<(), String> {
             }
         }
         Command::StartInputMethod => return start_input_method(),
+        Command::CheckBackup(path) => {
+            let data = DictionaryStore::inspect_backup(&path).map_err(|e| e.to_string())?;
+            println!(
+                "备份校验通过。个人词 {} 条，专业词库 {} 个，自动词 {} 条，排序记录 {} 条。",
+                data.entries.len(),
+                data.domains.len(),
+                data.auto_phrases.len(),
+                data.rankings.len()
+            );
+            return Ok(());
+        }
         Command::Help => {
             println!("{USAGE}");
             return Ok(());
@@ -385,6 +411,17 @@ fn execute(command: Command) -> Result<(), String> {
                 );
             }
             return Ok(());
+        }
+        Command::Backup(path) => {
+            store.backup(&path).map_err(|e| e.to_string())?;
+            println!("已备份完整词典。文件含未加密的学习历史，请妥善保管。");
+            return Ok(());
+        }
+        Command::Restore(path) => {
+            if let Some(recovery) = store.restore_backup(&path).map_err(|e| e.to_string())? {
+                println!("恢复前的词典已另存至 {}", recovery.display());
+            }
+            Ok(())
         }
         Command::Import(path, name) => store.import_tsv(&path, name.as_deref()),
         Command::Export(path, name) => store.export_tsv(&path, name.as_deref()),
@@ -546,6 +583,23 @@ mod tests {
         );
         assert!(command(&["ai", "probe"]).is_err());
         assert!(command(&["dictionary", "status", "--help"]).is_err());
+        assert_eq!(
+            command(&["dictionary", "backup", "name.flowerbak"]).unwrap(),
+            Command::Backup("name.flowerbak".into())
+        );
+        assert_eq!(
+            command(&["dictionary", "check-backup", "name.flowerbak"]).unwrap(),
+            Command::CheckBackup("name.flowerbak".into())
+        );
+        assert_eq!(
+            command(&["dictionary", "restore", "name.flowerbak", "--replace"]).unwrap(),
+            Command::Restore("name.flowerbak".into())
+        );
+        assert!(command(&["dictionary", "restore", "name.flowerbak"]).is_err());
+        assert!(command(&["dictionary", "restore", "", "--replace"]).is_err());
+        assert!(command(&["dictionary", "restore", "a", "--force"]).is_err());
+        assert!(command(&["dictionary", "backup", "a", "--replace"]).is_err());
+        assert!(command(&["dictionary", "check-backup", ""]).is_err());
         assert!(command(&["--help", "extra"]).is_err());
         assert!(command(&["dictionary", "learning", "yes"]).is_err());
         assert_eq!(

@@ -8,6 +8,8 @@ use std::sync::mpsc::{self, SyncSender, TrySendError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+mod backup;
+
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -31,6 +33,10 @@ static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 /// Messages deliberately never contain user entries, paths, or input.
 #[derive(Debug, Error)]
 pub enum DictionaryError {
+    #[error("dictionary backup checksum mismatch")]
+    BackupMismatch,
+    #[error("no saved user dictionary to back up")]
+    MissingDictionary,
     #[error("user dictionary I/O failed")]
     Io(#[from] io::Error),
     #[error("invalid user dictionary data")]
@@ -817,25 +823,28 @@ impl DictionaryStore {
         Ok(Self::new(path))
     }
 
-    pub fn load(&self) -> Result<UserDictionary, DictionaryError> {
+    // Keep backup reads independent of the normal load-time migration.
+    fn saved_bytes(&self) -> Result<Option<Vec<u8>>, DictionaryError> {
         let path = checked_path(&self.path)?;
         match fs::symlink_metadata(&path) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                return Ok(UserDictionary::default());
+                return Ok(None);
             }
             Err(error) => return Err(error.into()),
             Ok(_) => {}
         }
-        let dictionary = {
-            #[cfg(target_os = "windows")]
-            let _lock = NamedMutex::acquire(&path, Instant::now() + Duration::from_secs(10))?;
-            #[cfg(not(target_os = "windows"))]
-            let _lock = StoreLock::acquire(&path)?;
-            // The read handle is owned and closed inside load_path/read_bounded,
-            // before this kernel-only Windows read guard is released. Updates
-            // already hold StoreLock and call load_path directly, without nesting.
-            load_path(&path)?
+        #[cfg(target_os = "windows")]
+        let _lock = NamedMutex::acquire(&path, Instant::now() + Duration::from_secs(10))?;
+        #[cfg(not(target_os = "windows"))]
+        let _lock = StoreLock::acquire(&path)?;
+        read_bounded(&path).map(Some)
+    }
+
+    pub fn load(&self) -> Result<UserDictionary, DictionaryError> {
+        let Some(bytes) = self.saved_bytes()? else {
+            return Ok(UserDictionary::default());
         };
+        let dictionary = decode_dictionary(&bytes)?;
         if dictionary.word_links.iter().all(supported_link) {
             return Ok(dictionary);
         }
@@ -904,33 +913,36 @@ impl DictionaryStore {
         Ok(dictionary)
     }
 
-    fn update(
+    fn with_write_lock<T>(
         &self,
-        manage: bool,
-        change: impl FnOnce(&mut UserDictionary) -> Result<bool, DictionaryError>,
-    ) -> Result<(), DictionaryError> {
+        action: impl FnOnce(&Path) -> Result<T, DictionaryError>,
+    ) -> Result<T, DictionaryError> {
         let path = checked_path(&self.path)?;
         let parent = path.parent().ok_or(DictionaryError::UnsafePath)?;
         let _created_directories = create_parent(parent)?;
         let path = checked_path(&path)?;
         let _lock = StoreLock::acquire(&path)?;
-        let mut dictionary = load_path(&path)?;
-        if !change(&mut dictionary)? {
-            return Ok(());
-        }
-        if manage {
-            dictionary.generation = dictionary
-                .generation
-                .checked_add(1)
-                .ok_or(DictionaryError::GenerationExhausted)?;
-        }
-        dictionary.validate()?;
-        let bytes =
-            serde_json::to_vec_pretty(&dictionary).map_err(|_| DictionaryError::InvalidData)?;
-        if bytes.len() > MAX_FILE_BYTES {
-            return Err(DictionaryError::LimitExceeded);
-        }
-        atomic_write(&path, &bytes)
+        action(&path)
+    }
+
+    fn update(
+        &self,
+        manage: bool,
+        change: impl FnOnce(&mut UserDictionary) -> Result<bool, DictionaryError>,
+    ) -> Result<(), DictionaryError> {
+        self.with_write_lock(|path| {
+            let mut dictionary = load_path(path)?;
+            if !change(&mut dictionary)? {
+                return Ok(());
+            }
+            if manage {
+                dictionary.generation = dictionary
+                    .generation
+                    .checked_add(1)
+                    .ok_or(DictionaryError::GenerationExhausted)?;
+            }
+            atomic_write(path, &encode_dictionary(&dictionary)?)
+        })
     }
 
     pub fn import_tsv(&self, path: &Path, domain: Option<&str>) -> Result<(), DictionaryError> {
@@ -1001,11 +1013,7 @@ impl DictionaryStore {
         if output.len() > MAX_FILE_BYTES {
             return Err(DictionaryError::LimitExceeded);
         }
-        let path = checked_path(path)?;
-        let mut file = secure_options().write(true).create_new(true).open(path)?;
-        file.write_all(output.as_bytes())?;
-        file.sync_all()?;
-        Ok(())
+        atomic_create(path, output.as_bytes())
     }
 
     /// A management edit invalidates outstanding learning batches. No edit
@@ -1240,8 +1248,21 @@ fn load_path(path: &Path) -> Result<UserDictionary, DictionaryError> {
         }
         Err(error) => return Err(error),
     };
+    decode_dictionary(&bytes)
+}
+
+fn encode_dictionary(dictionary: &UserDictionary) -> Result<Vec<u8>, DictionaryError> {
+    dictionary.validate()?;
+    let bytes = serde_json::to_vec_pretty(dictionary).map_err(|_| DictionaryError::InvalidData)?;
+    if bytes.len() > MAX_FILE_BYTES {
+        return Err(DictionaryError::LimitExceeded);
+    }
+    Ok(bytes)
+}
+
+fn decode_dictionary(bytes: &[u8]) -> Result<UserDictionary, DictionaryError> {
     let mut dictionary: UserDictionary =
-        serde_json::from_slice(&bytes).map_err(|_| DictionaryError::InvalidData)?;
+        serde_json::from_slice(bytes).map_err(|_| DictionaryError::InvalidData)?;
     match dictionary.schema_version {
         1..=3 => {
             dictionary.schema_version = SCHEMA_VERSION;
@@ -1278,6 +1299,10 @@ fn backup_path(path: &Path) -> PathBuf {
 }
 
 fn read_bounded(path: &Path) -> Result<Vec<u8>, DictionaryError> {
+    read_limited(path, MAX_FILE_BYTES)
+}
+
+fn read_limited(path: &Path, limit: usize) -> Result<Vec<u8>, DictionaryError> {
     let mut options = secure_options();
     options.read(true);
     #[cfg(target_os = "windows")]
@@ -1293,13 +1318,12 @@ fn read_bounded(path: &Path) -> Result<Vec<u8>, DictionaryError> {
     if !metadata.is_file() {
         return Err(DictionaryError::UnsafePath);
     }
-    if metadata.len() > MAX_FILE_BYTES as u64 {
+    if metadata.len() > limit as u64 {
         return Err(DictionaryError::LimitExceeded);
     }
     let mut bytes = Vec::new();
-    file.take(MAX_FILE_BYTES as u64 + 1)
-        .read_to_end(&mut bytes)?;
-    if bytes.len() > MAX_FILE_BYTES {
+    file.take(limit as u64 + 1).read_to_end(&mut bytes)?;
+    if bytes.len() > limit {
         return Err(DictionaryError::LimitExceeded);
     }
     Ok(bytes)
@@ -1308,6 +1332,11 @@ fn read_bounded(path: &Path) -> Result<Vec<u8>, DictionaryError> {
 fn secure_options() -> OpenOptions {
     #[allow(unused_mut)]
     let mut options = OpenOptions::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::fs::OpenOptionsExt;
@@ -1659,7 +1688,31 @@ fn mutex_name(path: &Path) -> Result<String, DictionaryError> {
 }
 
 fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), DictionaryError> {
-    checked_path(path)?;
+    stage_file(path, bytes, publish_temporary)
+}
+
+// The final operation must refuse an existing target even if a second writer
+// created it after all checks. Never fall back to replacing that file.
+fn atomic_create(path: &Path, bytes: &[u8]) -> Result<(), DictionaryError> {
+    stage_file(path, bytes, |temporary, target| {
+        let _guard = checked_path(target)?;
+        #[cfg(target_os = "windows")]
+        move_file(temporary, target, false)?;
+        #[cfg(not(target_os = "windows"))]
+        {
+            fs::hard_link(temporary, target)?;
+            let _ = fs::remove_file(temporary);
+        }
+        Ok(())
+    })
+}
+
+fn stage_file(
+    path: &Path,
+    bytes: &[u8],
+    publish: impl FnOnce(&Path, &Path) -> Result<(), DictionaryError>,
+) -> Result<(), DictionaryError> {
+    let path = checked_path(path)?;
     for _ in 0..128 {
         let mut name = path.as_os_str().to_os_string();
         name.push(format!(
@@ -1681,7 +1734,7 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), DictionaryError> {
             file.write_all(bytes)?;
             file.sync_all()?;
             drop(file);
-            publish_temporary(&temporary, path)?;
+            publish(&temporary, &path)?;
             Ok(())
         })();
         if result.is_err() {
@@ -1732,6 +1785,11 @@ fn replace_file(from: &Path, to: &Path) -> io::Result<()> {
 
 #[cfg(target_os = "windows")]
 fn replace_file(from: &Path, to: &Path) -> io::Result<()> {
+    move_file(from, to, true)
+}
+
+#[cfg(target_os = "windows")]
+fn move_file(from: &Path, to: &Path, replace: bool) -> io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
     use windows::core::PCWSTR;
     use windows::Win32::Storage::FileSystem::{
@@ -1745,7 +1803,11 @@ fn replace_file(from: &Path, to: &Path) -> io::Result<()> {
         MoveFileExW(
             PCWSTR(from.as_ptr()),
             PCWSTR(to.as_ptr()),
-            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            if replace {
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH
+            } else {
+                MOVEFILE_WRITE_THROUGH
+            },
         )
     }
     .map_err(|error| {
