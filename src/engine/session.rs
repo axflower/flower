@@ -14,6 +14,37 @@ struct Confirmed {
     events: Vec<LearningEvent>,
 }
 
+// For high-frequency two-syllable words, a missing glide or nasal ending
+// and a single adjacent-key slip are stronger evidence than a prefix or a
+// string of abbreviated syllables. Preserve ordinary readings and initials.
+fn likely_short_typo(raw: &[u8], target: &[u8], i: usize) -> bool {
+    if raw.len() < 5 || i >= raw.len() {
+        return false;
+    }
+    if target.len() == raw.len() + 1 && raw[i..] == target[i + 1..] {
+        let glide = i > 0 && b"iuv".contains(&target[i]) && b"aeo".contains(&raw[i]);
+        let nasal = i > 0 && raw[i - 1] == b'n' && target[i] == b'g';
+        return glide || nasal;
+    }
+    if target.len() != raw.len() || raw[i + 1..] != target[i + 1..] {
+        return false;
+    }
+    let position = |key| {
+        ["qwertyuiop", "asdfghjkl", "zxcvbnm"]
+            .iter()
+            .enumerate()
+            .find_map(|(row, keys)| {
+                keys.bytes()
+                    .position(|b| b == key)
+                    .map(|x| (row, 2 * x + row))
+            })
+    };
+    match (position(raw[i]), position(target[i])) {
+        (Some((r, x)), Some((s, y))) => r.abs_diff(s) <= 1 && x.abs_diff(y) <= 2,
+        _ => false,
+    }
+}
+
 /// Default number of candidates shown on one page.
 pub const DEFAULT_PAGE_SIZE: usize = 7;
 
@@ -1825,7 +1856,14 @@ impl PinyinSession {
                 .choices
                 .first()
                 .is_some_and(|c| c.abbreviated > 0 && c.events.len() > 1);
-        if !(swapped || doubled || missing_vowel) {
+        let short_typo = self.lexicon.uses_spoken_ranking()
+            && reading.split('\'').count() == 2
+            && likely_short_typo(before, after, i)
+            && self.choices.first().is_some_and(|top| {
+                top.consumed < self.raw.len()
+                    || (top.abbreviated > 0 && top.candidate.text.chars().count() > 2)
+            });
+        if !(swapped || doubled || missing_vowel || short_typo) {
             return false;
         }
         // Never displace a recognized full reading or a common abbreviation.

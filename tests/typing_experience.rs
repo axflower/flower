@@ -21,6 +21,11 @@ fn transpositions_and_repeated_keys_have_a_safe_default() {
         ("minngtian", "明天"),
         ("nihoa", "你好"),
         ("meiwnti", "没问题"),
+        ("xexie", "谢谢"),
+        ("xiexe", "谢谢"),
+        ("xuexo", "学习"),
+        ("minbai", "明白"),
+        ("xhoudao", "收到"),
     ] {
         let mut r = type_raw(raw, 7);
         let first = &r.session().candidates()[0];
@@ -31,7 +36,8 @@ fn transpositions_and_repeated_keys_have_a_safe_default() {
         assert!(r.pending_learning().is_empty() && r.pending_promotions().is_empty());
     }
     for raw in [
-        "jintian", "bei'jing", "shurfa", "nihao", "shanghai", "zhongguo",
+        "jintian", "bei'jing", "shurfa", "nihao", "shanghai", "zhongguo", "zidao", "xiexie",
+        "xuexi", "xiex", "xie'xe", "xi'an",
     ] {
         assert!(
             !type_raw(raw, 7).session().candidates()[0].is_spelling(),
@@ -57,20 +63,20 @@ fn abbreviated_endings_leave_room_for_a_word_and_a_character() {
 #[test]
 fn uncertain_repairs_need_an_explicit_choice_and_a_successful_permitted_edit() {
     for allowed in [false, true] {
-        let mut r = type_raw("xexie", 7);
+        let mut r = type_raw("zidao", 7);
         assert!(!r.session().candidates()[0].is_spelling());
         assert_eq!(
             r.select_candidate(1).unwrap().commit.as_deref(),
-            Some("谢谢")
+            Some("知道")
         );
         r.finish_repair(allowed);
-        for c in "xexie".chars() {
+        for c in "zidao".chars() {
             r.process_key(KeyEvent::plain(Key::Char(c))).unwrap();
         }
         assert_eq!(r.session().candidates()[0].is_spelling(), allowed);
         assert!(r.pending_learning().is_empty());
     }
-    assert!(!type_raw("xexie", 7).session().candidates()[0].is_spelling());
+    assert!(!type_raw("zidao", 7).session().candidates()[0].is_spelling());
 }
 
 #[test]
