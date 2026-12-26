@@ -35,23 +35,18 @@ jobs:
       - name: Fetch locked dependencies
         run: cargo fetch --locked
 
-      - name: Python packaging and installer boundary tests
+      - name: Verify pinned offline AI assets
         shell: pwsh
-        run: python -m unittest -v scripts/test_package.py scripts/test_installer.py scripts/test_package_lexicon.py
-
-      - name: Rust tests and standard-user IPC
-        shell: pwsh
-        env:
-          FLOWER_TEST_RUNNER: ${{ runner.environment }}
-        run: ./.github/scripts/windows-tests.ps1
-
-      - name: Strict Clippy
-        shell: pwsh
-        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+        run: |
+          $archive = Join-Path $env:RUNNER_TEMP "flower-ai-source.zip"
+          $url = 'https://github.com/axflower/flower/releases/download/v0.7.21/flower-0.7.21-windows-x64.zip'
+          curl.exe -q --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --retry 3 --max-time 300 --max-filesize 216697294 --output $archive $url
+          if ($LASTEXITCODE -ne 0) { throw 'Could not download the pinned AI source archive.' }
+          python .github/scripts/windows-assets.py $archive (Join-Path $env:RUNNER_TEMP 'flower-ai')
 
       - name: Build ZIP package
         shell: pwsh
-        run: python scripts/package.py
+        run: python scripts/package.py --ai-assets (Join-Path $env:RUNNER_TEMP 'flower-ai')
 
       - name: Verify package and run executable help
         shell: pwsh
@@ -72,10 +67,7 @@ jobs:
             throw "ZIP SHA-256 mismatch."
           }
 
-          $extractRoot = Join-Path $env:RUNNER_TEMP "flower-package"
-          if (Test-Path -LiteralPath $extractRoot) {
-            Remove-Item -LiteralPath $extractRoot -Recurse -Force
-          }
+          $extractRoot = Join-Path $env:RUNNER_TEMP "flower-package-$([guid]::NewGuid())"
           New-Item -ItemType Directory -Path $extractRoot | Out-Null
           Expand-Archive -LiteralPath $archive.FullName -DestinationPath $extractRoot
           $topLevels = @(Get-ChildItem -LiteralPath $extractRoot -Force)
@@ -113,13 +105,27 @@ jobs:
             if ($LASTEXITCODE -ne 0) {
               throw "flower-register.exe --help failed."
             }
-            & ".\flower-settings.exe" --help
-            if ($LASTEXITCODE -ne 0) {
+            $settings = Start-Process -FilePath ".\flower-settings.exe" -ArgumentList '--help' -WindowStyle Hidden -Wait -PassThru
+            if ($settings.ExitCode -ne 0) {
               throw "flower-settings.exe --help failed."
             }
           } finally {
             Pop-Location
           }
+
+      - name: Python packaging and installer boundary tests
+        shell: pwsh
+        run: python -m unittest -v scripts/test_package.py scripts/test_installer.py scripts/test_package_lexicon.py
+
+      - name: Rust tests and standard-user IPC
+        shell: pwsh
+        env:
+          FLOWER_TEST_RUNNER: ${{ runner.environment }}
+        run: ./.github/scripts/windows-tests.ps1
+
+      - name: Strict Clippy
+        shell: pwsh
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
       - name: Upload package
         uses: actions/upload-artifact@v4
