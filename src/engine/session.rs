@@ -1319,41 +1319,39 @@ impl PinyinSession {
         self.choices.splice(insertion..insertion, spelling);
         if self.raw_caret == self.raw.len() {
             let mut completion_budget = (512, 4096);
+            // An unusable high-weight homophone must not shadow an eligible
+            // descendant. Rejected rows still consume the shared search budget.
+            let leading = self.choices.iter().find(|c| {
+                c.consumed == self.raw.len() && !c.candidate.is_spelling() && !c.candidate.is_ai()
+            });
+            let accept = |text: &str, reading: &str| {
+                leading.map_or(true, |c| text.starts_with(&c.candidate.text))
+                    && !self.ranking_snapshot.as_ref().is_some_and(|s| {
+                        matches!(
+                            s.preferences.get(text).and_then(|words| words.get(reading)),
+                            Some(Hide | Lower)
+                        )
+                    })
+            };
             let completion = self
                 .lexicon
-                .completion_choice(&self.raw, &mut completion_budget)
+                .completion_matching(&self.raw, &mut completion_budget, accept)
                 .or_else(|| {
-                    self.auto_phrase_lexicon
-                        .as_ref()?
-                        .completion_choice(&self.raw, &mut completion_budget)
+                    self.auto_phrase_lexicon.as_ref()?.completion_matching(
+                        &self.raw,
+                        &mut completion_budget,
+                        accept,
+                    )
                 });
             if let Some(completion) = completion {
                 let prefix: String = self.confirmed.iter().map(|c| c.text.as_str()).collect();
                 let output =
                     Self::candidate_output(self.chinese_script, &prefix, &completion.candidate);
-                // A suggested extension should preserve what the user already
-                // typed. Unrelated homophones are not completions of that text.
-                let compatible = self
-                    .choices
-                    .iter()
-                    .find(|c| {
-                        c.consumed == self.raw.len()
-                            && !c.candidate.is_spelling()
-                            && !c.candidate.is_ai()
-                    })
-                    .map_or(true, |c| {
-                        completion.candidate.text.starts_with(&c.candidate.text)
-                    });
-                if compatible
-                    && !self.ranking_snapshot.as_ref().is_some_and(|s| {
-                        matches!(s.preference(&completion.candidate), Some(Hide | Lower))
-                    })
-                    && !self.choices.iter().any(|c| {
-                        c.consumed == self.raw.len()
-                            && Self::candidate_output(self.chinese_script, &prefix, &c.candidate)
-                                == output
-                    })
-                {
+                if !self.choices.iter().any(|c| {
+                    c.consumed == self.raw.len()
+                        && Self::candidate_output(self.chinese_script, &prefix, &c.candidate)
+                            == output
+                }) {
                     let mut insertion = usize::from(!self.choices.is_empty());
                     if self
                         .choices

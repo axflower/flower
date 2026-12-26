@@ -138,10 +138,20 @@ impl Lexicon {
     /// Whole-syllable full-Pinyin prefix completion using the existing shared
     /// trie. Both prefix exploration and descendant inspection are bounded;
     /// there is no per-key scan of the full table or duplicate completion index.
-    pub(crate) fn completion_choice(
+    #[cfg(test)]
+    fn completion_choice(
         &self,
         raw: &str,
         budget: &mut (usize, usize),
+    ) -> Option<super::decoder::Choice> {
+        self.completion_matching(raw, budget, |_, _| true)
+    }
+
+    pub(crate) fn completion_matching(
+        &self,
+        raw: &str,
+        budget: &mut (usize, usize),
+        accept: impl Fn(&str, &str) -> bool,
     ) -> Option<super::decoder::Choice> {
         const PREFIX_BUDGET: usize = 512;
         const DESCENDANT_BUDGET: usize = 4096;
@@ -217,6 +227,7 @@ impl Lexicon {
                     inspected += 1;
                     if entry.text.chars().count() <= 64
                         && best.map_or(true, |old| rank_entries(&entry, &old).is_lt())
+                        && accept(entry.text, entry.reading)
                     {
                         best = Some(entry);
                     }

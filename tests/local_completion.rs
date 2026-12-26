@@ -33,6 +33,33 @@ fn select_completion(r: &mut EngineRouter) -> String {
     result
 }
 #[test]
+fn unusable_higher_weight_descendants_do_not_hide_the_next_completion() {
+    use flower::engine::CandidatePreference::{Hide, Lower};
+    use flower::user_dictionary::{PreferredWord, UserDictionary};
+    let words = format!("{WORDS}\njun'bu'jian'le\t军部建了\t2000");
+    for preference in [None, Some(Hide), Some(Lower)] {
+        let mut r = EngineRouter::from_lexicon_tsv(&words, 7).unwrap();
+        let mut data = UserDictionary::default();
+        if let Some(preference) = preference {
+            data.preferences.push(PreferredWord {
+                pinyin: "jun'bu'jian'huang'he".into(),
+                text: "君不见黄河".into(),
+                preference,
+            });
+        }
+        r.set_ranking_snapshot(std::sync::Arc::new(data.ranking_snapshot()));
+        type_into(&mut r, "junbujian");
+        assert_eq!(r.session().candidates_on_current_page()[0].text, "君不见");
+        let expected = if preference.is_some() {
+            POEM
+        } else {
+            "君不见黄河"
+        };
+        assert_eq!(select_completion(&mut r), expected);
+    }
+}
+
+#[test]
 fn prefix_completion_is_explicit_preserves_first_and_never_learns() {
     for (raw, expected) in [
         ("junbujian", "君不见黄河"),
