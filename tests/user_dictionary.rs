@@ -10,6 +10,61 @@ use flower::user_dictionary::{
 static NEXT: AtomicU64 = AtomicU64::new(0);
 
 #[test]
+fn long_candidate_lists_keep_word_learning_for_first_and_deep_pages() {
+    use flower::{Key, KeyEvent, Lexicon, PinyinSession};
+    use std::sync::Arc;
+
+    let rows: String = (0x4e00..0x4e00 + 6000)
+        .map(|ch| format!("shi\t{}\t100\n", char::from_u32(ch).unwrap()))
+        .collect();
+    let lexicon = Lexicon::from_tsv(&rows).unwrap();
+    let fixture = Fixture::new();
+    for page in [0, 42] {
+        let mut session = PinyinSession::from_lexicon(lexicon.clone(), 99).unwrap();
+        session.set_ranking_snapshot(Arc::new(Default::default()));
+        for c in "shi".chars() {
+            session.process_key(KeyEvent::plain(Key::Char(c))).unwrap();
+        }
+        assert!(
+            session.candidates().len() > 4096,
+            "{}",
+            session.candidates().len()
+        );
+        for _ in 0..page {
+            session.next_page().unwrap();
+        }
+        let text = session.candidates_on_current_page()[1].text.clone();
+        assert_eq!(
+            session.select_candidate(1).unwrap().commit,
+            Some(text.clone())
+        );
+        fixture
+            .store()
+            .commit_selection_if_generation(
+                0,
+                session.pending_promotions(),
+                session.pending_phrase_learning(),
+                session.pending_learning(),
+                "测试",
+            )
+            .unwrap();
+        let reloaded = fixture.store().load().unwrap();
+        assert_eq!(reloaded.ranking_snapshot().learned_count("shi", &text), 1);
+        assert!(reloaded
+            .word_links
+            .iter()
+            .any(|link| link.text == text && link.prefix == "测试"));
+        assert_eq!(reloaded.rankings.len(), 1);
+        assert_eq!(reloaded.rankings[0].candidates.len(), 128);
+        if page == 0 {
+            assert_eq!(reloaded.rankings[0].candidates[0].text, text);
+        } else {
+            assert!(session.pending_promotions().is_empty());
+        }
+    }
+}
+
+#[test]
 fn explicit_word_actions_survive_restart_without_learning_and_can_be_reversed() {
     use flower::engine::CandidatePreference::*;
     use flower::user_dictionary::WordAction::*;

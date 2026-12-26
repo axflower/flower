@@ -48,6 +48,10 @@ fn likely_short_typo(raw: &[u8], target: &[u8], i: usize) -> bool {
 /// Default number of candidates shown on one page.
 pub const DEFAULT_PAGE_SIZE: usize = 7;
 
+// Keep all 256 recent orders below one third of the dictionary's 100,000
+// records. Word counts and context still cover selections beyond this head.
+const SAVED_ORDER_SIZE: usize = 128;
+
 /// Mutable Pinyin composition state.
 #[derive(Debug, Clone)]
 pub struct PinyinSession {
@@ -686,20 +690,7 @@ impl PinyinSession {
             update.commit = Some(self.chinese_script.convert(&corrected));
             return Ok(update);
         }
-        // A display-only row must not enter the saved order, even when the
-        // selection was an ordinary Chinese word in the same candidate list.
-        let promotion = self.rankable(&choice).then(|| PromotionEvent {
-            order: RankingOrder {
-                input: self.raw.clone(),
-                candidates: self
-                    .choices
-                    .iter()
-                    .filter(|c| self.rankable(c))
-                    .map(Self::ranking_candidate)
-                    .collect(),
-            },
-            selected: Self::ranking_candidate(&choice),
-        });
+        let promotion = self.promotion_for(&choice);
         let raw = self.raw[..choice.consumed].to_owned();
         self.raw.drain(..choice.consumed);
         self.raw_caret = self.raw.len();
@@ -1597,6 +1588,32 @@ impl PinyinSession {
             .position(|r| r.contains(&absolute))
             .unwrap_or(0);
         self.highlighted = self.page_ranges.get(self.page).map(|r| absolute - r.start);
+    }
+
+    fn promotion_for(&self, choice: &Choice) -> Option<PromotionEvent> {
+        if !self.rankable(choice) {
+            return None;
+        }
+        let candidates: Vec<_> = self
+            .choices
+            .iter()
+            .filter(|c| self.rankable(c))
+            .take(SAVED_ORDER_SIZE)
+            .map(Self::ranking_candidate)
+            .collect();
+        let selected = Self::ranking_candidate(choice);
+        // Appending an out-of-window choice would make it jump hundreds of
+        // positions when restoring the order. Its learning events are separate.
+        if !candidates.contains(&selected) {
+            return None;
+        }
+        Some(PromotionEvent {
+            order: RankingOrder {
+                input: self.raw.clone(),
+                candidates,
+            },
+            selected,
+        })
     }
 
     fn rankable(&self, choice: &Choice) -> bool {
