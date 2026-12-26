@@ -9,6 +9,9 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 mod backup;
+mod import;
+
+pub use import::{ImportPreview, ImportReport};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -39,6 +42,12 @@ pub enum DictionaryError {
     MissingDictionary,
     #[error("user dictionary I/O failed")]
     Io(#[from] io::Error),
+    #[error("词表第 {line} 行无效。{reason}")]
+    InvalidTsv { line: usize, reason: &'static str },
+    #[error("词表没有可导入的词条。")]
+    EmptyTsv,
+    #[error("预览后词典已更改，请重新检查并导入。")]
+    StaleImport,
     #[error("invalid user dictionary data")]
     InvalidData,
     #[error("unsupported user dictionary schema")]
@@ -734,18 +743,27 @@ fn validate_pair(pinyin: &str, text: &str) -> Result<(), DictionaryError> {
 }
 
 fn normalize_pair(pinyin: &str, text: &str) -> Result<String, DictionaryError> {
-    // Only ASCII spaces and apostrophes are separators, never raw input.
-    let normalized = pinyin
-        .trim_matches(' ')
-        .split('\'')
-        .map(|part| {
-            part.split(' ')
-                .filter(|s| !s.is_empty())
-                .collect::<Vec<_>>()
-                .join("'")
-        })
-        .collect::<Vec<_>>()
-        .join("'");
+    // Accept repeated spaces, but reject empty apostrophe-delimited groups.
+    // Stream the parts so an invalid line full of separators cannot allocate
+    // millions of empty strings before the single-word limits are checked.
+    let mut normalized = String::new();
+    let mut count = 0;
+    for group in pinyin.split('\'') {
+        let before = count;
+        for syllable in group.split(' ').filter(|s| !s.is_empty()) {
+            if count == 32 || syllable.len() > 6 {
+                return Err(DictionaryError::InvalidData);
+            }
+            if count > 0 {
+                normalized.push('\'');
+            }
+            normalized.push_str(syllable);
+            count += 1;
+        }
+        if before == count {
+            return Err(DictionaryError::InvalidData);
+        }
+    }
     validate_pair(&normalized, text)?;
     Ok(normalized)
 }
@@ -759,48 +777,6 @@ fn validate_entries(entries: &[DictionaryEntry]) -> Result<(), DictionaryError> 
         }
     }
     Ok(())
-}
-
-fn parse_tsv(bytes: &[u8]) -> Result<Vec<DictionaryEntry>, DictionaryError> {
-    let text = std::str::from_utf8(bytes).map_err(|_| DictionaryError::InvalidData)?;
-    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-    let mut entries = BTreeMap::new();
-    let mut records = 0usize;
-    for line in text.lines() {
-        if line.trim().is_empty() || line.trim_start().starts_with('#') {
-            continue;
-        }
-        records += 1;
-        if records > MAX_RECORDS {
-            return Err(DictionaryError::LimitExceeded);
-        }
-        let fields: Vec<_> = line.split('\t').collect();
-        if fields.len() != 3 {
-            return Err(DictionaryError::InvalidData);
-        }
-        let pinyin = normalize_pair(fields[0], fields[1])?;
-        if fields[2].is_empty() || !fields[2].bytes().all(|b| b.is_ascii_digit()) {
-            return Err(DictionaryError::InvalidData);
-        }
-        let weight: u32 = fields[2]
-            .parse()
-            .map_err(|_| DictionaryError::InvalidData)?;
-        if weight == 0 {
-            return Err(DictionaryError::InvalidData);
-        }
-        entries.insert((pinyin, fields[1].to_owned()), weight);
-        if entries.len() > MAX_RECORDS {
-            return Err(DictionaryError::LimitExceeded);
-        }
-    }
-    Ok(entries
-        .into_iter()
-        .map(|((pinyin, text), weight)| DictionaryEntry {
-            pinyin,
-            text,
-            weight,
-        })
-        .collect())
 }
 
 #[derive(Clone, Debug)]
@@ -942,48 +918,6 @@ impl DictionaryStore {
                     .ok_or(DictionaryError::GenerationExhausted)?;
             }
             atomic_write(path, &encode_dictionary(&dictionary)?)
-        })
-    }
-
-    pub fn import_tsv(&self, path: &Path, domain: Option<&str>) -> Result<(), DictionaryError> {
-        if let Some(name) = domain {
-            validate_domain(name)?;
-        }
-        let incoming = parse_tsv(&read_bounded(&checked_path(path)?)?)?;
-        self.update(true, |dictionary| {
-            let entries = match domain {
-                None => &mut dictionary.entries,
-                Some(name) => {
-                    let index = match dictionary.domains.iter().position(|d| d.name == name) {
-                        Some(index) => index,
-                        None => {
-                            dictionary.domains.push(DomainDictionary {
-                                name: name.to_owned(),
-                                enabled: false,
-                                entries: Vec::new(),
-                            });
-                            dictionary.domains.len() - 1
-                        }
-                    };
-                    &mut dictionary.domains[index].entries
-                }
-            };
-            let mut merged: BTreeMap<_, _> = entries
-                .drain(..)
-                .map(|e| ((e.pinyin, e.text), e.weight))
-                .collect();
-            for entry in incoming {
-                merged.insert((entry.pinyin, entry.text), entry.weight);
-            }
-            *entries = merged
-                .into_iter()
-                .map(|((pinyin, text), weight)| DictionaryEntry {
-                    pinyin,
-                    text,
-                    weight,
-                })
-                .collect();
-            Ok(true)
         })
     }
 

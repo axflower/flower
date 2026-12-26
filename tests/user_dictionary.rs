@@ -959,6 +959,135 @@ fn concurrent_backups_publish_exactly_one_complete_file() {
 }
 
 #[test]
+fn import_preview_counts_effective_changes_and_commits_only_reviewed_rows() {
+    use flower::user_dictionary::ImportReport;
+    let fixture = Fixture::new();
+    let store = fixture.store();
+    let tsv = fixture.tsv("\u{feff}# Example\r\nni\t你\t8\r\nhao\t好\t9\r\n");
+    let first = store.preview_import(&tsv, Some("常用")).unwrap();
+    assert_eq!(first.report().added, 2);
+    assert!(!store.path().exists());
+    store.apply_import(first).unwrap();
+    let original = fs::read(store.path()).unwrap();
+    let tsv = fixture.tsv(
+        "\u{feff}# header\r\nni\t你\t8\r\nhao\t好\t7\r\nni hao\t你好\t9\r\nni'hao\t你好\t12\r\n",
+    );
+    let preview = store.preview_import(&tsv, Some("常用")).unwrap();
+    assert_eq!(fs::read(store.path()).unwrap(), original);
+    let expected = ImportReport {
+        rows: 4,
+        duplicates: 1,
+        added: 1,
+        updated: 1,
+        unchanged: 1,
+    };
+    assert_eq!(preview.report(), expected);
+    // A new selection is allowed while the operator checks the preview.
+    store.commit_if_generation(1, &[], &[event()]).unwrap();
+    fs::write(tsv, "bad replacement").unwrap();
+    assert_eq!(store.apply_import(preview).unwrap(), expected);
+    let data = store.load().unwrap();
+    assert_eq!(data.generation, 2);
+    assert!(!data.domains[0].enabled);
+    assert!(data.entries.is_empty());
+    assert_eq!(data.domains[0].entries.len(), 3);
+    assert_eq!(data.domains[0].entries[0].weight, 7);
+    assert_eq!(data.domains[0].entries[2].weight, 12);
+    assert_eq!(data.auto_phrases.len(), 1);
+}
+
+#[test]
+fn import_preview_rejects_another_store_stale_edits_and_overflow() {
+    let fixture = Fixture::new();
+    let store = fixture.store();
+    let tsv = fixture.tsv("shu'ju\t数据\t10\n");
+    let preview = store.preview_import(&tsv, None).unwrap();
+    let other = DictionaryStore::new(fixture.path("another.json"));
+    assert!(matches!(
+        other.apply_import(preview),
+        Err(DictionaryError::StaleImport)
+    ));
+    assert!(!other.path().exists());
+    let preview = store.preview_import(&tsv, None).unwrap();
+    store.set_learning_enabled(false).unwrap();
+    let before = fs::read(store.path()).unwrap();
+    assert!(matches!(
+        store.apply_import(preview),
+        Err(DictionaryError::StaleImport)
+    ));
+    assert_eq!(fs::read(store.path()).unwrap(), before);
+    let full = dictionary_with_entries(flower::user_dictionary::MAX_RECORDS);
+    let original = serde_json::to_vec(&full).unwrap();
+    fs::write(store.path(), &original).unwrap();
+    assert!(matches!(
+        store.preview_import(&tsv, None),
+        Err(DictionaryError::LimitExceeded)
+    ));
+    assert_eq!(fs::read(store.path()).unwrap(), original);
+}
+
+#[test]
+fn malformed_rows_are_bounded_and_invalid_utf8_has_a_line_number() {
+    let fixture = Fixture::new();
+    let store = fixture.store();
+    let tsv = fixture.tsv("# line 1\n\n");
+    fs::write(&tsv, b"# line 1\n\n\xff").unwrap();
+    assert!(matches!(
+        store.preview_import(&tsv, None),
+        Err(DictionaryError::InvalidTsv { line: 3, .. })
+    ));
+    for line in [
+        "'".repeat(1_000_000) + "\t你\t3",
+        "ni\t你\t1".to_owned() + &"\t".repeat(1_000_000),
+    ] {
+        assert!(matches!(
+            store.preview_import(&fixture.tsv(&line), None),
+            Err(DictionaryError::InvalidTsv { line: 1, .. })
+        ));
+    }
+    assert!(!store.path().exists());
+}
+
+#[test]
+fn unchanged_tsv_does_not_expire_learning_workers_or_create_empty_domains() {
+    let fixture = Fixture::new();
+    let store = fixture.store();
+    let path = fixture.tsv("\u{feff}ni hao\t你好\t5\r\nni'hao\t你好\t10\r\n");
+    store.import_tsv(&path, None).unwrap();
+    let original = fs::read(store.path()).unwrap();
+    let generation = store.load().unwrap().generation;
+    store.import_tsv(&path, None).unwrap();
+    assert_eq!(store.load().unwrap().generation, generation);
+    assert_eq!(fs::read(store.path()).unwrap(), original);
+    store
+        .commit_if_generation(generation, &[], &[event()])
+        .unwrap();
+    assert_eq!(store.load().unwrap().auto_phrases.len(), 1);
+    assert!(store
+        .import_tsv(&fixture.tsv("# empty\n\n"), Some("空文件"))
+        .is_err());
+    assert!(store.load().unwrap().domains.is_empty());
+}
+
+#[test]
+fn tsv_errors_report_the_physical_line_without_private_text() {
+    let fixture = Fixture::new();
+    let store = fixture.store();
+    for bad in [
+        "ni\t隐私\t1",
+        "yin'si\t隐私\t0",
+        "yin'si\t隐私",
+        "yin'si\t隐私\t2\textra",
+    ] {
+        let path = fixture.tsv(&format!(" # header\r\n\r\nni\t你\t1\r\n{bad}\r\n"));
+        let error = store.import_tsv(&path, None).unwrap_err().to_string();
+        assert!(error.contains("第 4 行"), "{error}");
+        assert!(!error.contains("隐私"));
+        assert!(!store.path().exists());
+    }
+}
+
+#[test]
 fn bad_tsv_is_transactional_and_never_advances_generation() {
     let fixture = Fixture::new();
     let store = fixture.store();

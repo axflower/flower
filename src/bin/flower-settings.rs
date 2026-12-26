@@ -36,6 +36,7 @@ const USAGE: &str = "Flower 设置程序
   flower-settings dictionary backup <new-file.flowerbak>
   flower-settings dictionary check-backup <file.flowerbak>
   flower-settings dictionary restore <file.flowerbak> --replace
+  flower-settings dictionary check-import <path> [--domain <name>]
   flower-settings dictionary import <path> [--domain <name>]
   flower-settings dictionary export <path> [--domain <name>]
   flower-settings dictionary remove <canonical-pinyin> <text> [--domain <name>]
@@ -58,6 +59,7 @@ const USAGE: &str = "Flower 设置程序
 面板不自动联网生成，不读取剪贴板；独立启动时只提供手动输入和复制。
 backup 创建完整词典备份，含未加密的学习历史，请妥善保管。
 check-backup 只检查备份。restore --replace 会替换当前词典并先为现有词典保留恢复副本。
+check-import 预检导入数量和容量，不写入词典。重复词以文件中的最后一行为准。
 导入/导出使用三列 TSV（拼音、文字、正整数权重）；读音以单引号分音。
 选词顺序默认本地保存；成功选中前移一位，完整逐段组词可记忆。
 关闭学习会停止新增。清空会删除自动词和排序，保留手工个人词条及专业词库。
@@ -85,6 +87,7 @@ enum Command {
     Backup(PathBuf),
     CheckBackup(PathBuf),
     Restore(PathBuf),
+    CheckImport(PathBuf, Option<String>),
     Import(PathBuf, Option<String>),
     Export(PathBuf, Option<String>),
     Remove(String, String, Option<String>),
@@ -192,12 +195,14 @@ fn parse(args: &[OsString]) -> Result<Command, String> {
                 }
                 Ok(Command::Domain(name, switch(value)?))
             }
-            [op, path, tail @ ..] if op == "import" || op == "export" => {
+            [op, path, tail @ ..] if op == "import" || op == "export" || op == "check-import" => {
                 if path.is_empty() {
                     return Err("文件路径不能为空。".to_owned());
                 }
                 let name = domain(tail)?;
-                if op == "import" {
+                if op == "check-import" {
+                    Ok(Command::CheckImport(PathBuf::from(path), name))
+                } else if op == "import" {
                     Ok(Command::Import(PathBuf::from(path), name))
                 } else {
                     Ok(Command::Export(PathBuf::from(path), name))
@@ -423,7 +428,24 @@ fn execute(command: Command) -> Result<(), String> {
             }
             Ok(())
         }
-        Command::Import(path, name) => store.import_tsv(&path, name.as_deref()),
+        Command::CheckImport(path, name) => {
+            let preview = store
+                .preview_import(&path, name.as_deref())
+                .map_err(|e| e.to_string())?;
+            println!("{}仅预检，未写入。", preview.report());
+            return Ok(());
+        }
+        Command::Import(path, name) => {
+            let preview = store
+                .preview_import(&path, name.as_deref())
+                .map_err(|e| e.to_string())?;
+            let report = store.apply_import(preview).map_err(|e| e.to_string())?;
+            println!("{report}");
+            if report.changed() {
+                println!("已导入。新建的专业词库需先启用，再重新切换到 Flower。");
+            }
+            return Ok(());
+        }
         Command::Export(path, name) => store.export_tsv(&path, name.as_deref()),
         Command::Remove(pinyin, word, name) => store.remove_entry(&pinyin, &word, name.as_deref()),
         Command::Domain(name, enabled) => store.set_domain_enabled(&name, enabled),
@@ -618,6 +640,12 @@ mod tests {
         );
         assert!(command(&["dictionary", "word", "forget", "hui'yi"]).is_err());
         assert!(command(&["dictionary", "import", "a.tsv", "--domain"]).is_err());
+        assert_eq!(
+            command(&["dictionary", "check-import", "a.tsv", "--domain", "医学"]).unwrap(),
+            Command::CheckImport("a.tsv".into(), Some("医学".into()))
+        );
+        assert!(command(&["dictionary", "check-import", "a.tsv", "--domain"]).is_err());
+        assert!(command(&["dictionary", "check-import", ""]).is_err());
         assert_eq!(
             command(&["dictionary", "remove", "ni'hao", "你好", "--domain", "医学"]).unwrap(),
             Command::Remove("ni'hao".into(), "你好".into(), Some("医学".into()))
