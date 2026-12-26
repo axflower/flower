@@ -1,5 +1,7 @@
 //! Local engine timings using a blank profile or --history=N synthetic word
-//! and context records. No user data is loaded. On Windows add --popup to include
+//! and context records. Use --varied-prefixes to spread synthetic links
+//! across distinct preceding characters. No user data is loaded.
+//! On Windows add --popup to include
 //! the first WM_PAINT of this process's own non-activating candidate window.
 use flower::user_dictionary::UserDictionary;
 use flower::{EngineRouter, Key, KeyEvent, Lexicon};
@@ -37,6 +39,7 @@ fn main() {
         .map(|value| value.parse::<usize>().expect("expected --history=0..8192"))
         .unwrap_or(0);
     assert!(history <= 8192, "expected --history=0..8192");
+    let varied = std::env::args().any(|arg| arg == "--varied-prefixes");
     let mut snapshot = UserDictionary::default().ranking_snapshot();
     // Exercise both hits and misses across the small-history scan threshold.
     // All test words are synthetic except the two deliberately matched pairs.
@@ -53,9 +56,16 @@ fn main() {
         snapshot
             .words
             .insert((reading.to_owned(), word.clone()), (2, 1));
+        let prefix = if varied && i >= 2 {
+            char::from_u32(0x4e00 + (i * 37 % 20_000) as u32)
+                .unwrap()
+                .to_string()
+        } else {
+            prefix.to_owned()
+        };
         snapshot
             .links
-            .insert((prefix.to_owned(), reading.to_owned(), word), (2, 1));
+            .insert((prefix, reading.to_owned(), word), (2, 1));
     }
     snapshot.sequence = u64::from(history > 0);
     let ranks = Arc::new(snapshot);

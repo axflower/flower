@@ -1,5 +1,5 @@
 //! Bounded word graph: exact results stay complete, composed alternatives are Top-K.
-use super::{Candidate, LearningEvent, Lexicon, RankingSnapshot};
+use super::{ranking::EdgeRanking, Candidate, LearningEvent, Lexicon, RankingSnapshot};
 use std::collections::HashSet;
 use std::sync::Arc;
 
@@ -1065,7 +1065,7 @@ struct ScoredEdge<'a> {
 fn best_edges<'a>(
     edges: &'a [Choice],
     paths: &[Path],
-    ranking: Option<(&RankingSnapshot, &str)>,
+    ranking: Option<&EdgeRanking<'_>>,
 ) -> impl Iterator<Item = ScoredEdge<'a>> {
     debug_assert!(paths.len() <= BEAM);
     let longest = edges.iter().map(|edge| edge.consumed).max().unwrap_or(0);
@@ -1073,7 +1073,9 @@ fn best_edges<'a>(
     for edge in edges {
         let group = &mut groups[edge.consumed];
         let mut bonuses = [0; BEAM];
-        let best = if let Some((snapshot, prefix)) = ranking {
+        let best = if let Some(ranking) = ranking {
+            let snapshot = ranking.snapshot;
+            let prefix = ranking.prefix;
             let contexts = paths.iter().map(|path| {
                 if path.text.is_empty() {
                     prefix
@@ -1086,7 +1088,7 @@ fn best_edges<'a>(
                 let base = super::ranking::dialogue_bonus(&word.pinyin, &word.text)
                     + snapshot.word_bonus(&word.pinyin, &word.text);
                 for (bonus, context) in bonuses.iter_mut().zip(contexts) {
-                    *bonus = base + snapshot.link_bonus(context, &word.pinyin, &word.text);
+                    *bonus = base + ranking.link_bonus(context, &word.pinyin, &word.text);
                 }
             } else {
                 for (bonus, context) in bonuses.iter_mut().zip(contexts) {
@@ -1307,6 +1309,7 @@ fn decode_ranked_lanes(
             }
         }
     }
+    let edge_ranking = ranking.map(|(snapshot, prefix)| EdgeRanking::new(snapshot, prefix));
     for start in resume..raw.len() {
         if graph[start].is_empty() && supplemental[start].is_empty() {
             continue;
@@ -1363,7 +1366,7 @@ fn decode_ranked_lanes(
             }
         }
         let paths = std::mem::take(&mut graph[start]);
-        for scored in best_edges(&edges, &paths, ranking) {
+        for scored in best_edges(&edges, &paths, edge_ranking.as_ref()) {
             let edge = scored.edge;
             let end = start + edge.consumed;
             let edge_events: Arc<[LearningEvent]> = Arc::from(edge.events.as_slice());
@@ -2460,7 +2463,8 @@ mod tests {
                     kept.push(&edge.candidate);
                     true
                 });
-                let actual: Vec<_> = best_edges(&edges, paths, ranking).collect();
+                let indexed = ranking.map(|(snapshot, prefix)| EdgeRanking::new(snapshot, prefix));
+                let actual: Vec<_> = best_edges(&edges, paths, indexed.as_ref()).collect();
                 assert_eq!(actual.len(), expected.len());
                 for (entry, edge) in actual.iter().zip(expected) {
                     assert!(std::ptr::eq(entry.edge, edge));

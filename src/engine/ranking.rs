@@ -90,6 +90,55 @@ pub struct RankingSnapshot {
     pub(crate) recent_choices: HashMap<String, (String, u64, u32)>,
 }
 
+/// A two-character prefilter for the many speculative boundaries in one
+/// decode. Any matching suffix must end with the last character of the
+/// prefix, and the word must start with the same character. A set bit
+/// always falls back to the full text, reading and suffix lookup.
+pub(super) struct EdgeRanking<'a> {
+    pub snapshot: &'a RankingSnapshot,
+    pub prefix: &'a str,
+    links: Option<Box<[u64; 256]>>,
+}
+
+impl<'a> EdgeRanking<'a> {
+    pub fn new(snapshot: &'a RankingSnapshot, prefix: &'a str) -> Self {
+        // Bound the scan even for a sparse caller-supplied map. A normal
+        // 8192-link dictionary fits in a table with capacity below 16384.
+        let links =
+            (!snapshot.links.is_empty() && snapshot.links.capacity() <= 16_384).then(|| {
+                let mut rows = Box::new([0u64; 256]);
+                for (left, _, right) in snapshot.links.keys() {
+                    if let Some((index, bit)) = Self::slot(left, right) {
+                        rows[index] |= bit;
+                    }
+                }
+                rows
+            });
+        Self {
+            snapshot,
+            prefix,
+            links,
+        }
+    }
+
+    fn slot(left: &str, right: &str) -> Option<(usize, u64)> {
+        let last = left.chars().next_back()? as usize;
+        let first = right.chars().next()? as u32;
+        Some((last & 255, 1u64 << ((first ^ (first >> 6)) & 63)))
+    }
+
+    pub fn link_bonus(&self, prefix: &str, pinyin: &str, text: &str) -> i64 {
+        if let Some(rows) = &self.links {
+            if let Some((index, bit)) = Self::slot(prefix, text) {
+                if rows[index] & bit == 0 {
+                    return phrase_link_bonus(prefix, text) + public_link_bonus(prefix, text);
+                }
+            }
+        }
+        self.snapshot.link_bonus(prefix, pinyin, text)
+    }
+}
+
 impl RankingSnapshot {
     pub(crate) fn preference(&self, candidate: &super::Candidate) -> Option<CandidatePreference> {
         let reading = candidate
@@ -843,6 +892,77 @@ mod dialogue_tests {
                 spelling_link_bonus(left, right, reading),
                 0,
                 "{left} {right}"
+            );
+        }
+    }
+
+    #[test]
+    fn speculative_link_filter_only_skips_impossible_matches() {
+        // Collisions must go through the same exact lookup as real matches.
+        let collision = char::from_u32('天' as u32 + 256).unwrap().to_string();
+        assert_eq!(
+            EdgeRanking::slot(&collision, "会意"),
+            EdgeRanking::slot("今天", "会议")
+        );
+        for capacity in [4, 32, 33, 1024, 8192, 20_000] {
+            let mut snapshot = RankingSnapshot {
+                sequence: 18,
+                ..Default::default()
+            };
+            snapshot.links.reserve(capacity);
+            for (left, right, count) in [
+                ("今天", "会议", 2),
+                ("明天", "会议", 8),
+                ("𠮷", "会议", 5),
+                ("今天", "回忆", 3),
+            ] {
+                snapshot
+                    .links
+                    .insert((left.into(), "hui'yi".into(), right.into()), (count, 14));
+            }
+            for n in 4..capacity.min(8192) {
+                let left = char::from_u32(0x4e00 + n as u32).unwrap().to_string();
+                snapshot
+                    .links
+                    .insert((left, "ci".into(), "词".into()), (1, 1));
+            }
+            let indexed = EdgeRanking::new(&snapshot, "今天");
+            if capacity == 20_000 {
+                assert!(indexed.links.is_none());
+            }
+            for prefix in [
+                "",
+                "今天",
+                "刚好今天",
+                "今天。",
+                "明天",
+                "昨天",
+                "甲𠮷",
+                "中，今天",
+                "项目",
+                &collision,
+                "我明天",
+                "贷款已",
+            ] {
+                for (reading, word) in [
+                    ("hui'yi", "会议"),
+                    ("hui'yi", "回忆"),
+                    ("hui'yi", "会意"),
+                    ("huiyi", "会议"),
+                    ("qu", "去"),
+                    ("yu'qi", "逾期"),
+                    ("ci", "词"),
+                ] {
+                    assert_eq!(
+                        indexed.link_bonus(prefix, reading, word),
+                        snapshot.link_bonus(prefix, reading, word),
+                        "{capacity}: {prefix} + {word}/{reading}"
+                    );
+                }
+            }
+            assert!(
+                indexed.link_bonus("明天", "hui'yi", "会议")
+                    > indexed.link_bonus("今天", "hui'yi", "会议")
             );
         }
     }
