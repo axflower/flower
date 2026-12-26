@@ -11,7 +11,7 @@ use flower::engine::SpellingIndex;
 use ort::{
     session::Session,
     tensor::TensorElementType,
-    value::{Tensor, ValueType},
+    value::{DynValue, Tensor, ValueType},
 };
 use std::{collections::HashMap, ops::Range, path::Path, time::Instant};
 
@@ -22,12 +22,36 @@ fn failed(_: impl std::fmt::Display) -> String {
     "AI inference failed".into()
 }
 
+// Retain the runtime's tensor while inspecting its scores. Materializing a
+// second Vec for every forward copied over 5 MiB per 64-character input.
+struct ModelOutput {
+    data: DynValue,
+    len: usize,
+}
+
+impl ModelOutput {
+    fn values(&self) -> Result<&[f32], String> {
+        let (shape, logits) = self.data.try_extract_raw_tensor::<f32>().map_err(failed)?;
+        if shape != [1, self.len as i64, VOCAB_SIZE as i64]
+            || logits.len() != self.len * VOCAB_SIZE
+            || logits.iter().any(|v| !v.is_finite())
+        {
+            return Err("AI output invalid".into());
+        }
+        Ok(logits)
+    }
+}
+
 pub struct Corrector {
     session: Session,
     vocab: Vec<String>,
     ids: HashMap<char, i64>,
     spelling: SpellingIndex,
     full_stop: i64,
+    #[cfg(test)]
+    pub(crate) forwards: usize,
+    #[cfg(test)]
+    pub(crate) output_values: usize,
 }
 
 impl Corrector {
@@ -103,6 +127,10 @@ impl Corrector {
             ids,
             spelling: SpellingIndex::builtin().map_err(failed)?,
             full_stop,
+            #[cfg(test)]
+            forwards: 0,
+            #[cfg(test)]
+            output_values: 0,
         })
     }
 
@@ -115,8 +143,8 @@ impl Corrector {
             calls: 1,
         };
         let ids = self.encode(text).ok_or("AI character unsupported")?;
-        let logits = self.raw_logits(&ids)?;
-        self.correct_sentence(text, &ids, &logits, &mut budget)
+        let output = self.run_model(&ids)?;
+        self.correct_sentence(text, &ids, output.values()?, &mut budget)
     }
 
     // A legal Han character can be outside the model vocabulary. Do not
@@ -131,7 +159,7 @@ impl Corrector {
         Some(ids)
     }
 
-    fn raw_logits(&mut self, ids: &[i64]) -> Result<Vec<f32>, String> {
+    fn run_model(&mut self, ids: &[i64]) -> Result<ModelOutput, String> {
         let len = ids.len();
         if ids.iter().any(|&id| !(0..VOCAB_SIZE as i64).contains(&id)) {
             return Err("AI input invalid".into());
@@ -142,7 +170,7 @@ impl Corrector {
             .map_err(failed)?;
         let types = Tensor::from_array(([1usize, len], vec![0i64; len].into_boxed_slice()))
             .map_err(failed)?;
-        let outputs = self
+        let mut outputs = self
             .session
             .run(
                 ort::inputs![
@@ -151,16 +179,13 @@ impl Corrector {
                 .map_err(failed)?,
             )
             .map_err(failed)?;
-        let (shape, logits) = outputs["logits"]
-            .try_extract_raw_tensor::<f32>()
-            .map_err(failed)?;
-        if shape != [1, len as i64, VOCAB_SIZE as i64]
-            || logits.len() != len * VOCAB_SIZE
-            || logits.iter().any(|v| !v.is_finite())
+        let data = outputs.remove("logits").ok_or("AI output invalid")?;
+        #[cfg(test)]
         {
-            return Err("AI output invalid".into());
+            self.forwards += 1;
+            self.output_values += len * VOCAB_SIZE;
         }
-        Ok(logits.to_vec())
+        Ok(ModelOutput { data, len })
     }
 
     pub fn correct_request(&mut self, request: &Request) -> Result<Response, String> {
@@ -179,10 +204,11 @@ impl Corrector {
         let Some(source) = self.encode(&request.text) else {
             return Ok(response);
         };
-        let logits = self.raw_logits(&source)?;
+        let output = self.run_model(&source)?;
+        let logits = output.values()?;
         let mut budget = Budget { start, calls: 1 };
         response.corrected = if eligible_text(&request.text) {
-            self.correct_sentence(&request.text, &source, &logits, &mut budget)?
+            self.correct_sentence(&request.text, &source, logits, &mut budget)?
         } else {
             None
         };
@@ -223,18 +249,21 @@ impl Corrector {
                 break;
             }
         }
-        let candidates: Vec<_> = order.into_iter().map(|i| candidates[i].clone()).collect();
+        // Only scalar log probabilities of the same source and mask position
+        // are reusable. This cache ends with the request, before any new text.
+        let mut source_scores = vec![None; source.len() - 2];
         let mut best: Option<(f64, f64)> = None;
-        for (candidate, (old, new), target) in candidates.into_iter().take(SPELLING_CANDIDATES) {
+        for i in order {
+            let (candidate, (old, new), target) = &candidates[i];
             if !budget.available() {
                 break;
             }
             let uncertainty = if old.is_empty() {
                 let p = old.start.min(source.len() - 3);
-                log_probability(row(&logits, p), source[p + 1] as usize).exp()
+                log_probability(row(logits, p), source[p + 1] as usize).exp()
             } else {
                 old.clone()
-                    .map(|p| log_probability(row(&logits, p), source[p + 1] as usize).exp())
+                    .map(|p| log_probability(row(logits, p), source[p + 1] as usize).exp())
                     .sum::<f64>()
                     / old.len() as f64
             };
@@ -251,22 +280,35 @@ impl Corrector {
             let old_window = window(old.clone(), source.len() - 2);
             let new_window = window(new.clone(), target.len() - 2);
             let mut changed_probabilities = Vec::new();
-            let mut target_score = 0.0;
+            let mut target_scores = [0.0; WINDOW_LIMIT];
             let mut accepted = true;
-            for p in new_window.clone() {
-                let Some(masked) = self.masked(&target, p, &mut budget)? else {
-                    accepted = false;
-                    break;
-                };
-                let r = row(&masked, p);
-                let lp = log_probability(r, target[p + 1] as usize);
-                target_score += lp;
-                let changed = if new.is_empty() {
+            // Rejected edits need no evidence from the surrounding words.
+            // Evaluate edits first but sum in the original positional order.
+            let changed = |p: usize| {
+                if new.is_empty() {
                     p == new.start.min(target.len() - 3)
                 } else {
                     new.contains(&p) && (old.len() != new.len() || source[p + 1] != target[p + 1])
+                }
+            };
+            let positions = new_window
+                .clone()
+                .filter(|&p| changed(p))
+                .chain(new_window.clone().filter(|&p| !changed(p)));
+            for p in positions {
+                let Some(masked) = self.masked(target, p, &mut budget)? else {
+                    accepted = false;
+                    break;
                 };
-                if changed {
+                let r = row(masked.values()?, p);
+                let lp = log_probability(r, target[p + 1] as usize);
+                target_scores[p - new_window.start] = lp;
+                if changed(p) {
+                    // With exactly one substitution, masking the changed
+                    // token produces identical source and target input ids.
+                    if same_mask(&source, target, p) {
+                        source_scores[p] = Some(log_probability(r, source[p + 1] as usize));
+                    }
                     #[cfg(test)]
                     eprintln!(
                         "mask position={p} p={:.6} replacement_margin={:?}",
@@ -289,15 +331,23 @@ impl Corrector {
             if !accepted {
                 continue;
             }
+            let target_score: f64 = target_scores[..new_window.len()].iter().sum();
             let mut source_score = 0.0;
             for p in old_window.clone() {
-                let Some(masked) = self.masked(&source, p, &mut budget)? else {
-                    accepted = false;
-                    break;
+                let score = if let Some(score) = source_scores[p] {
+                    score
+                } else {
+                    let Some(masked) = self.masked(&source, p, &mut budget)? else {
+                        accepted = false;
+                        break;
+                    };
+                    let score = log_probability(row(masked.values()?, p), source[p + 1] as usize);
+                    source_scores[p] = Some(score);
+                    score
                 };
-                source_score += log_probability(row(&masked, p), source[p + 1] as usize);
+                source_score += score;
             }
-            if !accepted {
+            if !accepted || !budget.in_time() {
                 break;
             }
             let gain =
@@ -314,8 +364,8 @@ impl Corrector {
             );
             if best.map_or(true, |b| gain > b.0 || (gain == b.0 && confidence > b.1)) {
                 best = Some((gain, confidence));
-                response.corrected = Some(candidate.text);
-                response.reading = candidate.reading;
+                response.corrected = Some(candidate.text.clone());
+                response.reading.clone_from(&candidate.reading);
             }
         }
         Ok(response)
@@ -349,11 +399,11 @@ impl Corrector {
             return Ok(primary);
         }
         budget.calls += 1;
-        let boundary = self.raw_logits(&closed)?;
+        let boundary = self.run_model(&closed)?;
         if !budget.in_time() {
             return Ok(primary);
         }
-        let (candidate, confidence, margin) = prediction(row(&boundary, pos), original);
+        let (candidate, confidence, margin) = prediction(row(boundary.values()?, pos), original);
         if candidate == original || confidence < 0.90 || margin < MIN_CORRECTION_MARGIN {
             return Ok(primary);
         }
@@ -378,7 +428,7 @@ impl Corrector {
             let Some(masked) = self.masked(&closed, pos, budget)? else {
                 return Ok(primary);
             };
-            let (confirmed, probability, gain) = prediction(row(&masked, pos), original);
+            let (confirmed, probability, gain) = prediction(row(masked.values()?, pos), original);
             if confirmed != candidate
                 || probability < MIN_CORRECTION_PROBABILITY
                 || gain < MIN_CORRECTION_MARGIN
@@ -400,14 +450,14 @@ impl Corrector {
         ids: &[i64],
         position: usize,
         budget: &mut Budget,
-    ) -> Result<Option<Vec<f32>>, String> {
+    ) -> Result<Option<ModelOutput>, String> {
         if !budget.available() {
             return Ok(None);
         }
         let mut ids = ids.to_vec();
         ids[position + 1] = 103;
         budget.calls += 1;
-        let logits = self.raw_logits(&ids)?;
+        let logits = self.run_model(&ids)?;
         // A forward itself is not preemptible; never accept evidence after deadline.
         Ok(budget.in_time().then_some(logits))
     }
@@ -474,9 +524,18 @@ fn safe_boundary_pair(from: char, to: char) -> bool {
     ('\u{4e00}'..='\u{9fff}').contains(&to) && !preserve(from) && !preserve(to)
 }
 
+fn same_mask(source: &[i64], target: &[i64], pos: usize) -> bool {
+    let token = pos + 1; // account for [CLS]
+    source.len() == target.len()
+        && source[..token] == target[..token]
+        && source[token + 1..] == target[token + 1..]
+}
+
+const WINDOW_LIMIT: usize = 7;
+
 fn window(span: Range<usize>, len: usize) -> Range<usize> {
     let start = span.start.saturating_sub(2);
-    start..(span.end + 2).min(len).min(start + 7)
+    start..(span.end + 2).min(len).min(start + WINDOW_LIMIT)
 }
 
 struct SentenceCheck {
@@ -670,6 +729,22 @@ mod spelling_unit_tests {
             assert_eq!(spelling_evidence_confidence(&[0.99], invalid_gain), None);
         }
         assert_eq!(spelling_evidence_confidence(&[], 3.0), None);
+    }
+
+    #[test]
+    fn masked_evidence_can_only_be_shared_with_matching_context() {
+        let source = [101, 301, 302, 303, 102];
+        for p in 0..3 {
+            let mut target = source;
+            target[p + 1] = 401;
+            for mask in 0..3 {
+                assert_eq!(same_mask(&source, &target, mask), p == mask);
+            }
+            target[(p + 1) % 3 + 1] = 402;
+            assert!(!same_mask(&source, &target, p));
+        }
+        assert!(!same_mask(&source, &[101, 301, 302, 102], 1));
+        assert!(!same_mask(&source, &[101, 301, 302, 303, 304, 102], 2));
     }
 
     #[test]

@@ -5,6 +5,97 @@ mod inference;
 use flower::ai::{spelling_change_span, Request};
 
 #[test]
+#[ignore = "fixed offline inference timing; requires FLOWER_AI_TEST_BUNDLE"]
+fn fixed_spelling_cost() {
+    let path = std::env::var_os("FLOWER_AI_TEST_BUNDLE").expect("explicit test bundle");
+    let mut model = inference::Corrector::load(std::path::Path::new(&path)).unwrap();
+    const QUESTION: &str = "xian'zai'zai'na'li'shang'ban";
+    let cases = [
+        (
+            "substitution",
+            "选在在哪里上班",
+            "xuanzaizainalishangban",
+            "xuan'zai'zai'na'li'shang'ban",
+            Some("现在在哪里上班"),
+        ),
+        (
+            "extra",
+            "下岸在在那里上班",
+            "xiaanzaizainalishangban",
+            "xia'an'zai'zai'na'li'shang'ban",
+            Some("现在在那里上班"),
+        ),
+        (
+            "missing",
+            "新栽在哪里上班",
+            "xinzaizainalishangban",
+            "xin'zai'zai'na'li'shang'ban",
+            None,
+        ),
+        (
+            "ending",
+            "现在在哪里上不能",
+            "xianzaizainalishangbn",
+            "xian'zai'zai'na'li'shang'bu'neng",
+            None,
+        ),
+        (
+            "repeated",
+            "现在在哪里上把嗯嗯",
+            "xianzaizainalishangbann",
+            "xian'zai'zai'na'li'shang'ba'n'n",
+            None,
+        ),
+        (
+            "control",
+            "现在在哪里上班",
+            "xianzaizainalishangban",
+            QUESTION,
+            None,
+        ),
+        (
+            "swap",
+            "喜爱能在在哪里上班",
+            "xainzaizainalishangban",
+            "xi'ai'neng'zai'zai'na'li'shang'ban",
+            Some("现在在哪里上班"),
+        ),
+        (
+            "stable",
+            "我们选择在这里见面",
+            "womenxuanzezaizhelijianmian",
+            "wo'men'xuan'ze'zai'zhe'li'jian'mian",
+            None,
+        ),
+    ];
+    for pass in 0..=4 {
+        for &(case, text, raw, reading, expected) in &cases {
+            let request = Request {
+                id: pass + 1,
+                text: text.into(),
+                raw: raw.into(),
+                reading: reading.into(),
+            };
+            let calls = model.forwards;
+            let values = model.output_values;
+            let start = std::time::Instant::now();
+            let result = model.correct_request(&request).unwrap();
+            let micros = start.elapsed().as_micros();
+            assert!(flower::ai::valid_response(&request, &result));
+            assert_eq!(result.corrected.as_deref(), expected, "{case}");
+            assert!(model.forwards - calls <= flower::ai::SPELLING_MODEL_CALLS);
+            println!(
+                "measurement\t{pass}\t{case}\t{}\t{}\t{micros}\t{:?}\t{}",
+                model.forwards - calls,
+                (model.output_values - values) * 4,
+                result.corrected,
+                result.reading
+            );
+        }
+    }
+}
+
+#[test]
 fn one_edit_structural_fixtures() {
     let target = "现在在哪里上班";
     let reading = "xian'zai'zai'na'li'shang'ban";
