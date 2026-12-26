@@ -79,3 +79,130 @@ fn windows_punctuation_and_numpad_preserve_modifiers() {
     let ctrl_plus = map_windows_virtual_key(0xBB, Modifiers::CONTROL).unwrap();
     assert!(ctrl_plus.is_passthrough());
 }
+
+#[path = "../src/bin/ibus/input.rs"]
+mod ibus_input;
+
+fn composing_ni(page_size: usize) -> PinyinSession {
+    let mut session =
+        PinyinSession::from_lexicon_tsv("ni\t你\t100\nni\t泥\t90", page_size).unwrap();
+    for c in "ni".chars() {
+        session.process_key(KeyEvent::plain(Key::Char(c))).unwrap();
+    }
+    session
+}
+
+#[test]
+fn numpad_digits_select_only_during_composition() {
+    for d in 0..=9 {
+        let event = Some(KeyEvent::plain(Key::Char((b'0' + d as u8) as char)));
+        assert_eq!(map_windows_virtual_key(0x60 + d, Modifiers::NONE), event);
+        assert_eq!(ibus_input::map_key(0xffb0 + d, 0), event);
+        assert_eq!(map_windows_virtual_key(0x60 + d, Modifiers::SHIFT), None);
+        assert_eq!(ibus_input::map_key(0xffb0 + d, 1), None);
+    }
+    let mut session = composing_ni(9);
+    for modifiers in [Modifiers::CONTROL, Modifiers::ALT, Modifiers::META] {
+        let shortcut = map_windows_virtual_key(0x62, modifiers).unwrap();
+        assert!(!session.process_key(shortcut).unwrap().handled);
+    }
+    let second = map_windows_virtual_key(0x62, Modifiers::NONE).unwrap();
+    assert_eq!(
+        session.process_key(second).unwrap().commit.as_deref(),
+        Some("泥")
+    );
+    assert!(!session.process_key(second).unwrap().handled);
+}
+
+#[test]
+fn ibus_punctuation_zero_and_paging_reach_the_engine() {
+    let key = |c: char| ibus_input::map_key(c.into(), 0).unwrap();
+    for (c, expected) in [(',', "你，"), ('0', "ni0"), ('?', "你？")] {
+        let mut session = composing_ni(1);
+        assert_eq!(
+            session.process_key(key(c)).unwrap().commit.as_deref(),
+            Some(expected)
+        );
+        assert!(!session.is_composing());
+    }
+    let mut session = composing_ni(1);
+    session.process_key(key('=')).unwrap();
+    assert_eq!(session.page(), 1);
+    session.process_key(key('-')).unwrap();
+    assert_eq!(session.page(), 0);
+    assert_eq!(
+        ibus_input::map_key(0xffab, 0),
+        Some(KeyEvent::plain(Key::PageDown))
+    );
+    assert_eq!(
+        ibus_input::map_key(0xffad, 0),
+        Some(KeyEvent::plain(Key::PageUp))
+    );
+    assert_eq!(ibus_input::map_key(0xff0d, 1), None);
+}
+
+#[test]
+fn ibus_leaves_idle_separators_in_the_host() {
+    let mut router = flower::EngineRouter::from_lexicon_tsv("ni\t你\t100", 9).unwrap();
+    for c in "3.14 12:30 // \\ _".chars() {
+        assert!(ibus_input::process_key(&mut router, c.into(), 0).is_none());
+    }
+    for c in "https".chars() {
+        ibus_input::process_key(&mut router, c.into(), 0).unwrap();
+    }
+    let prefix = ibus_input::process_key(&mut router, ':'.into(), 1).unwrap();
+    assert_eq!(prefix.commit.as_deref(), Some("https:"));
+    assert!(ibus_input::process_key(&mut router, '/'.into(), 0).is_none());
+    for c in "ni".chars() {
+        ibus_input::process_key(&mut router, c.into(), 0).unwrap();
+    }
+    let update = ibus_input::process_key(&mut router, '.'.into(), 0).unwrap();
+    assert_eq!(update.commit.as_deref(), Some("你。"));
+}
+
+#[test]
+fn ibus_applies_input_preferences_on_session_creation() {
+    let mut router = ibus_input::new_router(&flower::Settings {
+        candidate_page_size: 10,
+        enter_literal: true,
+        arrows_edit: true,
+        emoji_candidates: false,
+        ..Default::default()
+    })
+    .unwrap();
+    assert_eq!(router.session().page_size(), 9);
+    assert!(!router.session().emoji_candidates());
+    for c in "ni".chars() {
+        router.process_key(KeyEvent::plain(Key::Char(c))).unwrap();
+    }
+    router.process_key(KeyEvent::plain(Key::Right)).unwrap();
+    assert_eq!(router.session().highlighted(), Some(0));
+    let moved = router.process_key(KeyEvent::plain(Key::Left)).unwrap();
+    assert_eq!(moved.preedit_caret_utf16, Some(1));
+    let literal = router.process_key(KeyEvent::plain(Key::Enter)).unwrap();
+    assert_eq!(literal.commit.as_deref(), Some("ni"));
+}
+
+#[test]
+fn maps_ibus_keyvals_and_leaves_shortcuts_and_releases_unhandled() {
+    assert_eq!(
+        ibus_input::map_key(b'N'.into(), 1),
+        Some(KeyEvent::new(Key::Char('N'), Modifiers::SHIFT))
+    );
+    assert_eq!(
+        ibus_input::map_key(0xffb2, 0),
+        Some(KeyEvent::plain(Key::Char('2')))
+    );
+    assert_eq!(
+        ibus_input::map_key(0xff8d, 0),
+        Some(KeyEvent::plain(Key::Enter))
+    );
+    assert_eq!(
+        ibus_input::map_key(0xff56, 0),
+        Some(KeyEvent::plain(Key::PageDown))
+    );
+    for mask in [2, 3, 6, 24, 25, 26, 27, 28, 30] {
+        assert_eq!(ibus_input::map_key(b'n'.into(), 1 << mask), None);
+    }
+    assert_eq!(ibus_input::map_key('你' as u32, 0), None);
+}

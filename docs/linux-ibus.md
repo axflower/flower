@@ -69,7 +69,9 @@ sudo make install-ibus
 ## 输入与设置
 
 输入 `nihao` 后，可用数字键选词、空格或 Enter 提交高亮候选、方向键移动高亮，
-并用 PageUp/PageDown 翻页。也可在 IBus 候选面板点击候选。Escape、退格至空、
+并用 PageUp/PageDown、减号和等号或小键盘减号和加号翻页。小键盘数字也可选词。
+组词时输入逗号等标点可将候选和中文标点一起上屏。未组词时，句点、冒号和斜线等
+仍由应用处理，方便输入小数和时间。也可在 IBus 候选面板点击候选。Escape、退格至空、
 输入上下文重置或失焦都会清除未提交的组词。Ctrl、Alt、Super 等组合键直通
 应用；在 IBus 标记为密码或 PIN 的字段不启动组词。
 
@@ -78,9 +80,15 @@ sudo make install-ibus
 
 ```json
 {
-  "candidate_page_size": 5
+  "candidate_page_size": 5,
+  "enter_literal": false,
+  "arrows_edit": false,
+  "emoji_candidates": true
 }
 ```
+
+将 `enter_literal` 设为 true 可用 Enter 提交原始输入，将 `arrows_edit` 设为 true
+可用左右键编辑拼音，将 `emoji_candidates` 设为 false 可关闭颜文字候选。
 
 默认每页 7 项。Linux 上页大小最多为 9 项，保证每项都有数字键；超过 9 的有效
 值按 9 项处理，配置不存在或无效时使用默认值。设置在引擎实例创建时读取；

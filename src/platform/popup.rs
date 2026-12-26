@@ -3281,13 +3281,10 @@ mod windows_impl {
             ),
             _ => return None,
         };
-        // The standard rise reproduces the documented paw band: 6 logical
-        // pixels for the waving cat's 14/144 band, 4 for the silver cat's
-        // 12/180 band. Both stay inside the 8 logical pixel top inset.
-        debug_assert_eq!(
-            paw_overlap(source_height, body_bottom, scaled(60, dpi)),
-            scaled(if skin == Skin::WavingCat { 6 } else { 4 }, dpi)
-        );
+        // Scaling the rounded 96-DPI overlap a second time is not equivalent
+        // to scaling the artwork (e.g. 8 vs 7 pixels at 125%). The band must
+        // remain inside the top inset at the actual rise.
+        debug_assert!(paw_overlap(source_height, body_bottom, layout.cat_rise) < scaled(8, dpi));
         if source.len() != (source_width * source_height * 4) as usize {
             return None;
         }
@@ -5457,7 +5454,11 @@ mod windows_impl {
             // A partial first row is deliberately scrolled across the viewport edge.
             popup.state.as_ref().unwrap().borrow_mut().scroll_offset = Some(11);
             let surface = FrameSurface::new(popup.hwnd);
-            let point = PopupPoint { x: 8, y: 10 };
+            let dpi = popup.state.as_ref().unwrap().borrow().dpi;
+            let point = PopupPoint {
+                x: scaled(8, dpi),
+                y: scaled(10, dpi),
+            };
             assert_eq!(popup_action_at(popup.hwnd, point), None);
             surface.paint(popup.hwnd);
             assert!(matches!(
@@ -5712,9 +5713,10 @@ mod windows_impl {
                 )
                 .unwrap();
             }
+            let dpi = popup.state.as_ref().unwrap().borrow().dpi;
             let mut layout = PopupLayout::new(
                 &snapshot,
-                96,
+                dpi,
                 PopupSize::new(240, 160),
                 Some(AiStatus::Waiting),
             );
@@ -5740,7 +5742,7 @@ mod windows_impl {
             paint_native_test_frame(popup.hwnd);
             for y in layout.viewport.top..layout.viewport.bottom {
                 let point = PopupPoint {
-                    x: scaled(8, 96),
+                    x: scaled(8, dpi),
                     y,
                 };
                 assert_eq!(
@@ -6330,10 +6332,10 @@ mod windows_impl {
         /// pixel top text inset.
         #[test]
         fn cat_paw_overlap_scales_with_the_rise_inside_the_text_inset() {
-            let waving = (WAVING_CAT_ART_SIZE.1, WAVING_CAT_BODY_BOTTOM, [6, 9, 12]);
-            let silver = (SILVER_CAT_ART_SIZE.1, SILVER_CAT_BODY_BOTTOM, [4, 6, 8]);
+            let waving = (WAVING_CAT_ART_SIZE.1, WAVING_CAT_BODY_BOTTOM, [6, 7, 9, 12]);
+            let silver = (SILVER_CAT_ART_SIZE.1, SILVER_CAT_BODY_BOTTOM, [4, 5, 6, 8]);
             for (source_height, body_bottom, expected) in [waving, silver] {
-                for (dpi, expected) in [96u32, 144, 192].into_iter().zip(expected) {
+                for (dpi, expected) in [96u32, 120, 144, 192].into_iter().zip(expected) {
                     let rise = scaled(60, dpi);
                     let overlap = paw_overlap(source_height, body_bottom, rise);
                     assert_eq!(overlap, expected, "dpi {dpi}: paw overlap");
@@ -6361,7 +6363,7 @@ mod windows_impl {
                     continue;
                 }
                 let (source_width, source_height, body_bottom) = cat_asset_geometry(skin);
-                for dpi in [96, 144, 192] {
+                for dpi in [96, 120, 144, 192] {
                     // Logical content widths from just above the artwork's own
                     // width gate up to a popup that holds the whole cat.
                     for logical in [100, 108, 116, 124, 132, 140, 152] {

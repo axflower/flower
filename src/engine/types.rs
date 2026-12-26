@@ -38,58 +38,6 @@ impl Candidate {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::Candidate;
-    use std::borrow::Cow;
-
-    #[test]
-    fn candidate_display_format_preserves_text_and_internal_identity() {
-        for (comment, flags, expected) in [
-            ("ni'hao".to_string(), (false, false, false), "你好"),
-            (
-                crate::ai::AI_COMMENT.to_string(),
-                (true, false, false),
-                "你好 √",
-            ),
-            (
-                format!("{}ni'hao", Candidate::SPELLING_PREFIX),
-                (false, true, false),
-                "你好 √",
-            ),
-            (
-                format!("{}ni'hao", Candidate::COMPLETION_PREFIX),
-                (false, false, true),
-                "你好",
-            ),
-        ] {
-            let candidate = Candidate::new("你好", comment.clone());
-            let original = candidate.clone();
-            let display = candidate.display_text();
-            assert_eq!(display, expected);
-            if flags.0 || flags.1 {
-                assert!(matches!(display, Cow::Owned(_)));
-            } else {
-                let Cow::Borrowed(text) = display else {
-                    panic!("ordinary and completion display must borrow the original text");
-                };
-                assert!(std::ptr::eq(text, candidate.text.as_str()));
-            }
-            assert_eq!(candidate, original);
-            assert_eq!(candidate.text, "你好");
-            assert_eq!(candidate.comment, comment);
-            assert_eq!(
-                (
-                    candidate.is_ai(),
-                    candidate.is_spelling(),
-                    candidate.is_completion()
-                ),
-                flags
-            );
-        }
-    }
-}
-
 /// The complete state change returned after processing a key or selection.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LearningEvent {
@@ -151,5 +99,57 @@ impl CompositionUpdate {
 
     pub fn committed_text(&self) -> Option<&str> {
         self.commit.as_deref()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Candidate;
+    use std::borrow::Cow;
+
+    #[test]
+    fn candidate_display_format_preserves_text_and_internal_identity() {
+        for (comment, flags, expected) in [
+            ("ni'hao".to_string(), (false, false, false), "你好"),
+            (
+                crate::ai::AI_COMMENT.to_string(),
+                (true, false, false),
+                "你好 √",
+            ),
+            (
+                format!("{}ni'hao", Candidate::SPELLING_PREFIX),
+                (false, true, false),
+                "你好 √",
+            ),
+            (
+                format!("{}ni'hao", Candidate::COMPLETION_PREFIX),
+                (false, false, true),
+                "你好",
+            ),
+        ] {
+            let candidate = Candidate::new("你好", comment.clone());
+            let original = candidate.clone();
+            let display = candidate.display_text();
+            assert_eq!(display, expected);
+            if flags.0 || flags.1 {
+                assert!(matches!(display, Cow::Owned(_)));
+            } else {
+                let Cow::Borrowed(text) = display else {
+                    panic!("ordinary and completion display must borrow the original text");
+                };
+                assert!(std::ptr::eq(text, candidate.text.as_str()));
+            }
+            assert_eq!(candidate, original);
+            assert_eq!(candidate.text, "你好");
+            assert_eq!(candidate.comment, comment);
+            assert_eq!(
+                (
+                    candidate.is_ai(),
+                    candidate.is_spelling(),
+                    candidate.is_completion()
+                ),
+                flags
+            );
+        }
     }
 }

@@ -154,19 +154,30 @@ fn first_page_quotas_fall_back_to_other_real_prefixes() {
 fn adaptive_promotion_is_one_adjacent_step_and_can_be_restored() {
     use flower::engine::promote_order;
     use std::sync::Arc;
-    for selected in [1, 4] {
+    for (selected, previous_rankable) in [(1, 0), (4, 3), (6, 4)] {
         let mut session = PinyinSession::from_lexicon_tsv(ADAPTIVE_TSV, 9).unwrap();
         let baseline = type_text(&mut session, "shi").candidates;
         assert!(session.pending_promotions().is_empty());
         session.select_candidate(selected).unwrap();
         let event = session.pending_promotions()[0].clone();
         assert_eq!(event.order.input, "shi");
-        assert_eq!(event.order.candidates.len(), baseline.len());
+        // The deliberately overlong display fixture has a single 'shi'
+        // syllable. It must stay visible without entering the personal order.
+        assert_eq!(baseline.len(), 7);
+        assert_eq!(
+            event
+                .order
+                .candidates
+                .iter()
+                .map(|c| c.text.as_str())
+                .collect::<Vec<_>>(),
+            ["是", "时", "十", "事", "市", "诗"]
+        );
         assert_eq!(event.selected.text, baseline[selected].text);
         let mut orders = Vec::new();
         promote_order(&mut orders, &event);
         let mut expected = baseline.clone();
-        expected.swap(selected - 1, selected);
+        expected.swap(previous_rankable, selected);
         session.set_ranking_orders(Arc::new(orders.clone()));
         assert_eq!(type_text(&mut session, "shi").candidates, expected);
         assert!(session.pending_promotions().is_empty());

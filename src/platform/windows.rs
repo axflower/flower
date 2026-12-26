@@ -10364,7 +10364,7 @@ mod windows_exports {
                 let manager: ITfThreadMgr =
                     unsafe { CoCreateInstance(&CLSID_TF_ThreadMgr, None, CLSCTX_INPROC_SERVER) }
                         .unwrap();
-                let client = unsafe { manager.Activate() }.unwrap();
+                let client = activate_test_manager(&manager).unwrap();
                 let document = unsafe { manager.CreateDocumentMgr() }.unwrap();
                 let mut context = None;
                 let mut cookie = 0;
@@ -10711,7 +10711,7 @@ mod windows_exports {
                         CoCreateInstance(&CLSID_TF_ThreadMgr, None, CLSCTX_INPROC_SERVER)
                     }
                     .unwrap();
-                    let client = unsafe { manager.Activate() }.unwrap();
+                    let client = activate_test_manager(&manager).unwrap();
                     let document = unsafe { manager.CreateDocumentMgr() }.unwrap();
                     let mut context = None;
                     let mut cookie = 0;
@@ -12143,6 +12143,24 @@ mod windows_exports {
             );
         }
 
+        // The tests supply their own service and keyboard state. Starting
+        // the installed TIP here can load an older Flower into the test
+        // process and block repeated activation on the same apartment.
+        fn activate_test_manager(manager: &ITfThreadMgr) -> Result<u32> {
+            use windows::Win32::UI::TextServices::{
+                ITfThreadMgrEx, TF_TMAE_NOACTIVATEKEYBOARDLAYOUT, TF_TMAE_NOACTIVATETIP,
+            };
+            let manager: ITfThreadMgrEx = manager.cast()?;
+            let mut client = 0;
+            unsafe {
+                manager.ActivateEx(
+                    &mut client,
+                    TF_TMAE_NOACTIVATETIP | TF_TMAE_NOACTIVATEKEYBOARDLAYOUT,
+                )?;
+            }
+            Ok(client)
+        }
+
         struct NativeDocument {
             manager: ITfThreadMgr,
             document: ITfDocumentMgr,
@@ -12159,7 +12177,7 @@ mod windows_exports {
             fn with_owner(owner: Option<&IUnknown>) -> Result<Self> {
                 let manager: ITfThreadMgr =
                     unsafe { CoCreateInstance(&CLSID_TF_ThreadMgr, None, CLSCTX_INPROC_SERVER) }?;
-                let client = unsafe { manager.Activate() }?;
+                let client = activate_test_manager(&manager)?;
                 let document = unsafe { manager.CreateDocumentMgr() }?;
                 let mut context = None;
                 let mut cookie = 0;

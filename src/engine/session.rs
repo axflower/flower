@@ -657,21 +657,13 @@ impl PinyinSession {
         }
         // A display-only row must not enter the saved order, even when the
         // selection was an ordinary Chinese word in the same candidate list.
-        let rankable = |c: &Choice| {
-            c.consumed == self.raw.len()
-                && !c.events.is_empty()
-                && !c.emoji
-                && !c.candidate.is_ai()
-                && !c.candidate.is_spelling()
-                && !c.candidate.is_completion()
-        };
-        let promotion = rankable(&choice).then(|| PromotionEvent {
+        let promotion = self.rankable(&choice).then(|| PromotionEvent {
             order: RankingOrder {
                 input: self.raw.clone(),
                 candidates: self
                     .choices
                     .iter()
-                    .filter(|c| rankable(c))
+                    .filter(|c| self.rankable(c))
                     .map(Self::ranking_candidate)
                     .collect(),
             },
@@ -1241,11 +1233,25 @@ impl PinyinSession {
             .find(|order| order.input == self.raw)
             .filter(|_| self.ranking_snapshot.is_none())
         {
-            let identities: Vec<_> = complete.iter().map(Self::ranking_candidate).collect();
-            self.choices = ranking_indices(&identities, saved)
-                .into_iter()
-                .map(|index| complete[index].clone())
+            // Restore only the slots that can be saved. Ranking all rows
+            // pushes every display-only choice to the end after one selection.
+            let slots: Vec<_> = complete
+                .iter()
+                .enumerate()
+                .filter_map(|(i, c)| self.rankable(c).then_some(i))
                 .collect();
+            let identities: Vec<_> = slots
+                .iter()
+                .map(|&i| Self::ranking_candidate(&complete[i]))
+                .collect();
+            let ranked: Vec<_> = ranking_indices(&identities, saved)
+                .into_iter()
+                .map(|i| complete[slots[i]].clone())
+                .collect();
+            self.choices = complete;
+            for (slot, choice) in slots.into_iter().zip(ranked) {
+                self.choices[slot] = choice;
+            }
         } else {
             self.choices = complete;
         }
@@ -1558,6 +1564,15 @@ impl PinyinSession {
             .position(|r| r.contains(&absolute))
             .unwrap_or(0);
         self.highlighted = self.page_ranges.get(self.page).map(|r| absolute - r.start);
+    }
+
+    fn rankable(&self, choice: &Choice) -> bool {
+        choice.consumed == self.raw.len()
+            && !choice.events.is_empty()
+            && !choice.emoji
+            && !choice.candidate.is_ai()
+            && !choice.candidate.is_spelling()
+            && !choice.candidate.is_completion()
     }
 
     fn ranking_candidate(choice: &Choice) -> RankingCandidate {
