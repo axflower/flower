@@ -11,6 +11,9 @@ jobs:
   package:
     runs-on: windows-latest
     timeout-minutes: 60
+    env:
+      # The hosted runner captures Chinese CLI output through a pipe.
+      PYTHONIOENCODING: utf-8
 
     steps:
       - name: Checkout
