@@ -1421,13 +1421,12 @@ impl PinyinSession {
             }
             proposals.extend(self.lexicon.short_spelling_choices(&self.raw));
             proposals.extend(self.time_prefix_repair());
-            if let Some(source) = self.choices.iter().find(|c| c.consumed == self.raw.len()) {
-                proposals.extend(
-                    self.lexicon
-                        .extra_syllable_choices(&self.raw, &source.candidate),
-                );
-            }
-            proposals.extend(self.lexicon.composed_spelling_choices(&self.raw));
+            let source = self
+                .choices
+                .iter()
+                .find(|c| c.consumed == self.raw.len())
+                .map(|c| &c.candidate);
+            proposals.extend(self.lexicon.composed_spelling_choices(&self.raw, source));
         }
         if let Some(s) = self.ranking_snapshot.as_ref() {
             proposals.retain(|c| {

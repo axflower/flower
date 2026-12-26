@@ -75,6 +75,15 @@ fn sentence_repair_keeps_motion_verbs_and_long_dictionary_entries() {
     use std::sync::Arc;
     let mut failures = Vec::new();
     for (raw, expected) in [
+        ("laoshiqhengzaibangongshi", "老师正在办公室"),
+        ("laoshihengzaibangongshi", "老师正在办公室"),
+        ("laoshizhengzaibangongshii", "老师正在办公室"),
+        ("qlaoshizhengzaibangongshi", "老师正在办公室"),
+        ("laoshiohutianquxuexiao", "老师后天去学校"),
+        ("pengyouingtianlaiwojia", "朋友明天来我家"),
+        ("qpengyoumingtianlaiwojia", "朋友明天来我家"),
+        ("tongxuehzengzaitushuguan", "同学正在图书馆"),
+        ("xueshengzhengzaishangkee", "学生正在上课"),
         ("womingqianqutushuguan", "我明天去图书馆"),
         ("womingianqutushuguan", "我明天去图书馆"),
         ("womingtianqutushuguann", "我明天去图书馆"),
@@ -118,6 +127,27 @@ fn sentence_repair_keeps_motion_verbs_and_long_dictionary_entries() {
         }
     }
     assert!(failures.is_empty(), "{failures:?}");
+}
+
+#[test]
+fn intact_time_clauses_do_not_propose_different_two_word_sentences() {
+    for raw in [
+        "laoshizhengzaibangongshi",
+        "tongxuezhengzaitushuguan",
+        "laoshihoutianquxuexiao",
+        "pengyoujintianlaiwojia",
+        "qlaoshizhengzaibangongshii",
+        "pengyou'ingtianlaiwojia",
+    ] {
+        let mut s = PinyinSession::new().unwrap();
+        s.set_ranking_snapshot(std::sync::Arc::new(Default::default()));
+        type_text(&mut s, raw);
+        assert!(
+            s.candidates().iter().all(|c| !c.is_spelling()),
+            "{raw}: {:?}",
+            s.candidates_on_current_page()
+        );
+    }
 }
 
 #[test]

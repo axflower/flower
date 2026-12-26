@@ -543,12 +543,8 @@ impl Lexicon {
             })
     }
 
-    /// Bounded exact-key probes for standalone short-word spelling suggestions.
-    pub(crate) fn extra_syllable_choices(
-        &self,
-        raw: &str,
-        source: &Candidate,
-    ) -> Vec<super::decoder::Choice> {
+    /// Delete an isolated vowel only when the remaining reading is attested.
+    fn extra_syllable_choices(&self, raw: &str, source: &Candidate) -> Vec<super::decoder::Choice> {
         if !(4..=128).contains(&raw.len())
             || !raw.bytes().all(|b| b.is_ascii_lowercase())
             || self.entries.contains_key(raw)
@@ -787,11 +783,145 @@ impl Lexicon {
             .collect()
     }
 
-    /// One edited dictionary word joined to one exact dictionary word.
-    pub(crate) fn composed_spelling_choices(&self, raw: &str) -> Vec<super::decoder::Choice> {
+    // An exact person + time + predicate is easy to misread as two
+    // misspelled words (老师正在办公室 -> 暴食症 | 在办公室). Recognize
+    // that boundary before the two-word search. None delegates to the
+    // existing search, an empty list protects an intact clause.
+    fn temporal_clause(
+        &self,
+        raw: &str,
+        queries: &mut usize,
+    ) -> Option<Vec<super::decoder::Choice>> {
+        if !self.uses_spoken_ranking() || !(15..=36).contains(&raw.len()) {
+            return None;
+        }
+        const MARKERS: &[(&str, &str)] = &[
+            ("zhengzai", "正在"),
+            ("jintian", "今天"),
+            ("mingtian", "明天"),
+            ("zuotian", "昨天"),
+            ("houtian", "后天"),
+            ("zhoumo", "周末"),
+            ("jinwan", "今晚"),
+            ("mingwan", "明晚"),
+            ("zuowan", "昨晚"),
+        ];
+        // A small part of the same 4096-lookup budget. No recursive
+        // decoding, insertion search, or scan over the full dictionary.
+        let end = *queries + 96;
+        let mut lookup = |key: &str| {
+            if *queries >= end {
+                return None;
+            }
+            *queries += 1;
+            self.entries.get(key)
+        };
+        let mut found = None;
+        for start in 0..=1 {
+            if start == 1 && b"aeiouv".contains(&raw.as_bytes()[0]) {
+                break;
+            }
+            for left in (start + 4)..=10.min(raw.len() - 8) {
+                let Some(subject) = lookup(&raw[start..left]).and_then(|rows| {
+                    rows.into_iter().take(6).find(|e| {
+                        matches!(
+                            e.text,
+                            "我们"
+                                | "你们"
+                                | "他们"
+                                | "她们"
+                                | "大家"
+                                | "朋友"
+                                | "老师"
+                                | "学生"
+                                | "同学"
+                                | "同事"
+                                | "孩子"
+                                | "家人"
+                                | "爸爸"
+                                | "妈妈"
+                                | "医生"
+                                | "客户"
+                                | "经理"
+                                | "队友"
+                                | "教练"
+                                | "客人"
+                        )
+                    })
+                }) else {
+                    continue;
+                };
+                for right in (left + 4)..=(left + 9).min(raw.len() - 4) {
+                    let tail = &raw[right..];
+                    let predicate = |e: &LexiconEntry<'_>| {
+                        (2..=5).contains(&e.text.chars().count())
+                            && e.reading.split('\'').count() == e.text.chars().count()
+                            && e.text.chars().all(super::is_han)
+                            && (e.weight >= 128
+                                || e.everyday
+                                || e.text.starts_with(['去', '来', '回']))
+                    };
+                    let mut last = lookup(tail).and_then(|r| r.into_iter().take(4).find(predicate));
+                    let repeated = last.is_none()
+                        && start == 0
+                        && tail.as_bytes()[tail.len() - 1] == tail.as_bytes()[tail.len() - 2];
+                    if repeated {
+                        last = lookup(&tail[..tail.len() - 1])
+                            .and_then(|r| r.into_iter().take(4).find(predicate));
+                    }
+                    let Some(last) = last else { continue };
+                    let middle = &raw[left..right];
+                    for &(key, text) in MARKERS {
+                        if middle != key
+                            && (start != 0 || repeated || !super::single_spelling_edit(middle, key))
+                        {
+                            continue;
+                        }
+                        let Some(marker) = lookup(key)
+                            .and_then(|rows| rows.into_iter().take(4).find(|e| e.text == text))
+                        else {
+                            continue;
+                        };
+                        if middle == key && start == 0 && !repeated {
+                            return Some(Vec::new());
+                        }
+                        let reading =
+                            format!("{}'{}'{}", subject.reading, marker.reading, last.reading);
+                        if !super::single_spelling_edit(raw, &reading) {
+                            continue;
+                        }
+                        // Never choose between two equally plausible edits.
+                        if found.is_some() {
+                            return Some(Vec::new());
+                        }
+                        let text = format!("{}{}{}", subject.text, marker.text, last.text);
+                        let candidate = Candidate::new(
+                            text,
+                            format!("{}{}", Candidate::SPELLING_PREFIX, reading),
+                        );
+                        found = Some(super::decoder::Choice::word(candidate, raw.len(), 1));
+                    }
+                }
+            }
+        }
+        found.map(|mut choice| {
+            choice.events.clear();
+            vec![choice]
+        })
+    }
+
+    /// Prefer a recognized clause to removing a vowel from a swapped
+    /// syllable. Otherwise try dropping an extra vowel, then joining one
+    /// edited dictionary word to one exact word.
+    pub(crate) fn composed_spelling_choices(
+        &self,
+        raw: &str,
+        source: Option<&Candidate>,
+    ) -> Vec<super::decoder::Choice> {
         const LIMIT: usize = 4096;
+        let extra = || source.map_or_else(Vec::new, |c| self.extra_syllable_choices(raw, c));
         if !(4..=48).contains(&raw.len()) || !raw.bytes().all(|b| b.is_ascii_lowercase()) {
-            return Vec::new();
+            return extra();
         }
         let mut queries = 1;
         if self.entries.contains_key(raw) {
@@ -823,9 +953,12 @@ impl Lexicon {
                     .get(&raw[split..])
                     .is_some_and(|words| words.into_iter().any(|word| eligible(&word)))
                 {
-                    return Vec::new();
+                    return extra();
                 }
             }
+        }
+        if let Some(clause) = self.temporal_clause(raw, &mut queries) {
+            return clause;
         }
         let mut splits = Vec::new();
         for split in 1..raw.len() {
@@ -896,20 +1029,23 @@ impl Lexicon {
         }
         candidates.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
         let mut seen = std::collections::HashSet::new();
-        candidates
-            .into_iter()
-            .filter(|(_, text, _)| seen.insert(text.clone()))
-            .take(4)
-            .map(|(_, text, reading)| {
-                let mut choice = super::decoder::Choice::word(
-                    Candidate::new(text, format!("{}{}", Candidate::SPELLING_PREFIX, reading)),
-                    raw.len(),
-                    1,
-                );
-                choice.events.clear();
-                choice
-            })
-            .collect()
+        let mut choices = extra();
+        choices.extend(
+            candidates
+                .into_iter()
+                .filter(|(_, text, _)| seen.insert(text.clone()))
+                .take(4)
+                .map(|(_, text, reading)| {
+                    let mut choice = super::decoder::Choice::word(
+                        Candidate::new(text, format!("{}{}", Candidate::SPELLING_PREFIX, reading)),
+                        raw.len(),
+                        1,
+                    );
+                    choice.events.clear();
+                    choice
+                }),
+        );
+        choices
     }
 
     /// Make one immutable activation snapshot with explicitly supplied local words.
@@ -1293,10 +1429,10 @@ mod tests {
             .is_empty());
         assert_eq!(queries, 32);
         assert!(lexicon
-            .composed_spelling_choices(&"q".repeat(49))
+            .composed_spelling_choices(&"q".repeat(49), None)
             .is_empty());
         assert!(lexicon
-            .composed_spelling_choices("jin'tainzaoshang")
+            .composed_spelling_choices("jin'tainzaoshang", None)
             .is_empty());
     }
 
