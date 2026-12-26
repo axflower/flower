@@ -609,15 +609,14 @@ fn check_update() -> Result<(), String> {
         update_exit(code)?;
     }
     flower::platform::registration::verify_updated_installation(&current, &u.version)?;
-    // The new build is registered and complete: drop every payload directory
-    // except the one this process still runs from and the freshly installed one.
+    // Keep the running process and the registered build. Another upgrade
+    // might already be staging a newer build in the same tree.
     if let (Some(previous), Ok(installed)) = (
         current.parent().map(Path::to_path_buf),
         flower::platform::registration::registered_payload_directory(),
     ) {
-        let keep = [previous, installed];
-        if let Some(root) = installation_root(&keep[0]) {
-            let _ = clean_stale_versions(root, &keep);
+        if installation_root(&previous) == installation_root(&installed) {
+            let _ = clean_stale_versions(&installed, Some(&previous));
         }
     }
     Ok(())
@@ -798,18 +797,21 @@ fn update_lexicon() -> Result<(), String> {
     Ok(())
 }
 
-/// Only payload directories named `<版本>-<12位hex>` are ever removed. Installer
-/// files, logs and user data live elsewhere and are never touched.
-fn is_version_directory(name: &std::ffi::OsStr) -> bool {
-    let Some(name) = name.to_str() else {
-        return false;
-    };
-    let Some((release, build)) = name.split_once('-') else {
-        return false;
-    };
-    version(release).is_some()
-        && build.len() == 12
-        && build.bytes().all(|byte| byte.is_ascii_hexdigit())
+/// Compare numeric release components, never build hashes or string order.
+fn payload_version(name: &std::ffi::OsStr) -> Option<[u32; 3]> {
+    let (release, build) = name.to_str()?.split_once('-')?;
+    if build.len() != 12 || !build.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    version(release)
+}
+
+fn older_payload(entry: &fs::DirEntry, current: [u32; 3]) -> bool {
+    payload_version(&entry.file_name()).is_some_and(|v| v < current)
+        && entry
+            .file_type()
+            .is_ok_and(|t| t.is_dir() && !t.is_symlink())
+        && entry.path().join("flower.dll").is_file()
 }
 
 /// `{安装目录}` for a payload directory inside `{安装目录}\versions\{构建}`.
@@ -834,27 +836,32 @@ fn same_directory(left: &Path, right: &Path) -> bool {
     }
 }
 
-/// Best-effort removal of old payload directories under `{install_root}\versions\`
-/// except the ones in `keep`. Directories that are still in use (or otherwise
-/// cannot be removed) are skipped and returned; this never fails the caller.
-pub fn clean_stale_versions(install_root: &Path, keep: &[PathBuf]) -> Vec<(PathBuf, String)> {
+/// Only a verified registered installation supplies the cutoff and the
+/// versions directory. The process that requested an upgrade may still be
+/// running from an older directory. Keep that one as well.
+fn clean_stale_versions(installed: &Path, running: Option<&Path>) -> Vec<(PathBuf, String)> {
     let mut skipped = Vec::new();
-    let Ok(entries) = fs::read_dir(install_root.join("versions")) else {
+    let (Some(root), Some(current)) = (
+        installation_root(installed),
+        installed.file_name().and_then(payload_version),
+    ) else {
         return skipped;
     };
-    for entry in entries.flatten() {
-        let Ok(file_type) = entry.file_type() else {
-            continue;
-        };
-        // Only real directories: never follow a symlink out of versions\.
-        if !file_type.is_dir() || file_type.is_symlink() {
-            continue;
-        }
-        if !is_version_directory(&entry.file_name()) {
-            continue;
-        }
+    if !installed.join("flower.dll").is_file() {
+        return skipped;
+    }
+    let Ok(entries) = fs::read_dir(root.join("versions")) else {
+        return skipped;
+    };
+    for entry in entries.flatten().filter(|e| older_payload(e, current)) {
         let path = entry.path();
-        if keep.iter().any(|kept| same_directory(kept, &path)) {
+        if running.is_some_and(|kept| same_directory(kept, &path)) {
+            continue;
+        }
+        // Check the entire tree before the first removal. A locked DLL
+        // must not leave a half-deleted settings executable or AI bundle.
+        if let Err(error) = flower::platform::install_path::check_payload_for_cleanup(&path) {
+            skipped.push((path, error));
             continue;
         }
         if let Err(error) = fs::remove_dir_all(&path) {
@@ -864,41 +871,28 @@ pub fn clean_stale_versions(install_root: &Path, keep: &[PathBuf]) -> Vec<(PathB
     skipped
 }
 
-/// Stale-version sweep for the installation this settings binary belongs to,
-/// keeping only its own payload directory. Silently skipped when the binary is
-/// not part of a complete registered installation (development builds, tests,
-/// unpacked archives), so nothing outside a real installation is touched.
+/// Skip development builds and unpacked archives. Validate the machine
+/// registration only when there is an older payload to consider.
 pub fn clean_installed_versions() {
     let Ok(executable) = std::env::current_exe() else {
         return;
     };
-    let Some(directory) = executable.parent().map(Path::to_path_buf) else {
+    let Some(directory) = executable.parent() else {
         return;
     };
-    let Some(root) = installation_root(&directory) else {
+    let (Some(root), Some(version)) = (
+        installation_root(directory),
+        directory.file_name().and_then(payload_version),
+    ) else {
         return;
     };
     let Ok(entries) = fs::read_dir(root.join("versions")) else {
         return;
     };
-    let mut stale = false;
-    for entry in entries.flatten() {
-        let Ok(file_type) = entry.file_type() else {
-            continue;
-        };
-        if !file_type.is_dir()
-            || file_type.is_symlink()
-            || !is_version_directory(&entry.file_name())
-        {
-            continue;
-        }
-        if !same_directory(&entry.path(), &directory) {
-            stale = true;
-            break;
-        }
-    }
-    // 只有真的存在别的版本目录时才做完整的安装归属校验：只有一个版本时
-    // 每次打开设置都不必再验证 DLL 与注册。
+    let stale = entries
+        .flatten()
+        .any(|entry| older_payload(&entry, version));
+    // 发现更旧的载荷后才做完整的安装归属校验。
     if !stale {
         return;
     }
@@ -906,14 +900,9 @@ pub fn clean_installed_versions() {
     else {
         return;
     };
-    let Some(installed) = current.parent().map(Path::to_path_buf) else {
-        return;
-    };
-    let keep = [installed];
-    let Some(root) = installation_root(&keep[0]) else {
-        return;
-    };
-    let _ = clean_stale_versions(root, &keep);
+    if let Some(installed) = current.parent() {
+        let _ = clean_stale_versions(installed, None);
+    }
 }
 
 #[cfg(test)]
@@ -1414,8 +1403,7 @@ mod tests {
         let user_data = root.join("dictionary.json");
         fs::write(&user_data, b"user data").unwrap();
 
-        let keep_list = [keep.clone()];
-        let skipped = clean_stale_versions(&root, &keep_list);
+        let skipped = clean_stale_versions(&keep, None);
         assert!(skipped.is_empty(), "{skipped:?}");
         assert!(!oldest.exists());
         assert!(!previous.exists());
@@ -1427,8 +1415,56 @@ mod tests {
         assert!(user_data.is_file());
 
         // 幂等：再次运行没有新的删除，也不会删掉保留目录。
-        assert!(clean_stale_versions(&root, &keep_list).is_empty());
+        assert!(clean_stale_versions(&keep, None).is_empty());
         assert!(keep.join("flower.dll").is_file());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn stale_version_sweep_skips_concurrent_upgrades_and_other_builds() {
+        let root = scratch_directory("upgrading");
+        let versions = root.join("versions");
+        let previous = versions.join("0.7.8-0123456789ab");
+        let current = versions.join("0.7.9-ba9876543210");
+        let other = versions.join("0.7.9-0123456789ab");
+        let upgrading = versions.join("0.7.10-0123456789ab");
+        let newer = versions.join("1.0.0-0123456789ab");
+        let old = versions.join("0.6.22-aabbccddeeff");
+        for directory in [&previous, &current, &other, &upgrading, &newer, &old] {
+            payload(directory);
+        }
+        assert!(clean_stale_versions(&current, Some(&previous)).is_empty());
+        assert!(!old.exists());
+        for directory in [&upgrading, &other, &current, &newer, &previous] {
+            assert!(directory.join("flower.dll").is_file(), "lost {directory:?}");
+        }
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn stale_version_sweep_skips_unrecognized_payloads_and_invalid_roots() {
+        let root = scratch_directory("unknown");
+        let versions = root.join("versions");
+        let keep = versions.join("0.7.9-ba9876543210");
+        let old = versions.join("0.7.1-aabbccddeeff");
+        let unknown = versions.join("0.6.22-aaaaaaaaaaaa");
+        payload(&keep);
+        payload(&old);
+        fs::create_dir(&unknown).unwrap();
+        fs::write(unknown.join("notes.txt"), b"preserve").unwrap();
+        assert!(clean_stale_versions(&root, None).is_empty());
+        assert!(old.join("flower.dll").is_file());
+        for invalid in [
+            root.join("versions").join("logs"),
+            root.join("0.7.9-ba9876543210"),
+        ] {
+            payload(&invalid);
+            assert!(clean_stale_versions(&invalid, None).is_empty());
+            assert!(old.join("flower.dll").is_file());
+        }
+        assert!(clean_stale_versions(&keep, None).is_empty());
+        assert!(!old.exists());
+        assert_eq!(fs::read(unknown.join("notes.txt")).unwrap(), b"preserve");
         fs::remove_dir_all(&root).unwrap();
     }
 
@@ -1436,27 +1472,66 @@ mod tests {
     fn stale_version_sweep_reports_a_directory_that_is_still_in_use() {
         let root = scratch_directory("busy");
         let busy = root.join("versions").join("0.6.10-0123456789ab");
+        let keep = root.join("versions").join("0.7.1-aabbccddeeff");
+        payload(&keep);
         payload(&busy);
+        fs::write(busy.join("flower-settings.exe"), b"preserve").unwrap();
         // 独占打开一个文件，让 Windows 像对待已加载的 DLL 一样拒绝删除。
         let locked = fs::OpenOptions::new()
             .read(true)
             .share_mode(0)
             .open(busy.join("flower.dll"))
             .unwrap();
-        let skipped = clean_stale_versions(&root, &[]);
+        let skipped = clean_stale_versions(&keep, None);
         assert_eq!(skipped.len(), 1);
         assert_eq!(skipped[0].0, busy);
         assert!(!skipped[0].1.is_empty());
+        assert!(busy.join("flower-settings.exe").is_file());
         drop(locked);
-        assert!(clean_stale_versions(&root, &[]).is_empty());
+        assert!(clean_stale_versions(&keep, None).is_empty());
         assert!(!busy.exists());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn stale_version_sweep_preflights_nested_files_before_removal() {
+        let root = scratch_directory("nested");
+        let versions = root.join("versions");
+        let old = versions.join("0.7.8-ba9876543210");
+        let keep = versions.join("0.7.9-ba9876543210");
+        payload(&keep);
+        payload(&old);
+        let nested = old.join("licenses").join("NOTICE.txt");
+        fs::write(&nested, b"preserve").unwrap();
+        // A mapped image can allow delete access while denying writes.
+        let in_use = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1 | 4)
+            .open(&nested)
+            .unwrap();
+        assert_eq!(clean_stale_versions(&keep, None).len(), 1);
+        assert!(old.join("flower.dll").is_file());
+        drop(in_use);
+        let original = fs::metadata(&nested).unwrap().permissions();
+        let mut readonly = original.clone();
+        readonly.set_readonly(true);
+        fs::set_permissions(&nested, readonly).unwrap();
+        assert_eq!(clean_stale_versions(&keep, None).len(), 1);
+        assert!(old.join("flower.dll").is_file());
+        assert_eq!(fs::read(&nested).unwrap(), b"preserve");
+        fs::set_permissions(&nested, original).unwrap();
+        assert!(clean_stale_versions(&keep, None).is_empty());
+        assert!(!old.exists());
         fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
     fn version_directories_are_recognized_by_name_and_layout() {
         for good in ["0.6.11-0b151ef12345", "1.0.0-0123456789ab"] {
-            assert!(is_version_directory(std::ffi::OsStr::new(good)), "{good}");
+            assert!(
+                payload_version(std::ffi::OsStr::new(good)).is_some(),
+                "{good}"
+            );
         }
         for bad in [
             "0.6.11",
@@ -1469,7 +1544,10 @@ mod tests {
             "logs",
             "",
         ] {
-            assert!(!is_version_directory(std::ffi::OsStr::new(bad)), "{bad}");
+            assert!(
+                payload_version(std::ffi::OsStr::new(bad)).is_none(),
+                "{bad}"
+            );
         }
         assert_eq!(
             installation_root(Path::new(r"D:\Flower\versions\0.6.12-abcdef012345")),
@@ -1482,7 +1560,7 @@ mod tests {
         );
         // 没有 versions 目录时清理什么都不做。
         let packed = scratch_directory("packed");
-        assert!(clean_stale_versions(&packed, &[]).is_empty());
+        assert!(clean_stale_versions(&packed, None).is_empty());
         fs::remove_dir_all(&packed).unwrap();
     }
 }

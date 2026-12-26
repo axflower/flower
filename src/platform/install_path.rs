@@ -17,7 +17,7 @@ use windows::Win32::Security::Authorization::ConvertStringSecurityDescriptorToSe
 use windows::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
 use windows::Win32::Storage::FileSystem::{
     CreateDirectoryW, GetDriveTypeW, GetFileInformationByHandle, QueryDosDeviceW,
-    BY_HANDLE_FILE_INFORMATION,
+    BY_HANDLE_FILE_INFORMATION, DELETE, FILE_READ_ATTRIBUTES, FILE_WRITE_DATA,
 };
 use windows::Win32::System::SystemInformation::GetWindowsDirectoryW;
 
@@ -99,11 +99,16 @@ impl Drop for LocalAllocation {
 }
 
 fn inspect(path: &Path) -> Result<(bool, File), String> {
+    inspect_entry(path, 0)
+}
+
+fn inspect_entry(path: &Path, extra_access: u32) -> Result<(bool, File), String> {
     // Do not follow the final component; every ancestor is independently inspected.
     // Keep a no-delete-share handle open throughout the structural inspection.
-    // FILE_READ_ATTRIBUTES only: no READ_CONTROL, so no owner/DACL is touched.
+    // Extra access only probes sharing and permissions during cleanup.
+    // Never write or mark a file for deletion while inspecting the tree.
     let file = OpenOptions::new()
-        .access_mode(0x80) // FILE_READ_ATTRIBUTES
+        .access_mode(FILE_READ_ATTRIBUTES.0 | extra_access)
         .share_mode(3)
         .custom_flags(0x0220_0000) // BACKUP_SEMANTICS | OPEN_REPARSE_POINT
         .open(path)
@@ -114,6 +119,9 @@ fn inspect(path: &Path) -> Result<(bool, File), String> {
     }
     if !metadata.is_dir() && !metadata.is_file() {
         return Err("不允许未知文件类型".into());
+    }
+    if extra_access != 0 && metadata.is_file() && metadata.permissions().readonly() {
+        return Err("旧版目录含只读文件，已跳过清理。".into());
     }
     unsafe {
         let handle = HANDLE(file.as_raw_handle());
@@ -219,6 +227,21 @@ fn validate_local_path(path: &Path) -> Result<(), String> {
 }
 
 fn check_path(path: &Path, require_existing: bool) -> Result<(Vec<File>, Vec<PathBuf>), String> {
+    inspect_tree(path, require_existing, false)
+}
+
+/// Probe a previously installed payload before any file is removed. A
+/// sharing violation, read-only file or unsafe tree leaves it for a retry.
+/// This check is best effort: Windows can still open new handles afterwards.
+pub fn check_payload_for_cleanup(path: &Path) -> Result<(), String> {
+    inspect_tree(path, true, true).map(|_| ())
+}
+
+fn inspect_tree(
+    path: &Path,
+    require_existing: bool,
+    cleanup: bool,
+) -> Result<(Vec<File>, Vec<PathBuf>), String> {
     validate_local_path(path)?;
     let mut ancestors: Vec<_> = path.ancestors().collect();
     ancestors.reverse();
@@ -242,7 +265,8 @@ fn check_path(path: &Path, require_existing: bool) -> Result<(Vec<File>, Vec<Pat
     let mut guards = Vec::new();
     for (index, ancestor) in existing.iter().enumerate() {
         let target = !missing && index + 1 == existing.len();
-        let (directory, guard) = inspect(ancestor).map_err(|e| {
+        let access = if cleanup && target { DELETE.0 } else { 0 };
+        let (directory, guard) = inspect_entry(ancestor, access).map_err(|e| {
             format!(
                 "{} {}：{e}",
                 if target {
@@ -268,7 +292,15 @@ fn check_path(path: &Path, require_existing: bool) -> Result<(Vec<File>, Vec<Pat
                 if count > 4096 {
                     return Err("安装树过大，拒绝检查未知目录。".into());
                 }
-                let (directory, guard) = inspect(&entry.path())
+                let access = if !cleanup {
+                    0
+                } else if entry.file_type().map_err(|e| e.to_string())?.is_file() {
+                    // A loaded DLL can grant DELETE while denying writes.
+                    DELETE.0 | FILE_WRITE_DATA.0
+                } else {
+                    DELETE.0
+                };
+                let (directory, guard) = inspect_entry(&entry.path(), access)
                     .map_err(|e| format!("{}：{e}", entry.path().display()))?;
                 guards.push(guard);
                 if directory {
