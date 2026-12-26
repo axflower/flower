@@ -10,7 +10,6 @@ use std::{
     io::{self, Read, Write},
     path::{Path, PathBuf},
     sync::{Mutex, OnceLock},
-    time::SystemTime,
 };
 
 use serde::{Deserialize, Serialize};
@@ -57,19 +56,37 @@ pub fn installed_version() -> Option<String> {
 }
 
 fn installed_version_at(directory: &Path) -> Option<String> {
-    let manifest = read_manifest(directory)?;
-    let bytes = read_limited(&directory.join(CURRENT_FILE), MAX_PACKAGE_BYTES).ok()?;
-    (valid_version(&manifest.version) && matches_sha(&bytes, &manifest.sha256))
-        .then_some(manifest.version)
+    verified_package(&directory.join(CURRENT_FILE)).map(|package| package.manifest.version)
 }
 
-fn valid_version(text: &str) -> bool {
+fn version_parts(text: &str) -> Option<[u32; 3]> {
     let mut parts = text.split('.');
-    (0..3).all(|_| {
-        parts
-            .next()
-            .is_some_and(|s| s.parse::<u32>().is_ok_and(|n| n.to_string() == s))
-    }) && parts.next().is_none()
+    let mut numbers = [0; 3];
+    for number in &mut numbers {
+        let part = parts.next()?;
+        *number = part.parse().ok()?;
+        if number.to_string() != part {
+            return None;
+        }
+    }
+    parts.next().is_none().then_some(numbers)
+}
+
+struct VerifiedPackage {
+    manifest: Manifest,
+    version: [u32; 3],
+    bytes: Vec<u8>,
+}
+
+fn verified_package(path: &Path) -> Option<VerifiedPackage> {
+    let manifest = read_manifest(path.parent()?)?;
+    let version = version_parts(&manifest.version)?;
+    let bytes = read_limited(path, MAX_PACKAGE_BYTES).ok()?;
+    matches_sha(&bytes, &manifest.sha256).then_some(VerifiedPackage {
+        manifest,
+        version,
+        bytes,
+    })
 }
 
 fn matches_sha(bytes: &[u8], expected: &str) -> bool {
@@ -112,10 +129,8 @@ fn install_package_at(
     version: &str,
     sha256: &str,
 ) -> Result<(), String> {
-    if !valid_version(version)
-        || sha256.len() != 64
-        || !sha256.bytes().all(|byte| byte.is_ascii_hexdigit())
-    {
+    let requested = version_parts(version).ok_or("词库版本无效，已保留原词库。")?;
+    if sha256.len() != 64 || !sha256.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return Err("词库版本或哈希无效，已保留原词库。".into());
     }
     fs::create_dir_all(directory).map_err(|_| "无法创建词库目录。".to_string())?;
@@ -142,6 +157,21 @@ fn install_package_at(
     let target = directory.join(MANIFEST_FILE);
     let _lock = crate::user_dictionary::StoreLock::acquire(&current)
         .map_err(|_| "无法锁定词库目录，已保留原词库。")?;
+    // Selection and download happen before acquiring the writer lock. Another
+    // updater may have finished in the meantime. Only a matching pair counts
+    // as installed: an interrupted update must remain repairable.
+    if let Some(installed) = verified_package(&current) {
+        if installed.version > requested {
+            return Err("已安装更高版本的词库，已取消本次更新。".into());
+        }
+        if installed.version == requested {
+            return if installed.manifest.sha256.eq_ignore_ascii_case(sha256) {
+                Ok(())
+            } else {
+                Err("同版本词库的校验值不一致，已保留原词库。".into())
+            };
+        }
+    }
     let package = stage_file(directory, CURRENT_FILE, &bytes)?;
     let metadata = stage_file(directory, MANIFEST_FILE, &json)?;
     let backup = match fs::symlink_metadata(&target) {
@@ -177,37 +207,16 @@ fn install_package_at(
 
 /// 读取已安装的词库包文本；任何异常都返回 `None`，调用方据此忽略该词库。
 ///
-/// 每次切换输入法都会走到这里，所以按路径、大小与修改时间缓存结果：词库包
-/// 更新后修改时间变化即重新读取，未更新时不做第二次解析。
+/// 重新激活时核对清单和当前文件的实际内容。只复用成功解析过的相同内容，
+/// 读取失败或更新中途的清单不匹配不会阻止下一次重试。
 pub fn external_overlay() -> Option<OverlayText> {
-    let path = current_package_path()?;
-    let metadata = fs::metadata(&path).ok()?;
-    if !metadata.is_file() {
-        return None;
-    }
-    let key = (metadata.len(), metadata.modified().ok());
-    if let Ok(guard) = cache().lock() {
-        if let Some(cached) = guard.as_ref() {
-            if cached.path == path && cached.key == key {
-                return cached.overlay.clone();
-            }
-        }
-    }
-    let overlay = external_overlay_at(&path);
-    if let Ok(mut guard) = cache().lock() {
-        *guard = Some(Cached {
-            path,
-            key,
-            overlay: overlay.clone(),
-        });
-    }
-    overlay
+    external_overlay_at(&current_package_path()?)
 }
 
 struct Cached {
     path: PathBuf,
-    key: (u64, Option<SystemTime>),
-    overlay: Option<OverlayText>,
+    sha256: String,
+    overlay: OverlayText,
 }
 
 fn cache() -> &'static Mutex<Option<Cached>> {
@@ -216,7 +225,29 @@ fn cache() -> &'static Mutex<Option<Cached>> {
 }
 
 fn external_overlay_at(path: &Path) -> Option<OverlayText> {
-    let text = String::from_utf8(read_limited(path, MAX_PACKAGE_BYTES).ok()?).ok()?;
+    let VerifiedPackage {
+        manifest, bytes, ..
+    } = verified_package(path)?;
+    if let Ok(guard) = cache().lock() {
+        if let Some(cached) = guard.as_ref() {
+            if cached.path == path && cached.sha256 == manifest.sha256 {
+                return Some(cached.overlay.clone());
+            }
+        }
+    }
+    let overlay = parse_overlay(bytes)?;
+    if let Ok(mut guard) = cache().lock() {
+        *guard = Some(Cached {
+            path: path.to_owned(),
+            sha256: manifest.sha256,
+            overlay: overlay.clone(),
+        });
+    }
+    Some(overlay)
+}
+
+fn parse_overlay(bytes: Vec<u8>) -> Option<OverlayText> {
+    let text = String::from_utf8(bytes).ok()?;
     let (text, truncated) = limit_lines(text);
     // 引擎将要解析同一份文本；解析失败时整份忽略，避免输入法被坏包拖垮。
     crate::Lexicon::from_tsv(&text).ok()?;
@@ -398,31 +429,32 @@ mod tests {
 
     #[test]
     fn overlay_reads_only_valid_packages_inside_the_limits() {
+        let parse_file = |path: &Path| parse_overlay(read_limited(path, MAX_PACKAGE_BYTES).ok()?);
         let directory = scratch("overlay");
         let valid = directory.join("current.tsv");
         fs::write(&valid, "emojis\t😀\t1024\nhello\t你好\t2048\n").unwrap();
-        let overlay = external_overlay_at(&valid).unwrap();
+        let overlay = parse_file(&valid).unwrap();
         assert_eq!(overlay.text, "emojis\t😀\t1024\nhello\t你好\t2048\n");
         assert!(!overlay.truncated);
 
         // 缺失、空文件、损坏的 UTF-8 与坏行都被静默忽略。
-        assert!(external_overlay_at(&directory.join("missing.tsv")).is_none());
+        assert!(parse_file(&directory.join("missing.tsv")).is_none());
         let empty = directory.join("empty.tsv");
         fs::write(&empty, "").unwrap();
-        assert!(external_overlay_at(&empty).is_none());
+        assert!(parse_file(&empty).is_none());
         let broken = directory.join("broken.tsv");
         fs::write(&broken, [0xff, 0xfe, 0x00, 0x01]).unwrap();
-        assert!(external_overlay_at(&broken).is_none());
+        assert!(parse_file(&broken).is_none());
         let malformed = directory.join("malformed.tsv");
         fs::write(&malformed, "pinyin\ttext\tnot-a-weight\n").unwrap();
-        assert!(external_overlay_at(&malformed).is_none());
+        assert!(parse_file(&malformed).is_none());
         // 目录本身不是词库文件。
-        assert!(external_overlay_at(&directory).is_none());
+        assert!(parse_file(&directory).is_none());
 
         // 只保留注释和空行的包同样被视为空包而忽略。
         let comments = directory.join("comments.tsv");
         fs::write(&comments, "# 仅注释\n\n").unwrap();
-        assert!(external_overlay_at(&comments).is_none());
+        assert!(parse_file(&comments).is_none());
         fs::remove_dir_all(&directory).unwrap();
     }
 
@@ -497,6 +529,60 @@ mod tests {
         drop(locked);
         install("1.0.1", "hao\t好\t200").unwrap();
         assert_eq!(installed_version_at(&dir).as_deref(), Some("1.0.1"));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn delayed_downloads_cannot_overwrite_an_installed_update() {
+        let dir = scratch("delayed");
+        let source = dir.join("download");
+        let install = |version: &str, text: &str| {
+            fs::write(&source, text).unwrap();
+            install_package_at(
+                &dir,
+                &source,
+                version,
+                &format!("{:x}", Sha256::digest(text)),
+            )
+        };
+        let current = "ni\t你\t100\n";
+        let stale = "ni\t泥\t100\n";
+        install("0.7.9", stale).unwrap();
+        install("0.7.10", current).unwrap();
+        let receipt = fs::read(dir.join(MANIFEST_FILE)).unwrap();
+        assert!(install("0.7.9", stale).is_err());
+        assert!(install("0.7.10", stale).is_err());
+        install("0.7.10", current).unwrap();
+        assert_eq!(fs::read(dir.join(MANIFEST_FILE)).unwrap(), receipt);
+        assert_eq!(fs::read_to_string(dir.join(CURRENT_FILE)).unwrap(), current);
+        assert_eq!(installed_version_at(&dir).as_deref(), Some("0.7.10"));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn overlay_rejects_mismatched_receipts_and_retries_after_repair() {
+        let dir = scratch("repair");
+        let source = dir.join("download");
+        let current = dir.join(CURRENT_FILE);
+        let manifest = dir.join(MANIFEST_FILE);
+        let text = "ni\t你\t100\n";
+        let sha = format!("{:x}", Sha256::digest(text));
+        fs::write(&source, text).unwrap();
+        let install = || install_package_at(&dir, &source, "0.7.10", &sha).unwrap();
+        install();
+        assert_eq!(external_overlay_at(&current).unwrap().text, text);
+        // Still a well-formed table, even the byte count is identical.
+        fs::write(&current, "ni\t泥\t100\n").unwrap();
+        assert!(external_overlay_at(&current).is_none());
+        assert!(installed_version_at(&dir).is_none());
+        install();
+        assert_eq!(external_overlay_at(&current).unwrap().text, text);
+        fs::write(&manifest, b"partial").unwrap();
+        assert!(external_overlay_at(&current).is_none());
+        fs::remove_file(&manifest).unwrap();
+        assert!(external_overlay_at(&current).is_none());
+        install();
+        assert_eq!(external_overlay_at(&current).unwrap().text, text);
         fs::remove_dir_all(dir).unwrap();
     }
 
