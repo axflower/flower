@@ -61,6 +61,53 @@ fn shifted_digits_and_plus_are_symbols_not_candidate_or_page_keys() {
 }
 
 #[test]
+fn refresh_preserves_the_highlight_and_an_explicit_choice_in_a_url() {
+    for page_size in [1, 7] {
+        for refresh in ["script", "emoji", "prefix"] {
+            let mut r =
+                EngineRouter::from_lexicon_tsv("fa\t法\t100\nfa\t发\t90", page_size).unwrap();
+            if refresh == "prefix" {
+                r.set_host_prefix("中文");
+            } else {
+                r.set_host_prefix("https://site/");
+            }
+            for c in "fa".chars() {
+                r.process_key(KeyEvent::plain(Key::Char(c))).unwrap();
+            }
+            let key = if page_size == 1 {
+                Key::PageDown
+            } else {
+                Key::Down
+            };
+            r.process_key(KeyEvent::plain(key)).unwrap();
+            let expected = match refresh {
+                "script" => {
+                    assert!(r.test_key(toggle()).unwrap());
+                    r.process_key(toggle()).unwrap();
+                    "發"
+                }
+                "emoji" => {
+                    r.set_emoji_candidates(false);
+                    "发"
+                }
+                _ => {
+                    r.set_host_prefix("https://site/");
+                    "发"
+                }
+            };
+            assert_eq!(r.session().page(), usize::from(page_size == 1));
+            let update = r.process_key(KeyEvent::plain(Key::Enter)).unwrap();
+            assert_eq!(
+                update.commit.as_deref(),
+                Some(expected),
+                "{page_size} {refresh}"
+            );
+            assert_eq!(r.pending_learning()[0].text, "发");
+        }
+    }
+}
+
+#[test]
 fn toggle_preview_is_pure_and_preserves_caret_and_raw() {
     let mut r = router("zhongguo");
     let before = r.process_key(KeyEvent::plain(Key::Left)).unwrap();

@@ -749,14 +749,15 @@ impl PinyinSession {
         Ok(())
     }
 
-    /// Script changes are accepted only with an empty composition.
     /// Reprojects without changing raw input, confirmed identities or learning.
     pub fn project_chinese_script(&mut self, script: crate::ChineseScript) -> CompositionUpdate {
+        let selected = self.selected_identity();
         self.chinese_script = script;
         self.pending_learning.clear();
         self.pending_phrase_learning.clear();
         self.pending_promotions.clear();
         self.refresh_candidates();
+        self.restore_selected_identity(selected);
         self.snapshot(true)
     }
 
@@ -1529,19 +1530,30 @@ impl PinyinSession {
         self.candidates = order.iter().map(|&i| self.candidates[i].clone()).collect();
     }
 
-    fn selected_identity(&self) -> Option<RankingCandidate> {
+    fn selected_identity(&self) -> Option<(RankingCandidate, bool)> {
         let absolute = self.page_ranges.get(self.page)?.start + self.highlighted?;
-        self.choices.get(absolute).map(Self::ranking_candidate)
+        Some((
+            Self::ranking_candidate(self.choices.get(absolute)?),
+            self.navigated,
+        ))
     }
 
-    fn restore_selected_identity(&mut self, selected: Option<RankingCandidate>) {
-        let absolute = selected
-            .and_then(|identity| {
+    fn restore_selected_identity(&mut self, selected: Option<(RankingCandidate, bool)>) {
+        // Enter and punctuation distinguish navigation from the default highlight.
+        // Never transfer an explicit choice to a different word after filtering.
+        let (absolute, navigated) = selected
+            .and_then(|(identity, navigated)| {
                 self.choices
                     .iter()
-                    .position(|c| Self::ranking_candidate(c) == identity)
+                    .position(|c| {
+                        c.consumed == identity.consumed
+                            && c.candidate.text == identity.text
+                            && c.candidate.comment == identity.pinyin
+                    })
+                    .map(|index| (index, navigated))
             })
-            .unwrap_or(0);
+            .unwrap_or((0, false));
+        self.navigated = navigated;
         self.page = self
             .page_ranges
             .iter()
