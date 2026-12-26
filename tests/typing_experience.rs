@@ -83,6 +83,12 @@ fn uncertain_repairs_need_an_explicit_choice_and_a_successful_permitted_edit() {
 fn word_boundaries_and_adjoining_words_disambiguate_homophones() {
     for (context, raw, gold) in [
         ("", "dayuyanmoxing", "大语言模型"),
+        ("", "zhugongzuoshunli", "祝工作顺利"),
+        ("", "zhunigongzuoshunli", "祝你工作顺利"),
+        ("", "zhu'nin'zhoumoyukuai", "祝您周末愉快"),
+        ("", "qingchashoufujian", "请查收附件"),
+        ("", "qingquerenshoudao", "请确认收到"),
+        ("", "zhujiudian", "住酒店"),
         ("", "womenmingtianzailiaozhegewenti", "我们明天再聊这个问题"),
         ("", "wojintiandaole", "我今天到了"),
         ("", "womenmenkoujianba", "我们门口见吧"),

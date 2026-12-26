@@ -45,6 +45,38 @@ const SPLIT_WORD_PROMOTION_FLOOR: u32 = 1000;
 // A verb may be far below the per-syllable beam. Match both words before
 // pruning, using only full readings backed by the active dictionary.
 type Word = (&'static str, &'static str);
+const WISHES: &[Word] = &[
+    ("gong'zuo'shun'li", "工作顺利"),
+    ("shen'ti'jian'kang", "身体健康"),
+    ("yi'qie'shun'li", "一切顺利"),
+    ("zhou'mo'yu'kuai", "周末愉快"),
+    ("xin'nian'kuai'le", "新年快乐"),
+];
+
+// Courtesy phrases need the same early beam rescue as verbs. Their endings
+// are ordinary nouns and clauses, not restricted verb objects.
+const COURTESY: &[(Word, &[Word])] = &[
+    (("zhu", "祝"), WISHES),
+    (("zhu'ni", "祝你"), WISHES),
+    (("zhu'nin", "祝您"), WISHES),
+    (
+        ("qing'cha'shou", "请查收"),
+        &[
+            ("fu'jian", "附件"),
+            ("you'jian", "邮件"),
+            ("wen'jian", "文件"),
+        ],
+    ),
+    (
+        ("qing'que'ren", "请确认"),
+        &[
+            ("shou'dao", "收到"),
+            ("shi'jian", "时间"),
+            ("di'zhi", "地址"),
+        ],
+    ),
+];
+
 const OBJECTS: &[(Word, &[Word])] = &[
     (
         ("jian", "捡"),
@@ -358,21 +390,24 @@ const OBJECTS: &[(Word, &[Word])] = &[
     (("deng'dai", "等待"), &[("yan'shou", "验收")]),
 ];
 
+fn strip_reading<'a>(mut raw: &'a str, reading: &str) -> Option<&'a str> {
+    if raw.as_bytes().first() != reading.as_bytes().first() {
+        return None;
+    }
+    for syllable in reading.split('\'') {
+        let rest = raw.strip_prefix(syllable)?;
+        raw = rest.strip_prefix('\'').unwrap_or(rest);
+    }
+    Some(raw)
+}
+
 fn object_edges(raw: &str, mut emit: impl FnMut(Word, Word, usize)) {
-    for &(verb, objects) in OBJECTS {
-        let Some(rest) = raw.strip_prefix(verb.0) else {
+    for &(verb, objects) in OBJECTS.iter().chain(COURTESY) {
+        let Some(rest) = strip_reading(raw, verb.0) else {
             continue;
         };
-        let rest = rest.strip_prefix('\'').unwrap_or(rest);
         for &object in objects {
-            let mut tail = rest;
-            if object.0.split('\'').all(|part| {
-                let Some(after) = tail.strip_prefix(part) else {
-                    return false;
-                };
-                tail = after.strip_prefix('\'').unwrap_or(after);
-                true
-            }) {
+            if let Some(tail) = strip_reading(rest, object.0) {
                 emit(verb, object, raw.len() - tail.len());
             }
         }
@@ -596,7 +631,7 @@ impl DecodeCache {
 }
 
 fn is_object_pair(left: &LearningEvent, right: &LearningEvent) -> bool {
-    OBJECTS.iter().any(|&(verb, objects)| {
+    OBJECTS.iter().chain(COURTESY).any(|&(verb, objects)| {
         verb == (left.pinyin.as_str(), left.text.as_str())
             && objects.contains(&(right.pinyin.as_str(), right.text.as_str()))
     })
@@ -621,6 +656,7 @@ fn final_particle(text: &str) -> bool {
 fn object_pair_suffix(left_text: &str, pinyin: &str, text: &str) -> bool {
     OBJECTS
         .iter()
+        .chain(COURTESY)
         .any(|&(verb, objects)| left_text.ends_with(verb.1) && objects.contains(&(pinyin, text)))
 }
 
@@ -2069,7 +2105,7 @@ mod tests {
         let lexicon = Lexicon::builtin().unwrap();
         let mut seen = HashSet::new();
         let mut missing = Vec::new();
-        for &(verb, objects) in OBJECTS {
+        for &(verb, objects) in OBJECTS.iter().chain(COURTESY) {
             assert!(lexicon.contains_exact_pair(verb.0, verb.1));
             for &object in objects {
                 assert!(seen.insert((verb, object)));
@@ -2082,7 +2118,19 @@ mod tests {
         assert!(decode(&lexicon, "jianwangqiu")
             .iter()
             .any(|c| c.candidate.text == "捡网球" && c.events.len() == 2));
-        for raw in ["jianwq", "ji'anwangqiu", "jianwan'gqiu", "jwangqiu"] {
+        for raw in ["dengdaiyanshou", "deng'daiyanshou", "dengdai'yan'shou"] {
+            let mut matches = Vec::new();
+            object_edges(raw, |v, o, len| matches.push((v.1, o.1, len)));
+            assert_eq!(matches, [("等待", "验收", raw.len())]);
+        }
+        for raw in [
+            "jianwq",
+            "ji'anwangqiu",
+            "jianwan'gqiu",
+            "jwangqiu",
+            "den'gdaiyanshou",
+            "qingcha'sh'oufujian",
+        ] {
             object_edges(raw, |_, _, _| panic!("invalid pair for {raw}"));
         }
     }
