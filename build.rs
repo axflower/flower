@@ -11,10 +11,12 @@ use std::env;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// Project-maintained Latin/mixed vocabulary and emoticon rows, merged into the
-/// generated index. Both files use the same three-column TSV contract as the
-/// upstream dictionary, and their relative paths are the build-script inputs.
-const ENGLISH_TABLE: &str = "data/lexicon/english.tsv";
+/// Supplemental tables also shipped as independently updatable three-column TSV.
+const WORD_TABLES: &[&str] = &[
+    "data/lexicon/english.tsv",
+    "data/lexicon/mixed.tsv",
+    "data/lexicon/practical_phrases.tsv",
+];
 const KAOMOJI_TABLE: &str = "data/lexicon/kaomoji.tsv";
 
 fn main() {
@@ -42,19 +44,20 @@ fn main() {
     // live beside the generated dictionary. They are merged after `classify`,
     // so no emoticon row can inherit the everyday-phrase prior, and only the
     // emoticon table carries the flag the runtime filters and scores with.
-    for table in [ENGLISH_TABLE, KAOMOJI_TABLE] {
+    for table in WORD_TABLES {
         println!("cargo:rerun-if-changed={table}");
+        let supplemental = lexicon_index::parse(
+            &std::fs::read_to_string(table).unwrap_or_else(|e| panic!("read {table}: {e}")),
+        )
+        .unwrap_or_else(|e| panic!("parse {table}: {e:?}"));
+        lexicon_index::merge(&mut entries, supplemental);
     }
-    let mut supplemental = lexicon_index::parse(
-        &std::fs::read_to_string(ENGLISH_TABLE).expect("read builtin English and mixed table"),
-    )
-    .expect("parse builtin English and mixed table");
+    println!("cargo:rerun-if-changed={KAOMOJI_TABLE}");
     let mut emoticons =
         lexicon_index::parse(&std::fs::read_to_string(KAOMOJI_TABLE).expect("read emoticon table"))
             .expect("parse builtin emoticon table");
     lexicon_index::tag_emoji(&mut emoticons);
-    lexicon_index::merge(&mut supplemental, emoticons);
-    lexicon_index::merge(&mut entries, supplemental);
+    lexicon_index::merge(&mut entries, emoticons);
     let output = PathBuf::from(env::var_os("OUT_DIR").unwrap());
     // Weak lexical adjacency evidence only; ignore weights and never label this
     // list as corpus frequency. Select by distinct-word support, not Unicode

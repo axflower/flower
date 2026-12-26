@@ -5,6 +5,8 @@ data/pinyin/everyday_phrases.tsv -text
 data/ai/** -text
 data/chinese_conversion/** -text
 data/spoken_ranking/** -text
+data/lexicon/mixed.tsv -text
+data/lexicon/practical_phrases.tsv -text
 data/pinyin/coverage.json -text
 data/pinyin/phrases/** -text
 data/pinyin/categories/** -text

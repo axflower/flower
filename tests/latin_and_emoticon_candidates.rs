@@ -9,6 +9,55 @@ use flower::user_dictionary::UserDictionary;
 
 const EMOTICON: &str = "(●'◡'●)";
 
+#[test]
+fn supplemental_rows_are_in_the_production_index_and_commit() {
+    let lexicon = Lexicon::builtin().unwrap();
+    for (tsv, count) in [
+        (include_str!("../data/lexicon/mixed.tsv"), 52),
+        (include_str!("../data/lexicon/practical_phrases.tsv"), 120),
+    ] {
+        let mut words = std::collections::HashSet::new();
+        for row in flower_dict::entries(tsv) {
+            let row = row.unwrap();
+            assert!(words.insert(row.text), "duplicate {}", row.text);
+            let exact = lexicon.lookup(&row.pinyin.replace('\'', ""));
+            assert!(
+                exact
+                    .iter()
+                    .any(|c| c.text == row.text && c.comment == row.pinyin),
+                "{row:?}"
+            );
+        }
+        assert_eq!(words.len(), count);
+    }
+    for (raw, word) in [
+        ("sanddayin", "3D打印"),
+        ("asizhi", "A4纸"),
+        ("ctjiancha", "CT检查"),
+        ("ios'ban", "iOS版"),
+        ("dayuyanmoxing", "大语言模型"),
+        ("dyymx", "大语言模型"),
+        ("dayuymx", "大语言模型"),
+        ("huiyilianjie", "会议链接"),
+        ("cikugengxin", "词库更新"),
+        ("wuzhangaimoshi", "无障碍模式"),
+        ("qucanma", "取餐码"),
+        ("ditiechengchema", "地铁乘车码"),
+    ] {
+        let mut session = typed(raw);
+        let candidates = session.candidates_on_current_page();
+        let index = candidates
+            .iter()
+            .position(|c| c.text == word && !c.is_completion() && !c.is_spelling() && !c.is_ai())
+            .unwrap_or_else(|| panic!("{raw}: {candidates:?}"));
+        assert_eq!(
+            session.select_candidate(index).unwrap().commit.as_deref(),
+            Some(word)
+        );
+        assert!(!session.is_composing());
+    }
+}
+
 fn typed(raw: &str) -> PinyinSession {
     let mut session = PinyinSession::from_lexicon(Lexicon::builtin().unwrap(), 9).unwrap();
     for character in raw.chars() {
