@@ -171,19 +171,22 @@ impl RankingSnapshot {
     // Includes personal links and explicit phrase rules. Excludes the
     // much weaker two-character adjacency shared by unrelated phrases.
     pub(super) fn phrase_bonus(&self, prefix: &str, pinyin: &str, text: &str) -> i64 {
-        let local = phrase_link_bonus(prefix, text);
-        if self.links.is_empty() {
-            return local;
+        phrase_link_bonus(prefix, text) + self.personal_link_bonus(prefix, pinyin, text)
+    }
+
+    pub(super) fn personal_link_bonus(&self, prefix: &str, pinyin: &str, text: &str) -> i64 {
+        if self.links.is_empty() || prefix.is_empty() {
+            return 0;
         }
         let prefix = han_suffix(prefix);
         if prefix.is_empty() {
-            return local;
+            return 0;
         }
         // Confirmed words may follow an arbitrary verified host prefix. Match
         // a saved word suffix there without persisting longer host passages.
         // Small histories are common on first use. A bounded scan avoids
         // allocating three strings per suffix for every speculative edge.
-        let personal = if self.links.len() <= 32 {
+        if self.links.len() <= 32 {
             self.links
                 .iter()
                 .filter(|((left, reading, word), _)| {
@@ -206,8 +209,44 @@ impl RankingSnapshot {
                 })
                 .max()
                 .unwrap_or(0)
+        }
+    }
+
+    /// Rank only an existing longer dictionary row. The typed portion and
+    /// its reading must agree, and only an exact retained link may promote
+    /// the remainder. A frequent final word alone is not such a link.
+    pub(super) fn continuation_bonus(
+        &self,
+        leading: &super::Candidate,
+        reading: &str,
+        text: &str,
+    ) -> i64 {
+        if self.links.is_empty() {
+            return 0;
+        }
+        let Some(tail) = text.strip_prefix(&leading.text) else {
+            return 0;
         };
-        personal + local
+        let Some(pinyin) = reading
+            .strip_prefix(&leading.comment)
+            .and_then(|s| s.strip_prefix('\''))
+        else {
+            return 0;
+        };
+        let prefix = han_suffix(&leading.text);
+        if prefix.is_empty()
+            || matches!(
+                self.preferences.get(tail).and_then(|p| p.get(pinyin)),
+                Some(CandidatePreference::Hide | CandidatePreference::Lower)
+            )
+        {
+            return 0;
+        }
+        self.links
+            .get(&(prefix, pinyin, tail) as &dyn HistoryKey)
+            .map_or(0, |&(count, last)| {
+                count_bonus(count, 48) + recency(self.sequence, last, 96)
+            })
     }
 }
 

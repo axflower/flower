@@ -1417,7 +1417,7 @@ impl PinyinSession {
         };
         self.choices.splice(insertion..insertion, spelling);
         if self.raw_caret == self.raw.len() {
-            if let Some(completion) = self.local_completion() {
+            if let Some(completion) = self.local_completion(&prefix) {
                 let prefix: String = self.confirmed.iter().map(|c| c.text.as_str()).collect();
                 let output =
                     Self::candidate_output(self.chinese_script, &prefix, &completion.candidate);
@@ -1451,7 +1451,16 @@ impl PinyinSession {
         self.rebuild_pages();
     }
 
-    fn local_completion(&self) -> Option<Choice> {
+    fn local_completion(&self, prefix: &str) -> Option<Choice> {
+        // Compare evidence only inside each trie. An explicit pin still
+        // wins across tries, and personal phrases keep their own priority.
+        #[derive(Clone, Copy, Default, Eq, Ord, PartialEq, PartialOrd)]
+        struct Priority {
+            pinned: bool,
+            context: i64,
+            continuation: i64,
+            habit: i64,
+        }
         use super::CandidatePreference::{Hide, Lower, Pin};
         let leading = self.choices.iter().find(|c| {
             c.consumed == self.raw.len() && !c.candidate.is_spelling() && !c.candidate.is_ai()
@@ -1462,15 +1471,21 @@ impl PinyinSession {
             }) {
                 return None;
             }
-            match self
-                .ranking_snapshot
-                .as_ref()
-                .and_then(|s| s.preferences.get(text)?.get(reading))
-            {
-                Some(Hide | Lower) => None,
-                Some(Pin) => Some(true),
-                None => Some(false),
+            let Some(snapshot) = self.ranking_snapshot.as_ref() else {
+                return Some(Priority::default());
+            };
+            let action = snapshot.preferences.get(text).and_then(|p| p.get(reading));
+            if matches!(action, Some(Hide | Lower)) {
+                return None;
             }
+            Some(Priority {
+                pinned: action == Some(&Pin),
+                context: snapshot.personal_link_bonus(prefix, reading, text),
+                continuation: leading.map_or(0, |c| {
+                    snapshot.continuation_bonus(&c.candidate, reading, text)
+                }),
+                habit: snapshot.word_bonus(reading, text),
+            })
         };
         // Spend at most a quarter of this key's shared search budget on the
         // small personal trie. Return unused work to the builtin dictionary.
@@ -1482,14 +1497,14 @@ impl PinyinSession {
             budget.1 -= 1024 - allowance.1;
             found
         });
-        if let Some((true, choice)) = personal {
+        if let Some((Priority { pinned: true, .. }, choice)) = personal {
             return Some(choice);
         }
         let builtin = self
             .lexicon
             .completion_matching(&self.raw, &mut budget, priority);
         match (personal, builtin) {
-            (_, Some((true, pinned))) => Some(pinned),
+            (_, Some((Priority { pinned: true, .. }, pinned))) => Some(pinned),
             (Some((_, learned)), _) => Some(learned),
             (_, fallback) => fallback.map(|(_, choice)| choice),
         }

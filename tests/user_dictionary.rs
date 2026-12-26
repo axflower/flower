@@ -183,6 +183,60 @@ fn explicit_word_actions_survive_restart_without_learning_and_can_be_reversed() 
 }
 
 #[test]
+fn completion_links_survive_restart_but_respect_pause_hide_and_forget() {
+    use flower::engine::{CandidatePreference, Key, KeyEvent, PinyinSession};
+    use flower::user_dictionary::WordAction::{Forget, Prefer, Reset};
+
+    let fixture = Fixture::new();
+    let store = fixture.store();
+    let completion = || {
+        let data = fixture.store().load_for_input().unwrap();
+        let mut s = PinyinSession::from_lexicon_tsv(
+            "shu'ju'ku\t数据库\t100\nshu'ju'ku'cha'xun\t数据库查询\t1000\nshu'ju'ku'bei'fen\t数据库备份\t10", 7
+        ).unwrap();
+        s.set_ranking_snapshot(std::sync::Arc::new(data.ranking_snapshot()));
+        for ch in "shujuku".chars() {
+            s.process_key(KeyEvent::plain(Key::Char(ch))).unwrap();
+        }
+        assert_eq!(s.candidates()[0].text, "数据库");
+        s.candidates()
+            .iter()
+            .find(|c| c.is_completion())
+            .unwrap()
+            .text
+            .clone()
+    };
+    assert_eq!(completion(), "数据库查询");
+    store
+        .commit_selection_if_generation(
+            0,
+            &[],
+            &[],
+            &[LearningEvent {
+                pinyin: "bei'fen".into(),
+                text: "备份".into(),
+            }],
+            "数据库",
+        )
+        .unwrap();
+    assert_eq!(completion(), "数据库备份");
+    store.set_history_paused(true).unwrap();
+    assert_eq!(completion(), "数据库查询");
+    store.set_history_paused(false).unwrap();
+    assert_eq!(completion(), "数据库备份");
+    for action in [CandidatePreference::Hide, CandidatePreference::Lower] {
+        store
+            .manage_word("bei'fen", "备份", Prefer(action))
+            .unwrap();
+        assert_eq!(completion(), "数据库查询");
+        store.manage_word("bei'fen", "备份", Reset).unwrap();
+        assert_eq!(completion(), "数据库备份");
+    }
+    store.manage_word("bei'fen", "备份", Forget).unwrap();
+    assert_eq!(completion(), "数据库查询");
+}
+
+#[test]
 fn pause_hides_learned_suggestions_without_changing_user_choices() {
     use flower::engine::CandidatePreference::Pin;
     use flower::user_dictionary::WordAction::{Add, Prefer};

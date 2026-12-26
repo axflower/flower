@@ -111,6 +111,137 @@ fn matching_personal_phrases_and_explicit_pins_win_the_single_completion_slot() 
 }
 
 #[test]
+fn learned_completion_ranks_whole_words_and_uses_only_current_context() {
+    use flower::engine::{CandidatePreference, LearningEvent};
+    use flower::user_dictionary::{PreferredWord, UserDictionary};
+    let words = "xiang'mu'zu\t项目组\t1000\nxiang'mu'zu'cheng'yuan\t项目组成员\t8000\nxiang'mu'zu'li'hui\t项目组例会\t10\nxiang'mu'zu'zhou'bao\t项目组周报\t20";
+    let mut data = UserDictionary::default();
+    let remember = |d: &mut UserDictionary, prefix: &str, pinyin: &str, text: &str| {
+        d.remember_selection(
+            &[LearningEvent {
+                pinyin: pinyin.into(),
+                text: text.into(),
+            }],
+            prefix,
+        )
+        .unwrap();
+    };
+    let compose = |d: &UserDictionary, prefix: &str| {
+        let mut r = EngineRouter::from_lexicon_tsv(words, 7).unwrap();
+        r.set_ranking_snapshot(std::sync::Arc::new(d.ranking_snapshot()));
+        r.set_host_prefix(prefix);
+        type_into(&mut r, "xiangmuzu");
+        assert_eq!(r.session().candidates_on_current_page()[0].text, "项目组");
+        r
+    };
+    assert_eq!(select_completion(&mut compose(&data, "")), "项目组成员");
+    remember(&mut data, "参加", "xiang'mu'zu'li'hui", "项目组例会");
+    for _ in 0..5 {
+        remember(&mut data, "提交", "xiang'mu'zu'zhou'bao", "项目组周报");
+    }
+    for (prefix, want) in [
+        ("", "项目组周报"),
+        ("请提交", "项目组周报"),
+        ("准备参加", "项目组例会"),
+        ("参加。", "项目组周报"),
+    ] {
+        assert_eq!(
+            select_completion(&mut compose(&data, prefix)),
+            want,
+            "{prefix}"
+        );
+    }
+    let mut r = compose(&data, "参加");
+    r.set_host_prefix("提交");
+    assert_eq!(select_completion(&mut r), "项目组周报");
+    for preference in [
+        CandidatePreference::Hide,
+        CandidatePreference::Lower,
+        CandidatePreference::Pin,
+    ] {
+        data.preferences = vec![PreferredWord {
+            pinyin: "xiang'mu'zu'li'hui".into(),
+            text: "项目组例会".into(),
+            preference,
+        }];
+        let (prefix, want) = if preference == CandidatePreference::Pin {
+            ("提交", "项目组例会")
+        } else {
+            ("参加", "项目组周报")
+        };
+        assert_eq!(select_completion(&mut compose(&data, prefix)), want);
+    }
+}
+
+#[test]
+fn learned_completion_uses_real_dictionary_continuations_and_never_invents_one() {
+    use flower::engine::LearningEvent;
+    use flower::user_dictionary::UserDictionary;
+    let lexicon = Lexicon::builtin().unwrap();
+    let mut mismatches = Vec::new();
+    for (raw, leading, pinyin, next) in [
+        ("shujuku", "数据库", "bei'fen", "备份"),
+        ("bangongshi", "办公室", "ban'jia", "搬家"),
+        ("shurufa", "输入法", "pei'zhi", "配置"),
+        ("hulianwang", "互联网", "an'quan", "安全"),
+        ("tushuguan", "图书馆", "guan'zhang", "馆长"),
+        ("huiyishi", "会议室", "yu'yue", "预约"),
+    ] {
+        let mut data = UserDictionary::default();
+        let compose = |d: &UserDictionary| {
+            let mut r = EngineRouter::from_lexicon(lexicon.clone(), 7).unwrap();
+            r.set_ranking_snapshot(std::sync::Arc::new(d.ranking_snapshot()));
+            type_into(&mut r, raw);
+            assert_eq!(r.session().candidates_on_current_page()[0].text, leading);
+            select_completion(&mut r)
+        };
+        let original = compose(&data);
+        if leading == "办公室" {
+            // Existing semantic filters reject this link. A word count alone
+            // must not introduce a continuation the context never retained.
+            data.remember_selection(
+                &[LearningEvent {
+                    pinyin: "dian'hua".into(),
+                    text: "电话".into(),
+                }],
+                leading,
+            )
+            .unwrap();
+            assert!(data.word_links.is_empty());
+            assert_eq!(compose(&data), original);
+        }
+        let mut select = |pinyin: &str, text: &str| {
+            data.remember_selection(
+                &[LearningEvent {
+                    pinyin: pinyin.into(),
+                    text: text.into(),
+                }],
+                leading,
+            )
+            .unwrap();
+        };
+        for _ in 0..2 {
+            select(pinyin, next);
+        }
+        // This stronger, more recent association has no dictionary completion.
+        for _ in 0..5 {
+            select("lan'jing'xing", "蓝鲸星");
+        }
+        assert!(
+            data.word_links.iter().any(|w| w.text == next),
+            "{leading} -> {next}"
+        );
+        let actual = compose(&data);
+        let wanted = format!("{leading}{next}");
+        eprintln!("{raw} {original} -> {actual}, expected {wanted}");
+        if actual != wanted {
+            mismatches.push((actual, wanted));
+        }
+    }
+    assert!(mismatches.is_empty(), "{mismatches:?}");
+}
+
+#[test]
 fn a_busy_personal_trie_cannot_starve_builtin_completion() {
     let mut personal = String::new();
     for i in 0..600u32 {
