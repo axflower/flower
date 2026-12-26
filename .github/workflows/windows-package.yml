@@ -31,16 +31,20 @@ jobs:
         shell: pwsh
         run: cargo fmt --all -- --check
 
+      # The packaging tests resolve flower-dict via offline Cargo metadata.
+      - name: Fetch locked dependencies
+        run: cargo fetch --locked
+
+      - name: Python packaging and installer boundary tests
+        shell: pwsh
+        run: python -m unittest -v scripts/test_package.py scripts/test_installer.py scripts/test_package_lexicon.py
+
       - name: Rust tests as a standard user
         run: python .github/scripts/windows-tests.py
 
       - name: Strict Clippy
         shell: pwsh
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
-
-      - name: Python packaging and installer boundary tests
-        shell: pwsh
-        run: python -m unittest -v scripts/test_package.py scripts/test_installer.py scripts/test_package_lexicon.py
 
       - name: Build ZIP package
         shell: pwsh
