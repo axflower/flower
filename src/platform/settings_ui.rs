@@ -285,6 +285,8 @@ fn category_controls(c: SettingsControls) -> [Vec<HWND>; 5] {
             c.pause_history,
             c.learning_hint,
             c.clear_learning,
+            c.backup,
+            c.restore,
             c.emoji_candidates,
             c.update_lexicon,
             c.domain_combo,
@@ -618,6 +620,8 @@ const WORD_EDIT_ID: i32 = 128;
 const WORD_ACTION_ID: i32 = 129;
 const WORD_APPLY_ID: i32 = 130;
 const PAUSE_HISTORY_ID: i32 = 131;
+const BACKUP_ID: i32 = 132;
+const RESTORE_ID: i32 = 133;
 
 const WORD_ACTIONS: &[(&str, crate::user_dictionary::WordAction)] = {
     use crate::engine::CandidatePreference::*;
@@ -959,7 +963,7 @@ fn settings_key_route(
         match unsafe { GetDlgCtrlID(message.hwnd) } {
             WORD_EDIT_ID | WORD_ACTION_ID | WORD_APPLY_ID => WORD_APPLY_ID,
             id @ (CANCEL_BUTTON_ID | CLEAR_LEARNING_ID | LEARNING_ID | PAUSE_HISTORY_ID
-            | DOMAIN_ENABLED_ID | UPDATE_LEXICON_ID) => id,
+            | DOMAIN_ENABLED_ID | BACKUP_ID | RESTORE_ID | UPDATE_LEXICON_ID) => id,
             id @ (390
             | 391
             | 392
@@ -1190,6 +1194,8 @@ struct SettingsControls {
     learning: HWND,
     pause_history: HWND,
     clear_learning: HWND,
+    backup: HWND,
+    restore: HWND,
     emoji_candidates: HWND,
     update_lexicon: HWND,
     domain_combo: HWND,
@@ -1251,6 +1257,8 @@ impl Default for SettingsControls {
             learning: HWND::default(),
             pause_history: HWND::default(),
             clear_learning: HWND::default(),
+            backup: HWND::default(),
+            restore: HWND::default(),
             emoji_candidates: HWND::default(),
             update_lexicon: HWND::default(),
             domain_combo: HWND::default(),
@@ -1444,6 +1452,8 @@ unsafe fn handle_settings_message(
                 control_id,
                 LEARNING_ID
                     | PAUSE_HISTORY_ID
+                    | BACKUP_ID
+                    | RESTORE_ID
                     | CLEAR_LEARNING_ID
                     | DOMAIN_ENABLED_ID
                     | WORD_APPLY_ID
@@ -2108,6 +2118,18 @@ fn initialize_controls(hwnd: HWND, state: &RefCell<SettingsUiState>) -> Result<(
             windows::Win32::UI::WindowsAndMessaging::BS_AUTOCHECKBOX as u32,
         ),
         (
+            BACKUP_ID,
+            windows::core::w!("BUTTON"),
+            windows::core::w!("备份词典…"),
+            windows::Win32::UI::WindowsAndMessaging::BS_OWNERDRAW as u32,
+        ),
+        (
+            RESTORE_ID,
+            windows::core::w!("BUTTON"),
+            windows::core::w!("恢复词典…"),
+            windows::Win32::UI::WindowsAndMessaging::BS_OWNERDRAW as u32,
+        ),
+        (
             CLEAR_LEARNING_ID,
             windows::core::w!("BUTTON"),
             windows::core::w!("清空学习记录…"),
@@ -2151,6 +2173,8 @@ fn initialize_controls(hwnd: HWND, state: &RefCell<SettingsUiState>) -> Result<(
             LEARNING_ID => controls.learning = control,
             PAUSE_HISTORY_ID => controls.pause_history = control,
             CLEAR_LEARNING_ID => controls.clear_learning = control,
+            BACKUP_ID => controls.backup = control,
+            RESTORE_ID => controls.restore = control,
             DOMAIN_COMBO_ID => controls.domain_combo = control,
             DOMAIN_ENABLED_ID => controls.domain_enabled = control,
             _ => controls.dictionary_status = control,
@@ -2162,6 +2186,8 @@ fn initialize_controls(hwnd: HWND, state: &RefCell<SettingsUiState>) -> Result<(
             c.learning,
             c.pause_history,
             c.clear_learning,
+            c.backup,
+            c.restore,
             c.domain_combo,
             c.domain_enabled,
             c.word_edit,
@@ -2417,51 +2443,40 @@ fn apply_layout(state: &RefCell<SettingsUiState>, dpi: u32) {
     layout_controls(state, dpi);
 }
 
-fn set_control_rect(
-    control: HWND,
-    x: i32,
-    y: i32,
-    width: i32,
-    height: i32,
-    dpi: u32,
-) -> Result<(), WindowsError> {
-    if control.is_invalid() {
-        return Ok(());
-    }
-    unsafe {
-        MoveWindow(
-            control,
-            scaled(x, dpi),
-            scaled(y, dpi),
-            scaled(width, dpi),
-            scaled(height, dpi),
-            TRUE,
-        )
-    }
-}
-
 fn layout_controls(state: &RefCell<SettingsUiState>, dpi: u32) {
+    use windows::Win32::UI::WindowsAndMessaging::{GetClientRect, GetParent, GWL_STYLE};
     let Ok(controls) = state.try_borrow().map(|state| state.controls) else {
         return;
     };
-    // Win32 is called only after the state borrow has ended.
+    // Keyboard traversal cannot reveal both sides of a control wider than
+    // the viewport. Keep noninteractive labels on the scrollable canvas.
+    let mut client = RECT::default();
+    let available = unsafe { GetParent(controls.save_button) }
+        .and_then(|hwnd| unsafe { GetClientRect(hwnd, &mut client) })
+        .map(|_| client.right - 2 * scaled(8, dpi))
+        .ok()
+        .filter(|width| *width > 0)
+        .unwrap_or(i32::MAX);
     for (control, rect) in control_layout(controls) {
-        if !control.is_invalid() {
-            if controls.scroll_x == 0 && controls.scroll_y == 0 {
-                let _ = set_control_rect(control, rect[0], rect[1], rect[2], rect[3], dpi);
-            } else {
-                let _ = unsafe {
-                    MoveWindow(
-                        control,
-                        scaled(rect[0], dpi) - controls.scroll_x,
-                        scaled(rect[1], dpi) - controls.scroll_y,
-                        scaled(rect[2], dpi),
-                        scaled(rect[3], dpi),
-                        TRUE,
-                    )
-                };
-            }
+        if control.is_invalid() {
+            continue;
         }
+        let mut width = scaled(rect[2], dpi);
+        if width > available
+            && unsafe { GetWindowLongPtrW(control, GWL_STYLE) } as u32 & WS_TABSTOP.0 != 0
+        {
+            width = available;
+        }
+        let _ = unsafe {
+            MoveWindow(
+                control,
+                scaled(rect[0], dpi) - controls.scroll_x,
+                scaled(rect[1], dpi) - controls.scroll_y,
+                width,
+                scaled(rect[3], dpi),
+                TRUE,
+            )
+        };
     }
 }
 
@@ -2634,8 +2649,10 @@ fn control_layout(c: SettingsControls) -> Vec<(HWND, [i32; 4])> {
         (c.skin_preview, [216, 356, 614, 88]),
         (c.learning, [216, 98, 294, 30]),
         (c.pause_history, [216, 132, 294, 30]),
-        (c.learning_hint, [216, 172, 294, 96]),
-        (c.clear_learning, [216, 278, 182, 36]),
+        (c.learning_hint, [216, 166, 294, 66]),
+        (c.backup, [216, 236, 141, 34]),
+        (c.restore, [369, 236, 141, 34]),
+        (c.clear_learning, [216, 278, 294, 34]),
         (c.emoji_candidates, [216, 320, 182, 28]),
         (c.update_lexicon, [408, 318, 120, 32]),
         (c.headings[5], [536, 98, 290, 30]),
@@ -2752,6 +2769,8 @@ fn replace_font(state: &RefCell<SettingsUiState>, dpi: u32) -> Result<(), Window
         controls.learning,
         controls.pause_history,
         controls.clear_learning,
+        controls.backup,
+        controls.restore,
         controls.emoji_candidates,
         controls.update_lexicon,
         controls.domain_combo,
@@ -2994,6 +3013,8 @@ fn start_initial_dictionary(hwnd: HWND, state: &RefCell<SettingsUiState>) {
             c.learning,
             c.pause_history,
             c.clear_learning,
+            c.backup,
+            c.restore,
         ]
     } {
         unsafe {
@@ -3059,6 +3080,8 @@ fn render_dictionary(hwnd: HWND, state: &RefCell<SettingsUiState>, result: Dicti
         controls.word_edit,
         controls.word_action,
         controls.word_apply,
+        controls.backup,
+        controls.restore,
     ] {
         unsafe {
             let _ = windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow(
@@ -3200,6 +3223,172 @@ fn render_dictionary(hwnd: HWND, state: &RefCell<SettingsUiState>, result: Dicti
     }
 }
 
+fn select_backup_file(hwnd: HWND, restore: bool) -> Result<Option<std::path::PathBuf>, String> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+    use windows::core::PWSTR;
+    use windows::Win32::UI::Controls::Dialogs::{
+        CommDlgExtendedError, GetOpenFileNameW, GetSaveFileNameW, OFN_DONTADDTORECENT,
+        OFN_EXPLORER, OFN_FILEMUSTEXIST, OFN_HIDEREADONLY, OFN_NOCHANGEDIR, OFN_NODEREFERENCELINKS,
+        OFN_NOTESTFILECREATE, OFN_PATHMUSTEXIST, OPENFILENAMEW,
+    };
+
+    let mut buffer = vec![0u16; 32768];
+    let mut flags = OFN_EXPLORER
+        | OFN_NOCHANGEDIR
+        | OFN_HIDEREADONLY
+        | OFN_PATHMUSTEXIST
+        | OFN_DONTADDTORECENT
+        | OFN_NODEREFERENCELINKS;
+    let title = if restore {
+        flags |= OFN_FILEMUSTEXIST;
+        windows::core::w!("选择要恢复的 Flower 词典备份")
+    } else {
+        // The store alone creates files, and never replaces an existing one.
+        flags |= OFN_NOTESTFILECREATE;
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let name = wide_null(&format!("Flower-{stamp}.flowerbak"));
+        buffer[..name.len()].copy_from_slice(&name);
+        windows::core::w!("备份 Flower 词典到新文件（含未加密的学习历史）")
+    };
+    let mut dialog = OPENFILENAMEW {
+        lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
+        hwndOwner: hwnd,
+        lpstrTitle: title,
+        lpstrFilter: windows::core::w!("Flower 词典备份 (*.flowerbak)\0*.flowerbak\0"),
+        nFilterIndex: 1,
+        lpstrFile: PWSTR(buffer.as_mut_ptr()),
+        nMaxFile: buffer.len() as u32,
+        Flags: flags,
+        ..Default::default()
+    };
+    // SAFETY: both dialogs are modal. All strings, the owner and the writable
+    // UTF-16 buffer remain live until the native call returns.
+    let ok = unsafe {
+        if restore {
+            GetOpenFileNameW(&mut dialog)
+        } else {
+            GetSaveFileNameW(&mut dialog)
+        }
+    }
+    .as_bool();
+    if !ok {
+        return if unsafe { CommDlgExtendedError() }.0 == 0 {
+            Ok(None)
+        } else {
+            Err("无法打开词典文件选择窗口。".into())
+        };
+    }
+    let count = buffer
+        .iter()
+        .position(|ch| *ch == 0)
+        .filter(|n| *n != 0)
+        .ok_or("未选择有效文件。")?;
+    let mut path = std::path::PathBuf::from(OsString::from_wide(&buffer[..count]));
+    if !restore
+        && !path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("flowerbak"))
+    {
+        let mut name = path.into_os_string();
+        name.push(".flowerbak");
+        path = name.into();
+    }
+    Ok(Some(path))
+}
+
+fn dictionary_file_error(error: crate::user_dictionary::DictionaryError) -> String {
+    use crate::user_dictionary::DictionaryError::*;
+    match error {
+        BackupMismatch => "文件校验失败，请使用完整、未损坏的词典备份。",
+        InvalidData | UnsupportedVersion => "词典或备份内容无效，或格式版本不受支持。",
+        MissingDictionary => "还没有已保存的用户词典，请先添加个人词或保存学习设置。",
+        Io(ref e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            "文件已存在。请重新备份，选择一个新文件名。"
+        }
+        UnsafePath => "请选择本机磁盘上的普通文件。",
+        LimitExceeded => "词典或备份超过容量上限。",
+        _ => "操作失败，请检查词典是否被占用，以及文件访问权限和剩余磁盘空间。",
+    }
+    .to_owned()
+}
+
+fn restore_after_confirmation(
+    store: &DictionaryStore,
+    source: &std::path::Path,
+    confirm: impl FnOnce(&str) -> bool,
+) -> Result<Option<String>, String> {
+    let snapshot = DictionaryStore::inspect_backup(source).map_err(dictionary_file_error)?;
+    let prompt = format!(
+        "已校验备份。个人词 {} 条，专业词库 {} 个，自动词 {} 条，排序记录 {} 条。\n\n\
+         将替换整份用户词典，包括学习历史、偏好和开关。已有词典会先保存为恢复副本。\n\n\
+         请仅使用可信文件。确定恢复吗？",
+        snapshot.entries.len(),
+        snapshot.domains.len(),
+        snapshot.auto_phrases.len(),
+        snapshot.rankings.len()
+    );
+    if !confirm(&prompt) {
+        return Ok(None);
+    }
+    let recovery = store
+        .restore_snapshot(snapshot)
+        .map_err(dictionary_file_error)?;
+    let mut result = String::from("已恢复词典。请重新切换到 Flower。");
+    if let Some(path) = recovery {
+        result.push_str(&format!("\n\n恢复前的词典保存在\n{}", path.display()));
+    }
+    Ok(Some(result))
+}
+
+fn dictionary_file_action(hwnd: HWND, state: &RefCell<SettingsUiState>, restore: bool) {
+    let result = (|| {
+        let Some(path) = select_backup_file(hwnd, restore)? else {
+            return Ok(None);
+        };
+        if !window_is_owned(hwnd, state) {
+            return Ok(None);
+        }
+        let store = state.borrow().dictionary_store.clone();
+        if restore {
+            restore_after_confirmation(&store, &path, |prompt| {
+                message_box(
+                    hwnd,
+                    prompt,
+                    "恢复 Flower 词典",
+                    MB_YESNO | windows::Win32::UI::WindowsAndMessaging::MB_DEFBUTTON2,
+                ) == IDYES
+                    && window_is_owned(hwnd, state)
+            })
+        } else {
+            store.backup(&path).map_err(dictionary_file_error)?;
+            Ok(Some(format!(
+                "已备份完整词典。文件含未加密的学习历史，请妥善保管。\n\n{}",
+                path.display()
+            )))
+        }
+    })();
+    if !window_is_owned(hwnd, state) {
+        return;
+    }
+    match result {
+        Ok(Some(message)) => {
+            if restore {
+                refresh_dictionary(hwnd, state);
+                let _ =
+                    set_control_text(hwnd, NOTICE_ID, "已恢复用户词典，重新切换 Flower 后生效。");
+            }
+            message_box(hwnd, &message, "Flower 词典", MB_OK);
+        }
+        Err(error) => {
+            message_box(hwnd, &error, "Flower 词典", MB_OK | MB_ICONERROR);
+        }
+        Ok(None) => {}
+    }
+}
+
 fn dictionary_action(hwnd: HWND, state: &RefCell<SettingsUiState>, id: i32) {
     if !state.try_borrow().is_ok_and(|state| state.dictionary_ready) {
         return;
@@ -3210,6 +3399,10 @@ fn dictionary_action(hwnd: HWND, state: &RefCell<SettingsUiState>, id: i32) {
     let Ok(controls) = state.try_borrow().map(|state| state.controls) else {
         return;
     };
+    if matches!(id, BACKUP_ID | RESTORE_ID) {
+        dictionary_file_action(hwnd, state, id == RESTORE_ID);
+        return;
+    }
     if id == WORD_APPLY_ID {
         use crate::user_dictionary::WordAction::{Delete, Forget};
         let result = (|| -> Result<bool, String> {
@@ -4235,6 +4428,50 @@ mod tests {
     }
 
     #[test]
+    fn settings_restore_honors_cancel_and_applies_only_the_reviewed_backup() {
+        let dir = std::env::temp_dir().join(format!(
+            "flower-settings-restore-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let store = DictionaryStore::new(dir.join("dictionary.json"));
+        let backup = dir.join("词典备份.flowerbak");
+        store
+            .manage_word("xiao yu", "小宇", crate::user_dictionary::WordAction::Add)
+            .unwrap();
+        store.backup(&backup).unwrap();
+        store.set_history_paused(true).unwrap();
+        let before = std::fs::read(store.path()).unwrap();
+        let cancelled = restore_after_confirmation(&store, &backup, |prompt| {
+            assert!(prompt.contains("个人词 1 条"));
+            assert!(!prompt.contains("小宇"));
+            false
+        })
+        .unwrap();
+        assert_eq!(cancelled, None);
+        assert_eq!(std::fs::read(store.path()).unwrap(), before);
+        let done = restore_after_confirmation(&store, &backup, |_| {
+            // This path no longer refers to the archive that was previewed.
+            std::fs::write(&backup, b"changed during preview").unwrap();
+            true
+        })
+        .unwrap()
+        .unwrap();
+        assert!(done.contains("before-restore-"));
+        assert!(!store.load().unwrap().history_paused);
+        assert!(restore_after_confirmation(&store, &backup, |_| panic!(
+            "invalid archive must not prompt"
+        ))
+        .is_err());
+        assert!(dictionary_file_error(store.backup(&backup).unwrap_err()).contains("已存在"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn settings_layout_stays_in_client_at_supported_dpis() {
         for dpi in [96, 120, 144, 192, 240, 480] {
             for (_, [x, y, width, height]) in control_layout(SettingsControls::default()) {
@@ -4557,6 +4794,8 @@ mod tests {
                 c.learning,
                 c.pause_history,
                 c.clear_learning,
+                c.backup,
+                c.restore,
                 c.domain_combo,
                 c.domain_enabled,
             ]
@@ -4575,6 +4814,8 @@ mod tests {
             LEARNING_ID,
             PAUSE_HISTORY_ID,
             CLEAR_LEARNING_ID,
+            BACKUP_ID,
+            RESTORE_ID,
             DOMAIN_ENABLED_ID,
         ] {
             dictionary_action(preview.hwnd, preview.state.as_ref(), id);
@@ -4774,6 +5015,8 @@ mod tests {
             LEARNING_ID,
             PAUSE_HISTORY_ID,
             CLEAR_LEARNING_ID,
+            BACKUP_ID,
+            RESTORE_ID,
             DOMAIN_ENABLED_ID,
         ] {
             dictionary_action(preview.hwnd, preview.state.as_ref(), id);
@@ -5223,6 +5466,8 @@ mod tests {
         for (target, expected) in [
             (controls.cancel_button, CANCEL_BUTTON_ID),
             (controls.clear_learning, CLEAR_LEARNING_ID),
+            (controls.backup, BACKUP_ID),
+            (controls.restore, RESTORE_ID),
             (controls.page_edit, SAVE_BUTTON_ID),
             (controls.save_button, SAVE_BUTTON_ID),
             (controls.categories[2], CATEGORY_ID + 2),
@@ -5232,7 +5477,7 @@ mod tests {
             (controls.model_api_settings, 392),
             (controls.restore_send_confirmation, 391),
         ] {
-            if target == controls.clear_learning {
+            if [controls.clear_learning, controls.backup, controls.restore].contains(&target) {
                 show_category(state, 3);
             } else if target == controls.reset_shortcuts || target == controls.shortcuts[2] {
                 show_category(state, 2);
@@ -5498,6 +5743,9 @@ mod tests {
             c.shortcuts[0],
             c.shortcuts[1],
             c.shortcuts[2],
+            c.backup,
+            c.restore,
+            c.pause_history,
             c.online_settings,
             c.model_api_settings,
             c.ai_correction,

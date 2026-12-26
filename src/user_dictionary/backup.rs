@@ -68,7 +68,15 @@ impl DictionaryStore {
     /// separate recovery copy. The caller must obtain explicit confirmation.
     /// Return None for the first install, where there was no store to preserve.
     pub fn restore_backup(&self, source: &Path) -> Result<Option<PathBuf>, DictionaryError> {
-        let mut incoming = read_backup(source)?;
+        self.restore_snapshot(read_backup(source)?)
+    }
+
+    // Apply exactly the snapshot previewed in the settings dialog. Reopening
+    // its path after confirmation could restore a different archive.
+    pub(crate) fn restore_snapshot(
+        &self,
+        mut incoming: UserDictionary,
+    ) -> Result<Option<PathBuf>, DictionaryError> {
         incoming.word_links.retain(supported_link);
         self.with_write_lock(|path| {
             let original = match read_bounded(path) {
