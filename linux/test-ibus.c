@@ -159,6 +159,23 @@ int main(void)
     g_assert_cmpuint(state.commit_count, ==, 3);
     g_assert_cmpstr(state.preedit, ==, "");
 
+    key(context, IBUS_KEY_N, IBUS_LOCK_MASK, FALSE);
+    key(context, IBUS_KEY_n, 0, TRUE);
+    key(context, IBUS_KEY_i, 0, TRUE);
+    key(context, IBUS_KEY_N, IBUS_LOCK_MASK, TRUE);
+    g_assert_cmpstr(state.commit, ==, "niN");
+    g_assert_cmpuint(state.commit_count, ==, 4);
+
+    key(context, IBUS_KEY_s, 0, TRUE);
+    key(context, IBUS_KEY_h, 0, TRUE);
+    key(context, IBUS_KEY_i, 0, TRUE);
+    key(context, IBUS_KEY_KP_Add, IBUS_SHIFT_MASK, FALSE);
+    key(context, IBUS_KEY_KP_Add, 0, TRUE);
+    g_assert_cmpuint(state.cursor, ==, 2);
+    key(context, IBUS_KEY_2, IBUS_SHIFT_MASK, TRUE);
+    g_assert_cmpstr(state.commit, ==, state.page_two[1]);
+    g_assert_cmpuint(state.commit_count, ==, 5);
+
     ibus_input_context_focus_out(context);
     g_free(state.preedit);
     g_free(state.commit);

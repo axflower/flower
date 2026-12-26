@@ -142,6 +142,51 @@ fn ibus_punctuation_zero_and_paging_reach_the_engine() {
 }
 
 #[test]
+fn shifted_keypad_paging_shortcuts_stay_with_the_host() {
+    for (vk, keysym) in [(0x6b, 0xffab), (0x6d, 0xffad)] {
+        assert_eq!(map_windows_virtual_key(vk, Modifiers::SHIFT), None);
+        assert_eq!(ibus_input::map_key(keysym, 1), None);
+        assert_eq!(
+            map_windows_virtual_key(vk, Modifiers::NONE),
+            ibus_input::map_key(keysym, 0)
+        );
+    }
+}
+
+#[test]
+fn ibus_layout_resolved_digits_and_symbols_are_not_shifted_twice() {
+    for (symbol, expected) in [('2', "泥"), ('@', "你@"), ('!', "你！")] {
+        let mut r = flower::EngineRouter::from_lexicon_tsv("ni\t你\t100\nni\t泥\t90", 7).unwrap();
+        for c in "ni".chars() {
+            ibus_input::process_key(&mut r, c.into(), 0).unwrap();
+        }
+        let event = ibus_input::process_key(&mut r, symbol.into(), 1).unwrap();
+        assert_eq!(event.commit.as_deref(), Some(expected));
+        assert!(!r.is_composing());
+    }
+}
+
+#[test]
+fn ibus_caps_lock_preserves_case_and_unfinished_spelling() {
+    let mut r = flower::EngineRouter::from_lexicon_tsv("ni\t你\t100", 7).unwrap();
+    for (symbol, mask) in [('N', 2), ('n', 3), ('N', 0)] {
+        assert!(ibus_input::process_key(&mut r, symbol.into(), mask).is_none());
+        assert!(!r.is_composing());
+        for c in "ni".chars() {
+            ibus_input::process_key(&mut r, c.into(), 0).unwrap();
+        }
+        for flag in [1 << 2, 1 << 3, 1 << 6, 1 << 30] {
+            assert!(ibus_input::process_key(&mut r, symbol.into(), mask | flag).is_none());
+            assert_eq!(r.pending_input(), "ni");
+        }
+        let event = ibus_input::process_key(&mut r, symbol.into(), mask).unwrap();
+        assert_eq!(event.commit, Some(format!("ni{symbol}")));
+        assert!(!r.is_composing());
+        assert!(r.pending_learning().is_empty() && r.pending_promotions().is_empty());
+    }
+}
+
+#[test]
 fn ibus_leaves_idle_separators_in_the_host() {
     let mut router = flower::EngineRouter::from_lexicon_tsv("ni\t你\t100", 9).unwrap();
     for c in "3.14 12:30 // \\ _".chars() {

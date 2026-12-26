@@ -1,4 +1,5 @@
 use flower::{CompositionUpdate, EngineError, EngineRouter, Key, KeyEvent, Modifiers, Settings};
+use std::ffi::CString;
 
 pub(super) fn new_router(settings: &Settings) -> Result<EngineRouter, EngineError> {
     let mut router = EngineRouter::with_page_size(settings.candidate_page_size.min(9))?;
@@ -14,6 +15,21 @@ pub(super) fn process_key(
     state: u32,
 ) -> Option<CompositionUpdate> {
     let event = map_key(keyval, state)?;
+    const LOCK: u32 = 1 << 1;
+    if let Key::Char(ch) = event.key {
+        // IBus has already resolved Caps Lock (including Shift + Lock).
+        // Let idle letters through; finish a pending spelling in order.
+        if ch.is_ascii_alphabetic()
+            && (state & LOCK != 0 || (ch.is_ascii_uppercase() && !event.modifiers.shift))
+        {
+            if !router.is_composing() {
+                return None;
+            }
+            let mut update = router.commit_raw();
+            update.commit.as_mut()?.push(ch);
+            return Some(update);
+        }
+    }
     // Without surrounding text we cannot distinguish a period from a decimal
     // point. Keep idle punctuation in the host, except the existing quote key.
     if !router.is_composing()
@@ -36,7 +52,7 @@ pub(super) fn map_key(keyval: u32, state: u32) -> Option<KeyEvent> {
     if state & (HANDLED | FORWARD | RELEASE) != 0 {
         return None;
     }
-    let modifiers = Modifiers {
+    let mut modifiers = Modifiers {
         shift: state & (1 << 0) != 0,
         control: state & (1 << 2) != 0,
         alt: state & (1 << 3) != 0,
@@ -64,5 +80,94 @@ pub(super) fn map_key(keyval: u32, state: u32) -> Option<KeyEvent> {
         0xff56 | 0xff9b => Key::PageDown,
         _ => return None,
     };
+    // Some layouts require Shift to produce a top-row digit. The shared
+    // engine only needs to expand Shift+digit for unresolved physical keys.
+    if matches!(key, Key::Char(c) if c.is_ascii_digit()) {
+        modifiers.shift = false;
+    }
     Some(KeyEvent::new(key, modifiers))
+}
+
+pub(super) struct LookupView {
+    pub(super) preedit: CString,
+    pub(super) preedit_cursor: u32,
+    pub(super) candidates: Vec<CString>,
+    pub(super) page_size: u32,
+    pub(super) cursor: u32,
+    pub(super) commit: Option<CString>,
+}
+
+impl LookupView {
+    pub(super) fn new(router: &EngineRouter, update: &CompositionUpdate) -> Option<Self> {
+        let session = router.session();
+        // An IBus cursor is indexed across all pages, unlike our per-page
+        // highlight. Sending the full table also lets IBus show its page controls.
+        let page_size = session.page_size();
+        let cursor = session.page() * page_size + session.highlighted().unwrap_or_default();
+        Some(Self {
+            preedit: CString::new(update.preedit.as_str()).ok()?,
+            preedit_cursor: ibus_cursor(&update.preedit, update.preedit_caret_utf16),
+            candidates: session
+                .candidates()
+                .iter()
+                .map(|candidate| CString::new(candidate.text.as_str()))
+                .collect::<Result<_, _>>()
+                .ok()?,
+            page_size: page_size as u32,
+            cursor: cursor as u32,
+            commit: update.committed_text().map(CString::new).transpose().ok()?,
+        })
+    }
+}
+
+fn ibus_cursor(preedit: &str, utf16_offset: Option<usize>) -> u32 {
+    let mut remaining = utf16_offset.unwrap_or(usize::MAX);
+    preedit
+        .chars()
+        .take_while(|ch| match remaining.checked_sub(ch.len_utf16()) {
+            Some(next) => {
+                remaining = next;
+                true
+            }
+            None => false,
+        })
+        .count() as u32
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use flower::{Key, KeyEvent};
+
+    #[test]
+    fn preedit_caret_is_converted_from_utf16_to_ibus_characters() {
+        assert_eq!(ibus_cursor("你𠮷hao", Some(4)), 3);
+        assert_eq!(ibus_cursor("你𠮷hao", Some(2)), 1);
+        assert_eq!(ibus_cursor("你𠮷hao", None), 5);
+    }
+
+    #[test]
+    fn lookup_view_tracks_absolute_cursor_and_clears_after_commit() {
+        let mut router =
+            EngineRouter::from_lexicon_tsv("ni\t你\t3\nni\t尼\t2\nni\t呢\t1", 2).unwrap();
+        for letter in "ni".chars() {
+            router
+                .process_key(KeyEvent::plain(Key::Char(letter)))
+                .unwrap();
+        }
+        let update = router.next_page().unwrap();
+        let view = LookupView::new(&router, &update).unwrap();
+        assert_eq!(view.preedit.to_str().unwrap(), "ni");
+        assert_eq!(view.candidates.len(), 3);
+        assert_eq!(view.preedit_cursor, 2);
+        assert_eq!(view.page_size, 2);
+        assert_eq!(view.cursor, 2);
+        assert!(view.commit.is_none());
+
+        let update = router.select_candidate(0).unwrap();
+        let view = LookupView::new(&router, &update).unwrap();
+        assert!(view.candidates.is_empty());
+        assert!(view.preedit.to_bytes().is_empty());
+        assert_eq!(view.commit.unwrap().to_str().unwrap(), "呢");
+    }
 }
