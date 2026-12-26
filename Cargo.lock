@@ -70,7 +70,7 @@ checksum = "1c66915cc5391097de7a2b0b972e8505aa33c0df401fd3a6811dbdb32881ba48"
 
 [[package]]
 name = "flower"
-version = "0.7.4"
+version = "0.7.5"
 dependencies = [
  "cc",
  "flower-dict",
@@ -89,7 +89,7 @@ dependencies = [
 [[package]]
 name = "flower-dict"
 version = "0.2.0"
-source = "git+https://github.com/axflower/flower-dict.git?branch=main#1c575d04f9205a8739e3fc149e7e68bc5f8fac1c"
+source = "git+https://github.com/axflower/flower-dict.git?branch=main#fd8ff39720e99dd8ff36f89d14352459d44afe82"
 
 [[package]]
 name = "generic-array"

@@ -1498,6 +1498,7 @@ impl PinyinSession {
                 self.choices.insert(insertion, choice);
                 self.candidates.insert(insertion, candidate);
             }
+            self.keep_mixed_label_visible();
             return;
         }
         let mut tiers: [Vec<usize>; 6] = Default::default();
@@ -1593,6 +1594,48 @@ impl PinyinSession {
         }
         self.choices = order.iter().map(|&i| self.choices[i].clone()).collect();
         self.candidates = order.iter().map(|&i| self.candidates[i].clone()).collect();
+    }
+
+    // A literal initial in a short label (B级, C盘) receives the same
+    // consonant penalty as a missing vowel. Preserve the Chinese default and
+    // allow one exact label at the end of an otherwise crowded first page.
+    fn keep_mixed_label_visible(&mut self) {
+        use super::CandidatePreference::{Hide, Lower, Pin};
+        if self.page_size < 3 || self.choices.len() <= self.page_size || self.raw.len() < 3 {
+            return;
+        }
+        let slot = self.page_size - 1;
+        let last = &self.choices[slot].candidate;
+        let preference = |c| self.ranking_snapshot.as_ref().and_then(|s| s.preference(c));
+        if last.is_ai()
+            || last.is_completion()
+            || last.is_spelling()
+            || preference(last) == Some(Pin)
+        {
+            return;
+        }
+        let Some(index) = self.choices.iter().position(|c| {
+            c.consumed == self.raw.len()
+                && c.abbreviated == 0
+                && c.events.is_empty()
+                && !c.emoji
+                && c.candidate
+                    .text
+                    .as_bytes()
+                    .first()
+                    .is_some_and(u8::is_ascii_alphabetic)
+                && c.candidate.text.chars().any(super::is_han)
+                && !c.candidate.is_ai()
+                && !c.candidate.is_completion()
+                && !c.candidate.is_spelling()
+                && !matches!(preference(&c.candidate), Some(Hide | Lower))
+        }) else {
+            return;
+        };
+        if index > slot {
+            self.choices[slot..=index].rotate_right(1);
+            self.candidates[slot..=index].rotate_right(1);
+        }
     }
 
     fn selected_identity(&self) -> Option<(RankingCandidate, bool)> {

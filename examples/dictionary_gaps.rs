@@ -16,7 +16,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         include_str!("../data/lexicon/english.tsv"),
         include_str!("../data/lexicon/kaomoji.tsv"),
         include_str!("../data/lexicon/mixed.tsv"),
-        include_str!("../data/lexicon/practical_phrases.tsv"),
     ] {
         for entry in entries(supplement) {
             indexed.insert(entry?.text);

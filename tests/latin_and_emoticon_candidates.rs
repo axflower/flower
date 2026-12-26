@@ -12,8 +12,15 @@ const EMOTICON: &str = "(●'◡'●)";
 #[test]
 fn supplemental_rows_are_in_the_production_index_and_commit() {
     let lexicon = Lexicon::builtin().unwrap();
+    let practical = flower_dict::default_tables()
+        .find(|table| table.id == "practical")
+        .expect("practical entries must be included by the locked dependency");
+    assert_eq!(
+        practical.tsv,
+        include_str!("../data/lexicon/practical_phrases.tsv")
+    );
     for (tsv, count) in [
-        (include_str!("../data/lexicon/mixed.tsv"), 52),
+        (include_str!("../data/lexicon/mixed.tsv"), 259),
         (include_str!("../data/lexicon/practical_phrases.tsv"), 120),
     ] {
         let mut words = std::collections::HashSet::new();
@@ -32,6 +39,14 @@ fn supplemental_rows_are_in_the_production_index_and_commit() {
     }
     for (raw, word) in [
         ("sanddayin", "3D打印"),
+        ("ergwangluo", "2G网络"),
+        ("androidbanben", "Android版本"),
+        ("tibug", "提bug"),
+        ("usbkou", "USB口"),
+        ("upan", "U盘"),
+        ("xguangpian", "X光片"),
+        ("weishengsuc", "维生素C"),
+        ("achukou", "A出口"),
         ("asizhi", "A4纸"),
         ("ctjiancha", "CT检查"),
         ("ios'ban", "iOS版"),
@@ -55,6 +70,40 @@ fn supplemental_rows_are_in_the_production_index_and_commit() {
             Some(word)
         );
         assert!(!session.is_composing());
+    }
+}
+
+#[test]
+fn ranked_grade_names_share_the_page_with_chinese_abbreviations() {
+    for (raw, first, grade) in [
+        ("bji", "编辑", "B级"),
+        ("c'ji", "刺激", "C级"),
+        ("dji", "打击", "D级"),
+    ] {
+        let mut s = PinyinSession::from_lexicon(Lexicon::builtin().unwrap(), 9).unwrap();
+        s.set_ranking_snapshot(std::sync::Arc::new(
+            UserDictionary::default().ranking_snapshot(),
+        ));
+        for ch in raw.chars() {
+            s.process_key(KeyEvent::plain(Key::Char(ch))).unwrap();
+        }
+        for size in [9, 5, 3, 1, 5] {
+            s.set_page_size(size).unwrap();
+            let current = page(&s);
+            assert_eq!(current[0], first);
+            assert!(
+                size == 1 || current.iter().any(|w| w == grade),
+                "{raw}: {current:?}"
+            );
+            assert_eq!(s.candidates().iter().filter(|c| c.text == grade).count(), 1);
+        }
+        let index = page(&s).iter().position(|w| w == grade).unwrap();
+        assert_eq!(
+            s.select_candidate(index).unwrap().commit.as_deref(),
+            Some(grade)
+        );
+        assert!(s.pending_learning().is_empty());
+        assert!(s.pending_promotions().is_empty());
     }
 }
 

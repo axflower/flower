@@ -8,19 +8,19 @@
 
 ## 当前接入状态
 
-词库已更名为`flower-dict 0.2.0`，仓库为`https://github.com/axflower/flower-dict.git`。Flower已通过正常Cargo解析更新锁文件，固定实际Git提交`1c575d04f9205a8739e3fc149e7e68bc5f8fac1c`。保留完整词库，不拆分多个crate，不再要求先发布到crates.io。
+词库已更名为`flower-dict 0.2.0`，仓库为`https://github.com/axflower/flower-dict.git`。Flower已通过正常Cargo解析更新锁文件，固定实际Git提交`fd8ff39720e99dd8ff36f89d14352459d44afe82`。保留完整词库，不拆分多个crate，不再要求先发布到crates.io。
 
 ```toml
 flower-dict = { git = "https://github.com/axflower/flower-dict.git", branch = "main", version = "=0.2.0" }
 ```
 
-Rust引用使用`flower_dict`。Cargo.toml限定包版本和分支，Cargo.lock绑定实际提交；正常构建没有本地path或patch覆盖。已核对下载源的83个文件：77个逐字节一致，6个仅有文本换行差异；全部词表与许可正文逐字节一致。后续更换提交时也须验证真实来源，不能用本地验证副本代替Git联调。
+Rust引用使用`flower_dict`。Cargo.toml限定包版本和分支，Cargo.lock绑定实际提交；正常构建没有本地path或patch覆盖。主程序与 quality 的锁文件使用同一提交。独立更新包中的实用词快照与依赖默认表逐字节比对，打包时另校验目录与覆盖统计文件的大小和摘要。
 
 真实Git依赖下已通过`cargo check --locked --offline --all-targets`和新增词条消费测试：“人工智能与大数据”可通过全拼、首字母简拼和混拼选词提交。Python资产解析器也已使用实际Cargo metadata验证来源。此前完整本地预检在相同源码/数据下有效，来源切换后补上述集成检查，不重复执行无关模型或桌面验收。
 
 ## 完整数据与消费者边界
 
-独立词库维护数据、来源通知、覆盖报告及离线生成器，保持零第三方Rust运行依赖。0.2.0共有21张公开拼音表、19张默认表、2,112,575个默认拼音词对和2,168,595个不同词目。自动读音与既有读音、非拼音文本及待补项分别标记；消费者不应把完整词目收录当作全部可靠拼音标注。本轮新增项目人工表`recent`（MIT，1,288个词对，覆盖近年网络与日常高频词组）和rime-ice来源表（GPL-3.0-only）；两者都不改变既有`NOASSERTION`数据的权利状态。
+独立词库维护数据、来源通知、覆盖报告及离线生成器，保持零第三方Rust运行依赖。本次锁定的 0.2.0 共有 22 张公开拼音表、20 张默认表、2,112,695 个默认拼音词对和 2,168,715 个不同词目。默认表 `practical` 提供 120 个实用词。自动读音与既有读音、非拼音文本及待补项分别标记；消费者不应把完整词目收录当作全部可靠拼音标注。此前已接入项目人工表`recent`（MIT，1,288个词对，覆盖近年网络与日常高频词组）和rime-ice来源表（GPL-3.0-only）；两者都不改变既有`NOASSERTION`数据的权利状态。
 
 Flower读取`DEFAULT_TSV`等静态接口，负责索引、全拼/简拼/混拼解码、候选排序、学习及TSF。Python验包器通过Cargo metadata中Flower根manifest与直接依赖package ID定位`flower-dict 0.2.0`，支持依赖别名，拒绝缺失、歧义、错误版本或错误根身份。它不猜兄弟目录、不扫描Cargo缓存、不读取真实用户词典。
 

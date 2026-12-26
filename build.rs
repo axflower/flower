@@ -14,11 +14,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// Supplemental tables also shipped as independently updatable three-column TSV.
-const WORD_TABLES: &[&str] = &[
-    "data/lexicon/english.tsv",
-    "data/lexicon/mixed.tsv",
-    "data/lexicon/practical_phrases.tsv",
-];
+const WORD_TABLES: &[&str] = &["data/lexicon/english.tsv", "data/lexicon/mixed.tsv"];
 const KAOMOJI_TABLE: &str = "data/lexicon/kaomoji.tsv";
 
 fn main() {
