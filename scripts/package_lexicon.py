@@ -18,6 +18,11 @@ import sys
 from pathlib import Path
 from typing import Sequence
 
+if __package__:
+    from . import package as artifacts
+else:
+    import package as artifacts
+
 REPO_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_SOURCE = REPO_ROOT / "data" / "lexicon"
 DEFAULT_OUTPUT = REPO_ROOT / "dist"
@@ -29,8 +34,7 @@ MAX_PACKAGE_LINES = 200_000
 MAX_WEIGHT = 0xFFFFFFFF
 
 
-class PackagingError(Exception):
-    """用户可读的打包失败原因。"""
+PackagingError = artifacts.PackagingError
 
 
 def crate_version() -> str:
@@ -86,6 +90,60 @@ def read_rows(path: Path) -> list[str]:
     return rows
 
 
+def _publish_pair(
+    package: Path, payload: bytes, checksum: Path, sidecar: bytes, force: bool
+) -> None:
+    """先暂存两份文件。同版本互斥，任一发布步骤失败时尝试恢复旧文件。"""
+    directory = package.parent
+    directory.mkdir(parents=True, exist_ok=True)
+    stage = directory / f".{package.name}.staging"
+    try:
+        stage.mkdir(mode=0o700)
+    except FileExistsError as error:
+        raise PackagingError(f"同版本正在打包或有待恢复文件，请检查 {stage}。") from error
+
+    targets = (package, checksum)
+    published: list[artifacts.PublishedFile] = []
+    backups: list[tuple[Path, Path]] = []
+    retain_stage = False
+    try:
+        existing = {}
+        for target in targets:
+            if artifacts._exists_even_dangling(target):
+                if not force:
+                    raise PackagingError(f"{target} 已存在，确认要覆盖时加 --force。")
+                existing[target] = artifacts._file_identity(target, "已有词库产物")
+        (stage / package.name).write_bytes(payload)
+        (stage / checksum.name).write_bytes(sidecar)
+
+        # Move the originals aside instead of truncating them. Never follow
+        # links or overwrite a file that appeared during staging or rollback.
+        for target, identity in existing.items():
+            if artifacts._file_identity(target, "已有词库产物") != identity:
+                raise PackagingError(f"{target} 已被替换，已停止打包。")
+            backup = stage / (target.name + ".previous")
+            target.rename(backup)
+            backups.append((backup, target))
+        for target in targets:
+            published.append(artifacts._publish_no_overwrite(stage / target.name, target))
+    except BaseException as error:
+        # A second interruption during recovery must not erase the backups.
+        retain_stage = bool(backups)
+        issues = artifacts._rollback_published(published)
+        for backup, target in reversed(backups):
+            try:
+                artifacts._publish_no_overwrite(backup, target)
+            except (OSError, PackagingError) as restore_error:
+                issues.append(f"{target.name} 恢复失败，备份保留在 {backup}。{restore_error}")
+        retain_stage = bool(issues and backups)
+        if issues:
+            raise PackagingError(f"{error}。{'。'.join(issues)}") from error
+        raise
+    finally:
+        if not retain_stage:
+            artifacts._cleanup_staging(stage)
+
+
 def build_package(
     version: str, source: Path, output_dir: Path, force: bool = False
 ) -> tuple[Path, Path, int]:
@@ -114,15 +172,8 @@ def build_package(
     name = f"{PACKAGE_PREFIX}{version}.bin"
     package = output_dir / name
     checksum = output_dir / f"{name}.sha256"
-    if not force:
-        for existing in (package, checksum):
-            if existing.exists():
-                raise PackagingError(f"{existing} 已存在；确认要覆盖时加 --force。")
-    output_dir.mkdir(parents=True, exist_ok=True)
-    package.write_bytes(payload)
     digest = hashlib.sha256(payload).hexdigest()
-    # 侧车格式与发布一致：`<64 位十六进制>  <文件名>`，末尾一个换行。
-    checksum.write_bytes(f"{digest}  {name}\n".encode("utf-8"))
+    _publish_pair(package, payload, checksum, f"{digest}  {name}\n".encode("utf-8"), force)
     return package, checksum, len(rows)
 
 
@@ -160,7 +211,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--force",
         action="store_true",
-        help="覆盖已存在的词库包与侧车",
+        help="覆盖已有的普通文件，失败时尝试恢复原词库和校验文件",
     )
     return parser
 

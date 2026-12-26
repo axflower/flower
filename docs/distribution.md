@@ -1021,10 +1021,16 @@ Unicode 入口仅向标准输出打印一个合法非控制字符，无换行，
 EXE 另需 Inno Setup 6；这些是开发依赖，目标机器不需要 Rust/Python。
 
 ```powershell
-python -m unittest scripts.test_package scripts.test_installer
+python -m unittest scripts.test_package scripts.test_installer scripts.test_package_lexicon
+python scripts/package_lexicon.py --output-dir "<新输出目录>"
 python scripts/package.py --ai-assets "<固定完整AI资产目录>" --output-dir "<新输出目录>"
 python scripts/installer.py --package "<新ZIP路径>" --output-dir "<新输出目录>"
 ```
+
+独立词库包由 `data/lexicon/*.tsv` 生成。脚本先在输出目录下暂存词库和校验文件，再发布两份文件。
+默认保留已有文件。显式传入 `--force` 后，发布失败会尝试恢复原文件。若恢复时已有其他文件占用原路径，
+程序会报告保留的备份路径。遇到 `.staging` 目录时，先确认打包进程已经结束并核对备份，再重试。
+发布前核对 `.bin.sha256` 中的文件名和摘要。
 
 公开字词数据来自GitHub上的`flower-dict 0.2.0`，Cargo.lock已固定实际提交`f4d7c6b4638cf10986cc90d3750f2d77697f1a68`，不在Flower仓库重复维护；来源验收见`docs/dictionary-crate.md`。
 该提交新增项目人工词组表（MIT）和rime-ice来源表（GPL-3.0-only）；组包会把GPL-3.0正文与rime-ice通知随包发出，
