@@ -645,18 +645,23 @@ impl PinyinSession {
             update.commit = Some(self.chinese_script.convert(&corrected));
             return Ok(update);
         }
-        let promotion = (choice.consumed == self.raw.len()).then(|| PromotionEvent {
+        // A display-only row must not enter the saved order, even when the
+        // selection was an ordinary Chinese word in the same candidate list.
+        let rankable = |c: &Choice| {
+            c.consumed == self.raw.len()
+                && !c.events.is_empty()
+                && !c.emoji
+                && !c.candidate.is_ai()
+                && !c.candidate.is_spelling()
+                && !c.candidate.is_completion()
+        };
+        let promotion = rankable(&choice).then(|| PromotionEvent {
             order: RankingOrder {
                 input: self.raw.clone(),
                 candidates: self
                     .choices
                     .iter()
-                    .filter(|c| {
-                        c.consumed == self.raw.len()
-                            && !c.candidate.is_ai()
-                            && !c.candidate.is_spelling()
-                            && !c.candidate.is_completion()
-                    })
+                    .filter(|c| rankable(c))
                     .map(Self::ranking_candidate)
                     .collect(),
             },
@@ -1100,8 +1105,7 @@ impl PinyinSession {
             .join("'");
         let characters = text.chars().count();
         if !(2..=32).contains(&characters)
-            || !text.chars().all(|c| ('\u{4e00}'..='\u{9fff}').contains(&c))
-            || pinyin.split('\'').count() != characters
+            || !super::learnable_pair(&pinyin, &text)
             || pinyin.bytes().filter(|&b| b != b'\'').count() > 128
             || !pinyin.split('\'').all(|s| {
                 !s.is_empty()

@@ -36,6 +36,21 @@ pub use types::{
     Candidate, CompositionUpdate, LearningEvent, PromotionEvent, RankingCandidate, RankingOrder,
 };
 
+/// Persistent word events and dictionary rows share the same canonical form.
+pub(crate) fn learnable_pair(pinyin: &str, text: &str) -> bool {
+    let mut chars = text.chars();
+    for (i, syllable) in pinyin.split('\'').enumerate() {
+        if i >= 32
+            || !(1..=6).contains(&syllable.len())
+            || !syllable.bytes().all(|byte| byte.is_ascii_lowercase())
+            || !chars.next().is_some_and(is_han)
+        {
+            return false;
+        }
+    }
+    chars.next().is_none()
+}
+
 /// A bounded dictionary reconstruction for one full-pinyin typing mistake.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SpellingCandidate {

@@ -170,7 +170,11 @@ fn emoticon_switch_drops_only_the_emoticon_table() {
 
 #[test]
 fn committing_an_emoticon_or_latin_word_never_learns() {
-    for (raw, expected) in [("xixi", EMOTICON), ("hello", "hello")] {
+    for (raw, expected) in [
+        ("xixi", EMOTICON),
+        ("hello", "hello"),
+        ("qqkongjian", "QQ空间"),
+    ] {
         let mut session = typed(raw);
         let index = page(&session)
             .iter()
@@ -181,6 +185,7 @@ fn committing_an_emoticon_or_latin_word_never_learns() {
         assert!(!session.is_composing());
         assert!(session.pending_learning().is_empty());
         assert!(session.pending_phrase_learning().is_empty());
+        assert!(session.pending_promotions().is_empty(), "{raw}");
 
         let mut dictionary = UserDictionary::default();
         dictionary
@@ -193,6 +198,47 @@ fn committing_an_emoticon_or_latin_word_never_learns() {
             .expect("a committed candidate with no learning event is a valid batch");
         assert!(dictionary.learned.is_empty(), "{raw}");
         assert!(dictionary.auto_phrases.is_empty(), "{raw}");
+        assert!(dictionary.rankings.is_empty(), "{raw}");
+    }
+}
+
+#[test]
+fn personal_ranking_excludes_unlearnable_rows_but_keeps_extension_han() {
+    let fixture = "xiao\t笑\t100\nxiao\t小\t90\nxiao\t😀\t80\nxiao\txiao\t70\nxiao\t𠀀\t60";
+    for expected in ["笑", "😀", "𠀀"] {
+        let mut session = PinyinSession::from_lexicon_tsv(fixture, 9).unwrap();
+        for c in "xiao".chars() {
+            session.process_key(KeyEvent::plain(Key::Char(c))).unwrap();
+        }
+        let index = page(&session)
+            .iter()
+            .position(|word| word == expected)
+            .unwrap();
+        assert_eq!(
+            session.select_candidate(index).unwrap().commit.as_deref(),
+            Some(expected)
+        );
+        let mut dictionary = UserDictionary::default();
+        dictionary
+            .remember_commit(
+                session.pending_promotions(),
+                session.pending_phrase_learning(),
+                session.pending_learning(),
+                "",
+            )
+            .unwrap();
+        if expected == "😀" {
+            assert!(session.pending_learning().is_empty());
+            assert!(dictionary.rankings.is_empty());
+        } else {
+            assert_eq!(session.pending_learning()[0].text, expected);
+            let order = &session.pending_promotions()[0].order;
+            assert_eq!(order.candidates.len(), 3);
+            assert!(order
+                .candidates
+                .iter()
+                .all(|c| c.text.chars().all(flower::engine::is_han)));
+        }
     }
 }
 

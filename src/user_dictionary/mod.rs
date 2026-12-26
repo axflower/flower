@@ -699,25 +699,8 @@ fn validate_domain(name: &str) -> Result<(), DictionaryError> {
     Ok(())
 }
 
-fn is_han(c: char) -> bool {
-    matches!(c as u32, 0x3400..=0x4dbf | 0x4e00..=0x9fff | 0xf900..=0xfaff
-        | 0x20000..=0x2a6df | 0x2a700..=0x2b73f | 0x2b740..=0x2b81f
-        | 0x2b820..=0x2ceaf | 0x2ceb0..=0x2ebef | 0x2ebf0..=0x2ee5f
-        | 0x2f800..=0x2fa1f | 0x30000..=0x3134f | 0x31350..=0x323af)
-}
-
 fn validate_pair(pinyin: &str, text: &str) -> Result<(), DictionaryError> {
-    let mut syllables = 0;
-    for syllable in pinyin.split('\'') {
-        if syllable.is_empty()
-            || syllable.len() > 6
-            || !syllable.bytes().all(|b| b.is_ascii_lowercase())
-        {
-            return Err(DictionaryError::InvalidData);
-        }
-        syllables += 1;
-    }
-    if syllables > 32 || text.chars().count() != syllables || !text.chars().all(is_han) {
+    if !crate::engine::learnable_pair(pinyin, text) {
         return Err(DictionaryError::InvalidData);
     }
     Ok(())

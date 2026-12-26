@@ -433,12 +433,7 @@ pub(crate) struct Choice {
 
 impl Choice {
     pub fn word(candidate: Candidate, consumed: usize, weight: u32) -> Self {
-        let events = if candidate.comment.split('\'').count() == candidate.text.chars().count()
-            && candidate
-                .text
-                .chars()
-                .all(|c| !c.is_ascii() && !c.is_control())
-        {
+        let events = if super::learnable_pair(&candidate.comment, &candidate.text) {
             vec![LearningEvent {
                 pinyin: candidate.comment.clone(),
                 text: candidate.text.clone(),
