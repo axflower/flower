@@ -1422,7 +1422,7 @@ impl PinyinSession {
                 .find_map(|c| self.lexicon.clause_initial(&self.raw, c, &mut queries))
             {
                 proposals = clause;
-            } else {
+            } else if !self.has_intact_vowel_word() {
                 if self.ranking_snapshot.is_some() && self.lexicon.uses_spoken_ranking() {
                     proposals.extend(self.lexicon.common_spelling_variant(&self.raw));
                 }
@@ -2016,6 +2016,41 @@ impl PinyinSession {
             }
             self.preferred_repairs.push(pair);
         }
+    }
+
+    // A vowel inside a fully spelled dictionary word is different from
+    // a stray key between words. For example, deleting e in 他 | 饿吗
+    // suggests 他妈. Reuse the decoder's word boundaries, without trying
+    // to join unrelated syllables into new words.
+    fn has_intact_vowel_word(&self) -> bool {
+        let Some(first) = self.choices.first() else {
+            return false;
+        };
+        if first.consumed != self.raw.len()
+            || first.abbreviated != 0
+            || !self.lexicon.uses_spoken_ranking()
+        {
+            return false;
+        }
+        let word = match first.events.as_slice() {
+            [_, word] => word,
+            [_, word, tail] if matches!(tail.text.as_str(), "吗" | "嘛" | "么" | "呢" | "了") => {
+                word
+            }
+            _ => return false,
+        };
+        word.pinyin.split('\'').any(|s| matches!(s, "e" | "ai"))
+            && word.pinyin.split('\'').any(|s| s.len() >= 2 && s != "ai")
+            && first
+                .candidate
+                .comment
+                .bytes()
+                .filter(|&b| b != b'\'')
+                .eq(self.raw.bytes())
+            && !self
+                .preferred_repairs
+                .iter()
+                .any(|(key, _)| key == &self.raw)
     }
 
     // A mistyped 现在 before a second 在 can split into plausible words

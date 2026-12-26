@@ -185,6 +185,67 @@ fn personal_preferences_block_a_recovered_initial() {
 }
 
 #[test]
+fn whole_words_containing_an_independent_vowel_keep_their_normal_commit() {
+    for (raw, word) in [
+        ("taema", "他饿吗"),
+        ("womenebue", "我们饿不饿"),
+        ("jintianelema", "今天饿了吗"),
+        ("jintianhene", "今天很饿"),
+        ("zhegeqie", "这个企鹅"),
+        ("zhegejine", "这个金额"),
+        ("jintianyue", "今天余额"),
+        ("zhegeeluanshi", "这个鹅卵石"),
+        ("tamenxiangai", "他们相爱"),
+        ("woxiangaini", "我想爱你"),
+    ] {
+        let mut s = PinyinSession::new().unwrap();
+        s.set_ranking_snapshot(std::sync::Arc::new(Default::default()));
+        type_text(&mut s, raw);
+        assert_eq!(s.candidates()[0].text, word, "{raw}");
+        assert!(
+            s.candidates().iter().all(|c| !c.is_spelling()),
+            "{raw}: {:?}",
+            s.candidates_on_current_page()
+        );
+        assert_eq!(
+            s.process_key(KeyEvent::plain(Key::Space))
+                .unwrap()
+                .commit
+                .as_deref(),
+            Some(word)
+        );
+        assert_eq!(
+            s.pending_learning()
+                .iter()
+                .map(|w| w.text.as_str())
+                .collect::<String>(),
+            word
+        );
+    }
+}
+
+#[test]
+fn isolated_vowels_and_a_doubled_ending_still_offer_a_repair() {
+    for (raw, word) in [
+        ("jintianezaoshang", "今天早上"),
+        ("jintianozaoshang", "今天早上"),
+        ("jintianazaoshang", "今天早上"),
+        ("womengongzuoo", "我们工作"),
+        ("nihaoshijiee", "你好世界"),
+    ] {
+        let mut s = PinyinSession::new().unwrap();
+        s.set_ranking_snapshot(std::sync::Arc::new(Default::default()));
+        type_text(&mut s, raw);
+        assert!(
+            s.candidates_on_current_page()
+                .iter()
+                .any(|c| c.text == word && c.is_spelling()),
+            "{raw}"
+        );
+    }
+}
+
+#[test]
 fn intact_time_clauses_do_not_propose_different_two_word_sentences() {
     for raw in [
         "zhoumodetianqihenhao",
