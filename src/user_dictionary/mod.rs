@@ -98,6 +98,10 @@ pub struct UserDictionary {
     pub learning_enabled: bool,
     #[serde(default = "default_adaptive_ranking_enabled")]
     pub adaptive_ranking_enabled: bool,
+    /// Temporarily exclude learned suggestions and block writes, leaving the
+    /// user's normal learning switches and saved history intact.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub history_paused: bool,
     #[serde(default)]
     pub rankings: Vec<RankingOrder>,
     pub entries: Vec<DictionaryEntry>,
@@ -139,6 +143,7 @@ impl Default for UserDictionary {
             generation: 0,
             learning_enabled: false,
             adaptive_ranking_enabled: true,
+            history_paused: false,
             rankings: Vec::new(),
             entries: Vec::new(),
             domains: Vec::new(),
@@ -841,6 +846,24 @@ impl DictionaryStore {
         Ok(self.migrate_word_links().unwrap_or(dictionary))
     }
 
+    /// Only the input host uses this view. Management and exports still see
+    /// the complete dictionary. Never write this filtered value back to disk.
+    pub fn load_for_input(&self) -> Result<UserDictionary, DictionaryError> {
+        let data = self.load()?;
+        if !data.history_paused {
+            return Ok(data);
+        }
+        Ok(UserDictionary {
+            history_paused: true,
+            adaptive_ranking_enabled: false,
+            generation: data.generation,
+            entries: data.entries,
+            domains: data.domains,
+            preferences: data.preferences,
+            ..UserDictionary::default()
+        })
+    }
+
     /// Drops saved word links that the current release rules no longer allow.
     /// The original bytes are backed up next to the dictionary before the
     /// cleaned copy is published atomically, like any other management edit.
@@ -1086,6 +1109,18 @@ impl DictionaryStore {
         })
     }
 
+    /// Invalidate every active worker on either transition. Also check this
+    /// switch on disk so a new worker cannot learn during a pause.
+    pub fn set_history_paused(&self, paused: bool) -> Result<(), DictionaryError> {
+        self.update(true, |dictionary| {
+            if dictionary.history_paused == paused {
+                return Ok(false);
+            }
+            dictionary.history_paused = paused;
+            Ok(true)
+        })
+    }
+
     pub fn clear_learning(&self) -> Result<(), DictionaryError> {
         self.update(true, |dictionary| {
             dictionary.learned.clear();
@@ -1104,7 +1139,8 @@ impl DictionaryStore {
         events: &[PromotionEvent],
     ) -> Result<(), DictionaryError> {
         self.update(false, |dictionary| {
-            if !dictionary.adaptive_ranking_enabled
+            if dictionary.history_paused
+                || !dictionary.adaptive_ranking_enabled
                 || dictionary.generation != generation
                 || events.is_empty()
             {
@@ -1140,7 +1176,8 @@ impl DictionaryStore {
     ) -> Result<(), DictionaryError> {
         validate_selection_commit(promotions, phrases, words, prefix)?;
         self.update(false, |dictionary| {
-            if !dictionary.adaptive_ranking_enabled
+            if dictionary.history_paused
+                || !dictionary.adaptive_ranking_enabled
                 || dictionary.generation != generation
                 || (promotions.is_empty() && phrases.is_empty() && words.is_empty())
             {
@@ -1160,7 +1197,8 @@ impl DictionaryStore {
             return Err(DictionaryError::LimitExceeded);
         }
         self.update(false, |dictionary| {
-            if !dictionary.learning_enabled
+            if dictionary.history_paused
+                || !dictionary.learning_enabled
                 || dictionary.generation != generation
                 || events.is_empty()
             {

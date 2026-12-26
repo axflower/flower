@@ -38,6 +38,7 @@ const USAGE: &str = "Flower 设置程序
   flower-settings dictionary remove <canonical-pinyin> <text> [--domain <name>]
   flower-settings dictionary domain <name> on|off
   flower-settings dictionary learning on|off
+  flower-settings dictionary pause-history on|off
   flower-settings dictionary word <add|pin|lower|hide|reset|forget|delete> <canonical-pinyin> <text>
   flower-settings dictionary clear-learning
   flower-settings unicode U+<hex>
@@ -54,7 +55,8 @@ const USAGE: &str = "Flower 设置程序
 面板不自动联网生成，不读取剪贴板；独立启动时只提供手动输入和复制。
 导入/导出使用三列 TSV（拼音、文字、正整数权重）；读音以单引号分音。
 选词顺序默认本地保存；成功选中前移一位，完整逐段组词可记忆。
-关闭停止新增；清空删除自动词和排序，保留手工个人词条及专业词库。
+关闭学习会停止新增。清空会删除自动词和排序，保留手工个人词条及专业词库。
+pause-history on 暂停学习并在输入时隐藏历史，off 恢复原设置。
 word forget 只清除该读音下的自动学习，保留手工词和置顶、降权或隐藏设置。
 修改后请重新切换到 Flower 输入法使设置生效。";
 
@@ -80,6 +82,7 @@ enum Command {
     Remove(String, String, Option<String>),
     Domain(String, bool),
     Learning(bool),
+    PauseHistory(bool),
     ClearLearning,
     Word(WordAction, String, String),
 }
@@ -165,6 +168,7 @@ fn parse(args: &[OsString]) -> Result<Command, String> {
                 Ok(Command::Word(action, text(pinyin)?, text(word)?))
             }
             [op] if op == "clear-learning" => Ok(Command::ClearLearning),
+            [op, value] if op == "pause-history" => Ok(Command::PauseHistory(switch(value)?)),
             [op, value] if op == "learning" => Ok(Command::Learning(switch(value)?)),
             [op, name, value] if op == "domain" => {
                 let name = text(name)?;
@@ -359,7 +363,7 @@ fn execute(command: Command) -> Result<(), String> {
         Command::Status => {
             let data = store.load().map_err(|e| e.to_string())?;
             println!(
-                "格式版本：{}\n代次：{}\n记住选词顺序：{}\n个人词条：{}\n排序作用域：{}\n自动记忆词语：{}",
+                "格式版本：{}\n代次：{}\n记住选词顺序：{}\n暂停学习并隐藏历史：{}\n个人词条：{}\n排序作用域：{}\n自动记忆词语：{}",
                 data.schema_version,
                 data.generation,
                 if data.adaptive_ranking_enabled {
@@ -367,6 +371,7 @@ fn execute(command: Command) -> Result<(), String> {
                 } else {
                     "关闭"
                 },
+                if data.history_paused { "是" } else { "否" },
                 data.entries.len(),
                 data.rankings.len(),
                 data.auto_phrases.len()
@@ -386,6 +391,7 @@ fn execute(command: Command) -> Result<(), String> {
         Command::Remove(pinyin, word, name) => store.remove_entry(&pinyin, &word, name.as_deref()),
         Command::Domain(name, enabled) => store.set_domain_enabled(&name, enabled),
         Command::Learning(enabled) => store.set_learning_enabled(enabled),
+        Command::PauseHistory(paused) => store.set_history_paused(paused),
         Command::Word(action, pinyin, word) => store.manage_word(&pinyin, &word, action),
         Command::ClearLearning => store.clear_learning(),
         _ => unreachable!(),
@@ -542,6 +548,16 @@ mod tests {
         assert!(command(&["dictionary", "status", "--help"]).is_err());
         assert!(command(&["--help", "extra"]).is_err());
         assert!(command(&["dictionary", "learning", "yes"]).is_err());
+        assert_eq!(
+            command(&["dictionary", "pause-history", "on"]).unwrap(),
+            Command::PauseHistory(true)
+        );
+        assert_eq!(
+            command(&["dictionary", "pause-history", "off"]).unwrap(),
+            Command::PauseHistory(false)
+        );
+        assert!(command(&["dictionary", "pause-history", "yes"]).is_err());
+        assert!(command(&["dictionary", "pause-history", "on", "off"]).is_err());
         assert_eq!(
             command(&["dictionary", "word", "forget", "hui'yi", "会议"]).unwrap(),
             Command::Word(WordAction::Forget, "hui'yi".into(), "会议".into())

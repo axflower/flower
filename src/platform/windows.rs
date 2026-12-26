@@ -6018,7 +6018,7 @@ mod windows_exports {
                 .as_ref()
                 .map(|(_, dictionary)| Ok(dictionary.clone()))
                 .unwrap_or_else(DictionaryStore::for_current_user)
-                .and_then(|store| store.load().map(|data| (store, data)))
+                .and_then(|store| store.load_for_input().map(|data| (store, data)))
             {
                 Ok((store, data)) => match data.base_lexicon_tsv().ok() {
                     Some(tsv) => {

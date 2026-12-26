@@ -282,6 +282,7 @@ fn category_controls(c: SettingsControls) -> [Vec<HWND>; 5] {
             c.headings[4],
             c.headings[5],
             c.learning,
+            c.pause_history,
             c.learning_hint,
             c.clear_learning,
             c.emoji_candidates,
@@ -616,6 +617,7 @@ const WORD_LABEL_ID: i32 = 127;
 const WORD_EDIT_ID: i32 = 128;
 const WORD_ACTION_ID: i32 = 129;
 const WORD_APPLY_ID: i32 = 130;
+const PAUSE_HISTORY_ID: i32 = 131;
 
 const WORD_ACTIONS: &[(&str, crate::user_dictionary::WordAction)] = {
     use crate::engine::CandidatePreference::*;
@@ -956,8 +958,8 @@ fn settings_key_route(
         // handle from another window may determine a settings action.
         match unsafe { GetDlgCtrlID(message.hwnd) } {
             WORD_EDIT_ID | WORD_ACTION_ID | WORD_APPLY_ID => WORD_APPLY_ID,
-            id @ (CANCEL_BUTTON_ID | CLEAR_LEARNING_ID | LEARNING_ID | DOMAIN_ENABLED_ID
-            | UPDATE_LEXICON_ID) => id,
+            id @ (CANCEL_BUTTON_ID | CLEAR_LEARNING_ID | LEARNING_ID | PAUSE_HISTORY_ID
+            | DOMAIN_ENABLED_ID | UPDATE_LEXICON_ID) => id,
             id @ (390
             | 391
             | 392
@@ -1097,6 +1099,23 @@ fn preprocess_settings_key(hwnd: HWND, state: &RefCell<SettingsUiState>, message
             }
             true
         }
+        SettingsKeyRoute::Command(LEARNING_ID | PAUSE_HISTORY_ID | DOMAIN_ENABLED_ID) => {
+            // An auto-checkbox toggles itself before it notifies the parent.
+            // Sending only WM_COMMAND would save the original check state.
+            unsafe {
+                if windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled(message.hwnd)
+                    .as_bool()
+                {
+                    SendMessageW(
+                        message.hwnd,
+                        windows::Win32::UI::WindowsAndMessaging::BM_CLICK,
+                        WPARAM(0),
+                        LPARAM(0),
+                    );
+                }
+            }
+            true
+        }
         SettingsKeyRoute::Command(command) => {
             let _ = unsafe {
                 PostMessageW(
@@ -1169,6 +1188,7 @@ struct SettingsControls {
     notice: HWND,
     labels: [HWND; 4],
     learning: HWND,
+    pause_history: HWND,
     clear_learning: HWND,
     emoji_candidates: HWND,
     update_lexicon: HWND,
@@ -1229,6 +1249,7 @@ impl Default for SettingsControls {
             notice: HWND::default(),
             labels: [HWND::default(); 4],
             learning: HWND::default(),
+            pause_history: HWND::default(),
             clear_learning: HWND::default(),
             emoji_candidates: HWND::default(),
             update_lexicon: HWND::default(),
@@ -1421,7 +1442,11 @@ unsafe fn handle_settings_message(
                 let _ = unsafe { DestroyWindow(hwnd) };
             } else if matches!(
                 control_id,
-                LEARNING_ID | CLEAR_LEARNING_ID | DOMAIN_ENABLED_ID | WORD_APPLY_ID
+                LEARNING_ID
+                    | PAUSE_HISTORY_ID
+                    | CLEAR_LEARNING_ID
+                    | DOMAIN_ENABLED_ID
+                    | WORD_APPLY_ID
             ) && notification == BN_CLICKED
             {
                 if let Some(state) = unsafe { settings_state_pointer(hwnd).as_ref() } {
@@ -1936,7 +1961,7 @@ fn initialize_controls(hwnd: HWND, state: &RefCell<SettingsUiState>) -> Result<(
     })?;
     let learning_hint = create_control(
         hwnd, instance, windows::core::w!("STATIC"),
-        windows::core::w!("默认开启；选词前移，逐段组词可记忆。\n关闭停止新增，已有自动词仍可使用。\n清空删除自动词，保留手工/专业词条。"),
+        windows::core::w!("关闭记忆后仍可用已有自动词。\n暂停时隐藏自动词，保留手工词。\n切换输入法后生效，可随时恢复。"),
         WS_CHILD.0 | WS_VISIBLE.0, LEARNING_HINT_ID,
     )?;
     update_controls(state, |controls| controls.learning_hint = learning_hint)?;
@@ -2077,6 +2102,12 @@ fn initialize_controls(hwnd: HWND, state: &RefCell<SettingsUiState>) -> Result<(
             windows::Win32::UI::WindowsAndMessaging::BS_AUTOCHECKBOX as u32,
         ),
         (
+            PAUSE_HISTORY_ID,
+            windows::core::w!("BUTTON"),
+            windows::core::w!("暂停学习并隐藏历史"),
+            windows::Win32::UI::WindowsAndMessaging::BS_AUTOCHECKBOX as u32,
+        ),
+        (
             CLEAR_LEARNING_ID,
             windows::core::w!("BUTTON"),
             windows::core::w!("清空学习记录…"),
@@ -2118,6 +2149,7 @@ fn initialize_controls(hwnd: HWND, state: &RefCell<SettingsUiState>) -> Result<(
         )?;
         update_controls(state, |controls| match id {
             LEARNING_ID => controls.learning = control,
+            PAUSE_HISTORY_ID => controls.pause_history = control,
             CLEAR_LEARNING_ID => controls.clear_learning = control,
             DOMAIN_COMBO_ID => controls.domain_combo = control,
             DOMAIN_ENABLED_ID => controls.domain_enabled = control,
@@ -2128,6 +2160,7 @@ fn initialize_controls(hwnd: HWND, state: &RefCell<SettingsUiState>) -> Result<(
         let c = state.borrow().controls;
         [
             c.learning,
+            c.pause_history,
             c.clear_learning,
             c.domain_combo,
             c.domain_enabled,
@@ -2600,7 +2633,8 @@ fn control_layout(c: SettingsControls) -> Vec<(HWND, [i32; 4])> {
         (c.script_shortcut, [216, 322, 400, 28]),
         (c.skin_preview, [216, 356, 614, 88]),
         (c.learning, [216, 98, 294, 30]),
-        (c.learning_hint, [216, 146, 288, 108]),
+        (c.pause_history, [216, 132, 294, 30]),
+        (c.learning_hint, [216, 172, 294, 96]),
         (c.clear_learning, [216, 278, 182, 36]),
         (c.emoji_candidates, [216, 320, 182, 28]),
         (c.update_lexicon, [408, 318, 120, 32]),
@@ -2716,6 +2750,7 @@ fn replace_font(state: &RefCell<SettingsUiState>, dpi: u32) -> Result<(), Window
         controls.save_button,
         controls.cancel_button,
         controls.learning,
+        controls.pause_history,
         controls.clear_learning,
         controls.emoji_candidates,
         controls.update_lexicon,
@@ -2954,7 +2989,12 @@ fn start_initial_dictionary(hwnd: HWND, state: &RefCell<SettingsUiState>) {
     // Flush child controls too before allowing the worker to start disk I/O.
     for control in {
         let c = state.borrow().controls;
-        [c.dictionary_status, c.learning, c.clear_learning]
+        [
+            c.dictionary_status,
+            c.learning,
+            c.pause_history,
+            c.clear_learning,
+        ]
     } {
         unsafe {
             let _ = UpdateWindow(control);
@@ -3075,6 +3115,7 @@ fn render_dictionary(hwnd: HWND, state: &RefCell<SettingsUiState>, result: Dicti
                 );
             }
             set_checked(controls.learning, data.adaptive_ranking_enabled);
+            set_checked(controls.pause_history, data.history_paused);
             set_checked(
                 controls.domain_enabled,
                 data.domains
@@ -3084,6 +3125,10 @@ fn render_dictionary(hwnd: HWND, state: &RefCell<SettingsUiState>, result: Dicti
             unsafe {
                 let _ = windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow(
                     controls.learning,
+                    windows::Win32::Foundation::BOOL::from(!data.history_paused),
+                );
+                let _ = windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow(
+                    controls.pause_history,
                     TRUE,
                 );
                 let _ = windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow(
@@ -3136,9 +3181,11 @@ fn render_dictionary(hwnd: HWND, state: &RefCell<SettingsUiState>, result: Dicti
                 SendMessageW(controls.domain_combo, CB_SETCURSEL, WPARAM(0), LPARAM(0));
             }
             set_checked(controls.learning, false);
+            set_checked(controls.pause_history, false);
             set_checked(controls.domain_enabled, false);
             for control in [
                 controls.learning,
+                controls.pause_history,
                 controls.clear_learning,
                 controls.domain_combo,
                 controls.domain_enabled,
@@ -3235,10 +3282,10 @@ fn dictionary_action(hwnd: HWND, state: &RefCell<SettingsUiState>, id: i32) {
         return;
     }
     // Capture the explicit checkbox action before refreshing from disk.
-    let checked = is_checked(if id == LEARNING_ID {
-        controls.learning
-    } else {
-        controls.domain_enabled
+    let checked = is_checked(match id {
+        LEARNING_ID => controls.learning,
+        PAUSE_HISTORY_ID => controls.pause_history,
+        _ => controls.domain_enabled,
     });
     let name = selected_domain(state, controls.domain_combo);
     if id == CLEAR_LEARNING_ID
@@ -3262,6 +3309,7 @@ fn dictionary_action(hwnd: HWND, state: &RefCell<SettingsUiState>, id: i32) {
         store.load().map_err(|e| e.to_string())?;
         match id {
             LEARNING_ID => store.set_learning_enabled(checked),
+            PAUSE_HISTORY_ID => store.set_history_paused(checked),
             CLEAR_LEARNING_ID => store.clear_learning(),
             DOMAIN_ENABLED_ID => store.set_domain_enabled(
                 name.as_deref()
@@ -4507,6 +4555,7 @@ mod tests {
             let c = preview.state.borrow().controls;
             [
                 c.learning,
+                c.pause_history,
                 c.clear_learning,
                 c.domain_combo,
                 c.domain_enabled,
@@ -4522,7 +4571,12 @@ mod tests {
                 .unwrap()
                 .contains("正在读取")
         );
-        for id in [LEARNING_ID, CLEAR_LEARNING_ID, DOMAIN_ENABLED_ID] {
+        for id in [
+            LEARNING_ID,
+            PAUSE_HISTORY_ID,
+            CLEAR_LEARNING_ID,
+            DOMAIN_ENABLED_ID,
+        ] {
             dictionary_action(preview.hwnd, preview.state.as_ref(), id);
         }
         assert!(!directory.join("dictionary.json").exists());
@@ -4686,6 +4740,29 @@ mod tests {
         let dictionary = preview.state.borrow().dictionary_store.clone();
         assert!(!dictionary.load().unwrap().adaptive_ranking_enabled);
         assert!(!is_checked(learning));
+        show_category(preview.state.as_ref(), 3);
+        let pause = preview.state.borrow().controls.pause_history;
+        for paused in [true, false] {
+            let enter = MSG {
+                hwnd: pause,
+                message: WM_KEYDOWN,
+                wParam: WPARAM(VK_RETURN.0 as usize),
+                ..Default::default()
+            };
+            assert!(preprocess_settings_key(
+                preview.hwnd,
+                preview.state.as_ref(),
+                &enter
+            ));
+            assert_eq!(is_checked(pause), paused);
+            assert_eq!(dictionary.load().unwrap().history_paused, paused);
+            assert!(!is_checked(learning));
+            assert_eq!(
+                unsafe { windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled(learning) }
+                    .as_bool(),
+                !paused
+            );
+        }
         std::fs::write(dictionary.path(), b"invalid fixture json").unwrap();
         refresh_dictionary(preview.hwnd, preview.state.as_ref());
         assert!(!is_checked(learning));
@@ -4693,7 +4770,12 @@ mod tests {
             !unsafe { windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled(learning) }
                 .as_bool()
         );
-        for id in [LEARNING_ID, CLEAR_LEARNING_ID, DOMAIN_ENABLED_ID] {
+        for id in [
+            LEARNING_ID,
+            PAUSE_HISTORY_ID,
+            CLEAR_LEARNING_ID,
+            DOMAIN_ENABLED_ID,
+        ] {
             dictionary_action(preview.hwnd, preview.state.as_ref(), id);
         }
         write_preview_bitmap(preview.hwnd, &directory.join("settings-error.bmp"));

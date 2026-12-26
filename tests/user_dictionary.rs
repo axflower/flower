@@ -183,6 +183,95 @@ fn explicit_word_actions_survive_restart_without_learning_and_can_be_reversed() 
 }
 
 #[test]
+fn pause_hides_learned_suggestions_without_changing_user_choices() {
+    use flower::engine::CandidatePreference::Pin;
+    use flower::user_dictionary::WordAction::{Add, Prefer};
+
+    let fixture = Fixture::new();
+    let store = fixture.store();
+    store.set_learning_enabled(true).unwrap();
+    store.manage_word("xiao yu", "小宇", Add).unwrap();
+    store.manage_word("xiao yu", "小宇", Prefer(Pin)).unwrap();
+    let terms = fixture.path("terms.tsv");
+    fs::write(&terms, "shu'ju\t数据\t16000\n").unwrap();
+    store.import_tsv(&terms, Some("技术")).unwrap();
+    store.set_domain_enabled("技术", true).unwrap();
+    let generation = store.load().unwrap().generation;
+    let record = |g| {
+        store
+            .commit_selection_if_generation(g, &[promotion(2)], &[event()], &[event()], "之前")
+            .unwrap()
+    };
+    record(generation);
+    let mut before = store.load_for_input().unwrap();
+    assert!(!before.word_links.is_empty());
+    assert!(!before.rankings.is_empty());
+    assert!(!before.auto_phrases.is_empty());
+    assert!(!before.recent_words.is_empty());
+
+    store.set_history_paused(true).unwrap();
+    store.set_history_paused(true).unwrap();
+    let paused = store.load_for_input().unwrap();
+    assert!(paused.history_paused);
+    assert_eq!(paused.generation, generation + 1);
+    assert!(!paused.adaptive_ranking_enabled && !paused.learning_enabled);
+    assert!(paused.rankings.is_empty() && paused.learned.is_empty());
+    assert!(paused.auto_phrase_tsv().unwrap().is_empty());
+    assert!(paused.recent_words.is_empty() && paused.word_links.is_empty());
+    assert_eq!(paused.selection_sequence, 0);
+    assert_eq!(paused.ranking_snapshot().learned_count("ni'hao", "你好"), 0);
+    assert_eq!(
+        paused.lexicon_tsv().unwrap(),
+        before.base_lexicon_tsv().unwrap()
+    );
+    assert_eq!(paused.preferences, before.preferences);
+    assert_eq!(paused.domains, before.domains);
+    assert_eq!(paused.entries, before.entries);
+
+    let raw = fs::read(store.path()).unwrap();
+    for g in [generation, paused.generation] {
+        record(g);
+        store.learn_if_generation(g, &[event()]).unwrap();
+        store.promote_if_generation(g, &[promotion(1)]).unwrap();
+    }
+    assert_eq!(fs::read(store.path()).unwrap(), raw);
+    assert_eq!(
+        store.load().unwrap().lexicon_tsv().unwrap(),
+        before.lexicon_tsv().unwrap()
+    );
+    store.set_history_paused(false).unwrap();
+    record(generation);
+    record(paused.generation);
+    before.generation += 2;
+    assert_eq!(store.load_for_input().unwrap(), before);
+    assert!(!fs::read_to_string(store.path())
+        .unwrap()
+        .contains("history_paused"));
+    record(before.generation);
+    assert_eq!(store.load().unwrap().learned[0].count, 2);
+}
+
+#[test]
+fn pausing_is_independent_of_disabling_future_learning_or_clearing_history() {
+    let fixture = Fixture::new();
+    let store = fixture.store();
+    store.commit_if_generation(0, &[], &[event()]).unwrap();
+    store.set_learning_enabled(false).unwrap();
+    assert_eq!(store.load_for_input().unwrap().auto_phrases.len(), 1);
+    store.set_history_paused(true).unwrap();
+    assert!(store.load_for_input().unwrap().auto_phrases.is_empty());
+    store.set_history_paused(false).unwrap();
+    let data = store.load_for_input().unwrap();
+    assert_eq!(data.auto_phrases.len(), 1);
+    assert!(!data.learning_enabled && !data.adaptive_ranking_enabled);
+    store.set_history_paused(true).unwrap();
+    store.clear_learning().unwrap();
+    assert!(store.load().unwrap().history_paused);
+    store.set_history_paused(false).unwrap();
+    assert!(store.load_for_input().unwrap().auto_phrases.is_empty());
+}
+
+#[test]
 fn auto_phrase_validation_bounds_and_snapshot_max_weights() {
     use flower::user_dictionary::{AutoPhrase, DictionaryEntry, LearnedEntry, UserDictionary};
     let fixture = Fixture::new();
