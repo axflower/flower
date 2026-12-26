@@ -104,30 +104,61 @@ enum AsciiContext {
     None,
     Number,
     Identifier,
-    DriveLetter,
+    BeforeColon,
+    CompoundIdentifier,
     Address,
 }
 
 impl AsciiContext {
+    fn is_scheme(token: &str) -> bool {
+        ["http", "https", "ftp", "file", "ssh"]
+            .iter()
+            .any(|scheme| token.eq_ignore_ascii_case(scheme))
+    }
+
+    fn has_version_suffix(token: &str) -> bool {
+        let Some((release, _)) = token.split_once(['-', '+']) else {
+            return false;
+        };
+        let mut parts = release
+            .strip_prefix(['v', 'V'])
+            .unwrap_or(release)
+            .split('.');
+        (0..3).all(|_| {
+            parts
+                .next()
+                .is_some_and(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+        }) && parts.next().is_none()
+    }
+
     fn from_prefix(text: &str) -> Self {
         let token = text
             .rsplit(|c: char| !c.is_ascii_graphic())
             .next()
             .unwrap_or_default();
-        if token.len() == 1 && token.as_bytes()[0].is_ascii_uppercase() {
-            Self::DriveLetter
+        if (token.len() == 1 && token.as_bytes()[0].is_ascii_uppercase()) || Self::is_scheme(token)
+        {
+            Self::BeforeColon
         } else if token.contains('@')
-            || (token.len() == 2
-                && token.as_bytes()[0].is_ascii_alphabetic()
-                && token.ends_with(':'))
+            || Self::has_version_suffix(token)
+            || token.split_once(':').is_some_and(|(head, tail)| {
+                Self::is_scheme(head)
+                    || (head.len() == 1
+                        && head.as_bytes()[0].is_ascii_alphabetic()
+                        && (tail.is_empty() || tail.starts_with('/')))
+            })
             || token.contains("://")
             || token.contains(":\\")
             || token.starts_with("www.")
-            || ["http:", "https:", "ftp:"]
-                .iter()
-                .any(|p| token.starts_with(p))
         {
             Self::Address
+        } else if token.contains('_')
+            && token.starts_with(|c: char| c.is_ascii_alphabetic())
+            && token
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        {
+            Self::CompoundIdentifier
         } else if token.ends_with(|c: char| c.is_ascii_digit()) {
             Self::Number
         } else if token.ends_with(|c: char| c.is_ascii_alphabetic() || c == '_') {
@@ -145,7 +176,8 @@ impl PinyinSession {
         match AsciiContext::from_prefix(text) {
             AsciiContext::Number => Some("0"),
             AsciiContext::Identifier => Some("a"),
-            AsciiContext::DriveLetter => Some("C"),
+            AsciiContext::BeforeColon => Some("C"),
+            AsciiContext::CompoundIdentifier => Some("a_"),
             AsciiContext::Address => Some("@"),
             AsciiContext::None => None,
         }
@@ -446,8 +478,10 @@ impl PinyinSession {
                 if self.enter_literal
                     || (!self.navigated
                         && self.confirmed.is_empty()
-                        && (self.ascii_context == AsciiContext::Address
-                            || Self::english_word(&self.raw)))
+                        && (matches!(
+                            self.ascii_context,
+                            AsciiContext::Address | AsciiContext::CompoundIdentifier
+                        ) || Self::english_word(&self.raw)))
                 {
                     self.commit_literal()
                 } else {
@@ -565,24 +599,27 @@ impl PinyinSession {
         if self.navigated || !self.confirmed.is_empty() || self.raw_caret != self.raw.len() {
             return false;
         }
+        if self.ascii_context == AsciiContext::CompoundIdentifier {
+            return c == '_' || (!self.raw.is_empty() && c.is_ascii_digit());
+        }
         if self.ascii_context == AsciiContext::Address {
             // The pending segment may itself be valid Pinyin (e.g. /ni?).
             // Keep query delimiters literal before punctuation and paging run.
             return matches!(
                 c,
-                '.' | ':' | '/' | '\\' | '_' | '?' | '&' | '#' | '@' | '%' | '+' | '~'
+                '.' | ':' | '/' | '\\' | '_' | '?' | '&' | '#' | '@' | '%' | '+' | '~' | '[' | ']'
             ) || (!self.raw.is_empty() && (c.is_ascii_digit() || matches!(c, '-' | '=')));
         }
         if self.raw.is_empty() {
             return match self.ascii_context {
                 AsciiContext::Number => matches!(c, '.' | ':' | '/'),
                 AsciiContext::Identifier => c == '_',
-                AsciiContext::DriveLetter => matches!(c, ':' | '_'),
+                AsciiContext::BeforeColon => matches!(c, ':' | '_'),
                 _ => false,
             };
         }
         match c {
-            ':' => matches!(self.raw.as_str(), "http" | "https" | "ftp"),
+            ':' => AsciiContext::is_scheme(&self.raw),
             '_' | '@' => {
                 self.raw.len() >= 3
                     && (Self::english_word(&self.raw)
@@ -1966,6 +2003,22 @@ impl PinyinSession {
 #[cfg(test)]
 mod candidate_contract_tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn separator_markers_round_trip_without_retaining_the_host_token() {
+        for prefix in ["user_ni", "https://[::1]/ni", "C:/ni", "SSH", "v1.2.3-rc"] {
+            let marker = PinyinSession::separator_marker(prefix).unwrap();
+            assert!(marker.len() <= 2);
+            assert_eq!(
+                AsciiContext::from_prefix(marker),
+                AsciiContext::from_prefix(prefix)
+            );
+        }
+        for prefix in ["2026-12-27", "x1.2.3-", "v1..2-", "代码"] {
+            assert_ne!(AsciiContext::from_prefix(prefix), AsciiContext::Address);
+        }
+    }
 
     #[test]
     fn fixed_seven_pages_ignore_width_and_keep_absolute_numeric_selection() {

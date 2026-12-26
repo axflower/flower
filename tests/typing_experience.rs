@@ -122,6 +122,8 @@ fn mixed_literals_and_numeric_separators_use_only_current_context() {
         "09:30",
         "2026/12/15",
         "v1.2.3",
+        "v1.2.3-rc1",
+        "0.7.4-beta.2+build7",
         "192.168.1.1",
         "abc123",
         "test.",
@@ -136,6 +138,14 @@ fn mixed_literals_and_numeric_separators_use_only_current_context() {
         "mail@ni_hao.com",
         "C:\\ni_hao\\wen.txt",
         "build_id",
+        "user_ni",
+        "build_ni_hao2",
+        "api_ni42",
+        "C:/ni/hao.txt",
+        "file:///C:/ni.txt",
+        "https://[::1]:8080/ni",
+        "HTTPS://example.org/ni",
+        "ssh://ni@host/hao",
     ] {
         let mut r = type_raw("", 7);
         let mut doc = String::new();
