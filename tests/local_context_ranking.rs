@@ -10,6 +10,65 @@ fn event(text: &str) -> LearningEvent {
 }
 
 #[test]
+fn verified_context_disambiguates_existing_words_and_stops_at_punctuation() {
+    let lexicon = flower::engine::Lexicon::builtin().unwrap();
+    let snapshot = Arc::new(UserDictionary::default().ranking_snapshot());
+    let mut failures = Vec::new();
+    for (raw, contexts) in [
+        (
+            "yuqi",
+            [("贷款已", "逾期"), ("项目超出", "预期"), ("说话的", "语气")],
+        ),
+        (
+            "beijing",
+            [("图片的", "背景"), ("明天前往", "北京"), ("请修改", "背景")],
+        ),
+        (
+            "fanying",
+            [("化学", "反应"), ("如实", "反映"), ("过敏", "反应")],
+        ),
+        (
+            "jilu",
+            [("打破世界", "纪录"), ("会议", "记录"), ("刷新", "纪录")],
+        ),
+        (
+            "shishi",
+            [("开始", "实施"), ("客观", "事实"), ("支持", "实时")],
+        ),
+    ] {
+        let mut session = PinyinSession::from_lexicon(lexicon.clone(), 7).unwrap();
+        session.set_ranking_snapshot(Arc::clone(&snapshot));
+        for c in raw.chars() {
+            session.process_key(KeyEvent::plain(Key::Char(c))).unwrap();
+        }
+        let baseline = session.candidates()[0].clone();
+        for (prefix, expected) in contexts {
+            session.set_host_prefix(prefix);
+            let first = &session.candidates()[0];
+            if first.text != expected {
+                failures.push(format!(
+                    "{prefix} + {raw}: expected {expected}, got {}",
+                    first.text
+                ));
+            }
+            assert!(!first.is_spelling() && !first.is_completion());
+            let mut selected = session.clone();
+            assert_eq!(
+                selected
+                    .process_key(KeyEvent::plain(Key::Space))
+                    .unwrap()
+                    .commit
+                    .as_ref(),
+                Some(&first.text)
+            );
+            session.set_host_prefix(&format!("{prefix}。"));
+            assert_eq!(session.candidates()[0], baseline);
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
 fn builtin_common_collocations_are_first_and_commit_the_complete_spelling() {
     use flower::engine::Lexicon;
 

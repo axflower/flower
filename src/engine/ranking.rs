@@ -361,10 +361,21 @@ pub(crate) fn phrase_rule(prefix: &str, text: &str) -> bool {
             .is_some_and(|city| is_city(city) && phrase_link_bonus(city, text) > 0)
 }
 
+fn payment_context(prefix: &str) -> bool {
+    let subject = prefix
+        .strip_suffix("已经")
+        .or_else(|| prefix.strip_suffix('已'))
+        .unwrap_or(prefix);
+    ["贷款", "账单", "还款", "借款", "信用卡", "付款"]
+        .iter()
+        .any(|w| subject.ends_with(w))
+}
+
 fn phrase_link_bonus(prefix: &str, text: &str) -> i64 {
     let Some(last) = prefix.chars().next_back() else {
         return 0;
     };
+    let follows = |words: &[&str]| words.iter().any(|word| prefix.ends_with(word));
     // The incoming beam may still contain the motion verb, while the final
     // learning events can split 去 | 西安. Accept either precise boundary.
     let destination = || prefix.strip_prefix('去').is_some_and(is_city);
@@ -378,6 +389,20 @@ fn phrase_link_bonus(prefix: &str, text: &str) -> i64 {
             1536
         }
         "看看" if last == '先' => 1792,
+        // Confusable readings in correspondence and reports. Only score
+        // the matching sense when the current Han suffix supports it.
+        "逾期" if payment_context(prefix) => 896,
+        "预期" if follows(&["超出", "符合", "达到", "低于", "高于", "市场"]) => 640,
+        "语气" if follows(&["说话", "说话的", "他的", "她的", "委婉的", "严肃的"]) => {
+            768
+        }
+        "反映" if follows(&["如实", "真实", "客观", "充分", "群众", "用户"]) => 768,
+        "反应" if follows(&["化学", "过敏", "不良", "正常", "连锁"]) => 640,
+        "纪录" if follows(&["打破", "刷新", "世界", "全国", "赛会", "创造"]) => 896,
+        "记录" if follows(&["会议", "通话", "聊天", "操作", "访问", "历史"]) => 640,
+        "实施" if follows(&["开始", "组织", "正式", "计划", "具体"]) => 832,
+        "事实" if follows(&["客观", "尊重", "查明", "基本"]) => 640,
+        "实时" if follows(&["开启", "支持", "提供"]) => 896,
         // Courtesy prefix in a closing line: 请予以 | 确认.
         "确认" | "确认一下" | "考虑" if prefix.ends_with("请予以") => 1024,
         // A spoken instruction ending on the action: 到楼下 | 给我打电话.
@@ -490,6 +515,9 @@ fn phrase_link_bonus(prefix: &str, text: &str) -> i64 {
         "邮件" | "通知" | "消息" | "回复" | "附件" if prefix.ends_with("收到") => 960,
         "受到" if prefix.ends_with("可能会") || prefix.ends_with("将会") => 704,
         "语言模型" | "数据模型" if last == '大' => 1408,
+        "背景" if follows(&["图片", "图片的", "桌面", "照片", "照片的", "项目的", "页面"]) => {
+            768
+        }
         "背景" if matches!(last, '换' | '改') || prefix.ends_with("设置") => 256,
         "伤害" | "影响" | "损失" if prefix.ends_with("受到") || prefix.ends_with("造成") => {
             1280

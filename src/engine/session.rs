@@ -832,7 +832,9 @@ impl PinyinSession {
         if self.host_prefix == prefix {
             return;
         }
-        let selected = self.selected_identity();
+        // A freshly verified host context can change the best homophone.
+        // Keep a deliberate selection, but let the default follow the new #1.
+        let selected = self.selected_identity().filter(|(_, navigated)| *navigated);
         self.host_prefix = prefix;
         if self.is_composing() {
             self.refresh_candidates();
