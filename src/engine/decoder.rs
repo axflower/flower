@@ -713,6 +713,11 @@ fn pairs_supported(events: &[LearningEvent]) -> bool {
 /// sentence: 除按 | 妄求 and 穿靴 | 西岙 are dictionary words too, but nobody
 /// writes them together, while 比较 | 靠后 and 我要 | 买菜 do open a phrase.
 fn sentence_opener(text: &str) -> bool {
+    // A whole event may absorb a subject and a time word (我明天 | 去医院)
+    // or a polite request (请帮我 | 确认). Keep unrelated nouns out.
+    if super::ranking::subject_time(text) || matches!(text, "请帮" | "请帮我") {
+        return true;
+    }
     [
         "我",
         "你",
@@ -1448,6 +1453,18 @@ fn decode_ranked_lanes(
     );
     let legacy = &graph[raw.len()];
     let mut composed: Vec<_> = legacy.iter().filter(|p| p.abbreviated == 0).collect();
+    if spoken && ranking.is_none() {
+        // Without a snapshot, equal-length readings otherwise break ties by
+        // Unicode order (区 before 去). Prefer an attested time + motion
+        // boundary only among equally segmented full spellings. Leave whole
+        // dictionary rows and abbreviated paths in their original lanes.
+        composed.sort_by_key(|path| {
+            let motion = matches!(path.events.as_slice(), [first, second, ..]
+                if second.first().is_some_and(|word| word.text.starts_with('去'))
+                    && first.last().is_some_and(|word| super::ranking::subject_time(&word.text)));
+            (path.words, !motion)
+        });
+    }
     let mut mixed: Vec<_> = legacy
         .iter()
         .filter(|p| p.abbreviated > 0)
@@ -2060,6 +2077,35 @@ mod tests {
         let choices = decode_ranked(&lexicon, "jianwangqiu", &snapshot, "");
         assert_eq!(choices[0].candidate.text, "捡网球");
         assert!(!choices.iter().any(|c| c.candidate.text == "见网球"));
+    }
+
+    #[test]
+    fn subject_times_and_requests_survive_compound_dictionary_edges() {
+        let lexicon = Lexicon::builtin().unwrap();
+        let snapshot = RankingSnapshot::default();
+        for (raw, expected) in [
+            ("womingtianqutushuguan", "我明天去图书馆"),
+            ("womingtianquyiyuan", "我明天去医院"),
+            ("womingtianyoukong", "我明天有空"),
+            ("qingbangwodakaidiannao", "请帮我打开电脑"),
+            ("qingbangwoqueren", "请帮我确认"),
+            ("qingbangwojiancha", "请帮我检查"),
+        ] {
+            for choices in [
+                decode(&lexicon, raw),
+                decode_ranked(&lexicon, raw, &snapshot, ""),
+            ] {
+                let first = choices
+                    .iter()
+                    .find(|c| c.consumed == raw.len())
+                    .expect("complete candidate");
+                assert_eq!(first.candidate.text, expected, "{raw}");
+                assert_eq!(first.abbreviated, 0);
+            }
+        }
+        for rejected in ["我明白", "他见", "请柬", "请假条", "我昨天的", "穿靴"] {
+            assert!(!sentence_opener(rejected), "{rejected}");
+        }
     }
 
     #[test]

@@ -460,12 +460,24 @@ fn payment_context(prefix: &str) -> bool {
         .any(|w| subject.ends_with(w))
 }
 
+fn time_word(text: &str) -> bool {
+    matches!(
+        text,
+        "今晚" | "明晚" | "昨晚" | "今天" | "明天" | "昨天" | "后天" | "周末"
+    )
+}
+
+pub(super) fn subject_time(text: &str) -> bool {
+    text.strip_prefix(['我', '你', '他', '她'])
+        .is_some_and(|rest| time_word(rest.strip_prefix('们').unwrap_or(rest)))
+}
+
 // Score only a proposed repair. Do not grant a new boundary to the
 // ordinary decoder or let personal history attest an unrelated phrase.
 pub(super) fn spelling_link_bonus(left: &str, right: &str, reading: &str) -> i64 {
     let prefix = left
         .strip_prefix(['我', '你', '他', '她'])
-        .filter(|rest| matches!(*rest, "今晚" | "明晚" | "昨晚" | "今天" | "明天" | "先"))
+        .filter(|rest| *rest == "先")
         .unwrap_or(left);
     let mut bonus = phrase_link_bonus(prefix, right);
     // Recognize an already attested object behind a measure phrase, e.g.
@@ -530,6 +542,10 @@ fn phrase_link_bonus(prefix: &str, text: &str) -> i64 {
         "实施" if follows(&["开始", "组织", "正式", "计划", "具体"]) => 832,
         "事实" if follows(&["客观", "尊重", "查明", "基本"]) => 640,
         "实时" if follows(&["开启", "支持", "提供"]) => 896,
+        "文件" if follows(&["打开", "保存", "关闭", "下载", "发送", "上传"]) => 1152,
+        "电脑" | "手机" | "网站" | "网页" | "软件" if follows(&["打开", "关闭"]) => {
+            1152
+        }
         // Courtesy prefix in a closing line: 请予以 | 确认.
         "确认" | "确认一下" | "考虑" if prefix.ends_with("请予以") => 1024,
         // A spoken instruction ending on the action: 到楼下 | 给我打电话.
@@ -542,21 +558,12 @@ fn phrase_link_bonus(prefix: &str, text: &str) -> i64 {
         "去" if last == '球' => 896,
         "点水" | "水" if last == '喝' => 1152,
         _ if text.starts_with('去')
-            && matches!(
-                prefix,
-                "今晚"
-                    | "明晚"
-                    | "昨晚"
-                    | "今天"
-                    | "明天"
-                    | "先"
-                    | "小李"
-                    | "小王"
-                    | "小陈"
-                    | "小张"
-                    | "李明"
-                    | "小明"
-            ) =>
+            && (time_word(prefix)
+                || subject_time(prefix)
+                || matches!(
+                    prefix,
+                    "先" | "小李" | "小王" | "小陈" | "小张" | "李明" | "小明"
+                )) =>
         {
             1408
         }

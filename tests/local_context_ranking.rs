@@ -10,6 +10,62 @@ fn event(text: &str) -> LearningEvent {
 }
 
 #[test]
+fn complete_requests_commit_the_ordinary_reading_and_keep_manual_preferences() {
+    use flower::engine::CandidatePreference::{Hide, Pin};
+    use flower::user_dictionary::PreferredWord;
+
+    let lexicon = flower::engine::Lexicon::builtin().unwrap();
+    let compose = |data: &UserDictionary, prefix: &str, raw: &str| {
+        let mut session = PinyinSession::from_lexicon(lexicon.clone(), 9).unwrap();
+        session.set_ranking_snapshot(Arc::new(data.ranking_snapshot()));
+        session.set_host_prefix(prefix);
+        for c in raw.chars() {
+            session.process_key(KeyEvent::plain(Key::Char(c))).unwrap();
+        }
+        session
+    };
+    let mut data = UserDictionary::default();
+    for (raw, expected) in [
+        ("womingtianqutushuguan", "我明天去图书馆"),
+        ("qingbangwodakaishouji", "请帮我打开手机"),
+        ("qingbangwobaocunwenjian", "请帮我保存文件"),
+    ] {
+        let mut s = compose(&data, "", raw);
+        let first = &s.candidates_on_current_page()[0];
+        assert_eq!(first.text, expected);
+        assert_eq!(first.comment.replace('\'', ""), raw);
+        assert_eq!(
+            s.process_key(KeyEvent::plain(Key::Space))
+                .unwrap()
+                .commit
+                .as_deref(),
+            Some(expected)
+        );
+        assert_eq!(
+            s.pending_learning()
+                .iter()
+                .map(|word| word.text.as_str())
+                .collect::<String>(),
+            expected
+        );
+    }
+    let files = |data: &UserDictionary| compose(data, "请保存", "wenjian");
+    assert_eq!(files(&data).candidates()[0].text, "文件");
+    data.preferences.push(PreferredWord {
+        pinyin: "wen'jian".into(),
+        text: "稳健".into(),
+        preference: Pin,
+    });
+    assert_eq!(files(&data).candidates()[0].text, "稳健");
+    data.preferences[0].text = "文件".into();
+    data.preferences[0].preference = Hide;
+    assert!(!files(&data)
+        .candidates()
+        .iter()
+        .any(|word| word.text == "文件"));
+}
+
+#[test]
 fn verified_context_disambiguates_existing_words_and_stops_at_punctuation() {
     let lexicon = flower::engine::Lexicon::builtin().unwrap();
     let snapshot = Arc::new(UserDictionary::default().ranking_snapshot());
