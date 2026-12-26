@@ -11,6 +11,109 @@ fn typed(raw: &str) -> EngineRouter {
     router
 }
 
+fn preferred(
+    raw: &str,
+    words: &str,
+    reading: &str,
+    word: &str,
+    preference: flower::engine::CandidatePreference,
+) -> EngineRouter {
+    use flower::user_dictionary::{PreferredWord, UserDictionary};
+    let mut data = UserDictionary::default();
+    data.preferences.push(PreferredWord {
+        pinyin: reading.into(),
+        text: word.into(),
+        preference,
+    });
+    let mut router = EngineRouter::from_lexicon_tsv(words, 9).unwrap();
+    router.set_ranking_snapshot(std::sync::Arc::new(data.ranking_snapshot()));
+    for c in raw.chars() {
+        router.process_key(KeyEvent::plain(Key::Char(c))).unwrap();
+    }
+    router
+}
+
+#[test]
+fn word_preferences_cover_repeated_script_forms_and_keep_the_reading() {
+    use flower::engine::CandidatePreference::{Hide, Lower, Pin};
+    let words = "chu'li\t處理\t1000\nchu'li\t处理\t900\nchu'li\t出力\t100";
+    for raw in ["chuli", "cli"] {
+        for word in ["处理", "處理"] {
+            for action in [Hide, Lower] {
+                let r = preferred(raw, words, "chu'li", word, action);
+                let choices = r.session().candidates();
+                assert_eq!(choices[0].text, "出力", "{raw} {word} {action:?}");
+                assert_eq!(choices.iter().any(|c| c.text == "处理"), action == Lower);
+            }
+        }
+    }
+    let mut r = preferred("chuli", words, "chu'li", "处理", Pin);
+    r.select_candidate(0).unwrap();
+    assert_eq!(r.pending_learning()[0].text, "处理");
+    let only_traditional = "chu'li\t出力\t2000\nchu'li\t處理\t50";
+    let mut r = preferred("chuli", only_traditional, "chu'li", "处理", Pin);
+    assert_eq!(r.session().candidates()[0].text, "处理");
+    assert_eq!(
+        r.select_candidate(0).unwrap().commit.as_deref(),
+        Some("处理")
+    );
+    assert_eq!(r.pending_learning()[0].text, "處理");
+    let r = preferred("yinle", "yin'le\t音樂\t500", "yin'yue", "音乐", Hide);
+    assert_eq!(r.session().candidates()[0].text, "音乐");
+}
+
+#[test]
+fn visible_preference_follows_script_switch_without_merging_distinct_forms() {
+    use flower::engine::CandidatePreference::Hide;
+    let words = "fa\t发\t900\nfa\t發\t800\nfa\t髮\t700\nfa\t法\t600";
+    let mut r = preferred("fa", words, "fa", "发", Hide);
+    assert_eq!(r.session().candidates()[0].text, "法");
+    assert!(!r.session().candidates().iter().any(|c| c.text == "发"));
+    r.project_chinese_script(ChineseScript::Traditional);
+    let choices = r.session().candidates();
+    assert!(!choices.iter().any(|c| c.text == "發"));
+    assert!(choices.iter().any(|c| c.text == "髮"));
+    r.project_chinese_script(ChineseScript::Simplified);
+    assert!(!r.session().candidates().iter().any(|c| c.text == "发"));
+}
+
+#[test]
+fn script_preferences_reach_completions_and_spelling_suggestions() {
+    use flower::engine::CandidatePreference::{Hide, Lower, Pin};
+    let words = "xiang'mu'zu\t项目组\t500\nxiang'mu'zu'li'hui\t项目组例會\t900\nxiang'mu'zu'cheng'yuan\t项目组成员\t100";
+    for (action, expected) in [
+        (Pin, "项目组例会"),
+        (Lower, "项目组成员"),
+        (Hide, "项目组成员"),
+    ] {
+        let r = preferred(
+            "xiangmuzu",
+            words,
+            "xiang'mu'zu'li'hui",
+            "项目组例会",
+            action,
+        );
+        let completion = r
+            .session()
+            .candidates()
+            .iter()
+            .find(|c| c.is_completion())
+            .unwrap();
+        assert_eq!(completion.text, expected);
+    }
+    let row = "tou'fa\t頭髮\t900";
+    for action in [Pin, Lower, Hide] {
+        let r = preferred("touaf", row, "tou'fa", "头发", action);
+        assert_eq!(
+            r.session()
+                .candidates()
+                .iter()
+                .any(|c| c.is_spelling() && c.text == "头发"),
+            action == Pin
+        );
+    }
+}
+
 #[test]
 fn chinese_script_submission_and_identity() {
     for raw in ["zhongguo", "zg", "zhongg"] {

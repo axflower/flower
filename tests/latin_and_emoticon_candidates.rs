@@ -144,8 +144,8 @@ fn ranked_labels_share_the_page_with_chinese_or_existing_aliases() {
 }
 
 #[test]
-fn short_labels_preserve_pinned_words_and_explicit_selection() {
-    use flower::engine::CandidatePreference::Pin;
+fn short_labels_preserve_pinned_and_hidden_words_and_explicit_selection() {
+    use flower::engine::CandidatePreference::{Hide, Pin};
     use flower::user_dictionary::PreferredWord;
 
     let lexicon = Lexicon::builtin().unwrap();
@@ -155,6 +155,11 @@ fn short_labels_preserve_pinned_words_and_explicit_selection() {
         text: "成立".into(),
         preference: Pin,
     });
+    data.preferences.push(PreferredWord {
+        pinyin: "chu'li".into(),
+        text: "处理".into(),
+        preference: Hide,
+    });
     let mut session = PinyinSession::from_lexicon(lexicon, 5).unwrap();
     session.set_ranking_snapshot(std::sync::Arc::new(data.ranking_snapshot()));
     for ch in "cli".chars() {
@@ -162,6 +167,7 @@ fn short_labels_preserve_pinned_words_and_explicit_selection() {
     }
     assert_eq!(page(&session)[0], "成立");
     assert!(page(&session).iter().any(|w| w == "CLI"));
+    assert!(!session.candidates().iter().any(|c| c.text == "处理"));
     assert_eq!(
         session.select_candidate(0).unwrap().commit.as_deref(),
         Some("成立")

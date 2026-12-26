@@ -1092,7 +1092,9 @@ impl PinyinSession {
                     .get(t)
                     .is_some_and(|p| p.contains_key(pronunciation))
             };
-            matches(text)
+            snapshot
+                .preference_for(self.chinese_script, text, pronunciation)
+                .is_some()
                 || matches(&crate::ChineseScript::Simplified.convert(text))
                 || matches(&crate::ChineseScript::Traditional.convert(text))
         };
@@ -1105,7 +1107,9 @@ impl PinyinSession {
         // same projection as insert_ai_candidate, including phrase conversion.
         if self.choices.iter().any(|c| {
             c.consumed == self.raw.len()
-                && snapshot.preference(&c.candidate).is_some()
+                && snapshot
+                    .visible_preference(self.chinese_script, &c.candidate)
+                    .is_some()
                 && Self::candidate_output(self.chinese_script, &prefix, &c.candidate) == display
         }) {
             return true;
@@ -1312,14 +1316,17 @@ impl PinyinSession {
             .as_ref()
             .filter(|s| !s.preferences.is_empty())
         {
-            self.choices
-                .retain(|c| snapshot.preference(&c.candidate) != Some(Hide));
-            self.choices
-                .sort_by_key(|c| match snapshot.preference(&c.candidate) {
-                    Some(Pin) => 0,
-                    Some(Lower) => 2,
-                    _ => 1,
-                });
+            // Resolve actions before projection merges identical words.
+            // An exact pin owns the learning identity over its alias.
+            let action =
+                |c: &Choice| snapshot.visible_preference(self.chinese_script, &c.candidate);
+            self.choices.retain(|c| action(c) != Some(Hide));
+            self.choices.sort_by_cached_key(|c| match action(c) {
+                Some(Pin) if snapshot.preference(&c.candidate) == Some(Pin) => 0,
+                Some(Pin) => 1,
+                Some(Lower) => 3,
+                _ => 2,
+            });
         }
         let mut seen_choices = std::collections::HashSet::new();
         self.choices.retain(|choice| {
@@ -1371,8 +1378,10 @@ impl PinyinSession {
                 next.weight > 0
                     && !next.events.is_empty()
                     && !self.ranking_snapshot.as_ref().is_some_and(|s| {
-                        s.preference(&self.choices[0].candidate).is_some()
-                            || s.preference(&next.candidate) == Some(Lower)
+                        s.visible_preference(self.chinese_script, &self.choices[0].candidate)
+                            .is_some()
+                            || s.visible_preference(self.chinese_script, &next.candidate)
+                                == Some(Lower)
                     })
             })
         {
@@ -1421,7 +1430,12 @@ impl PinyinSession {
             proposals.extend(self.lexicon.composed_spelling_choices(&self.raw));
         }
         if let Some(s) = self.ranking_snapshot.as_ref() {
-            proposals.retain(|c| !matches!(s.preference(&c.candidate), Some(Hide | Lower)));
+            proposals.retain(|c| {
+                !matches!(
+                    s.visible_preference(self.chinese_script, &c.candidate),
+                    Some(Hide | Lower)
+                )
+            });
         }
         let mut spelling = Vec::new();
         for choice in proposals {
@@ -1504,15 +1518,15 @@ impl PinyinSession {
             let Some(snapshot) = self.ranking_snapshot.as_ref() else {
                 return Some(Priority::default());
             };
-            let action = snapshot.preferences.get(text).and_then(|p| p.get(reading));
+            let action = snapshot.preference_for(self.chinese_script, text, reading);
             if matches!(action, Some(Hide | Lower)) {
                 return None;
             }
             Some(Priority {
-                pinned: action == Some(&Pin),
+                pinned: action == Some(Pin),
                 context: snapshot.personal_link_bonus(prefix, reading, text),
                 continuation: leading.map_or(0, |c| {
-                    snapshot.continuation_bonus(&c.candidate, reading, text)
+                    snapshot.continuation_bonus(&c.candidate, reading, text, self.chinese_script)
                 }),
                 habit: snapshot.word_bonus(reading, text),
             })
@@ -1683,11 +1697,9 @@ impl PinyinSession {
                         (same_stem
                             || competing_word
                             || next.candidate.comment == top.candidate.comment)
-                            && self
-                                .ranking_snapshot
-                                .as_ref()
-                                .and_then(|s| s.preference(&next.candidate))
-                                != Some(super::CandidatePreference::Lower)
+                            && self.ranking_snapshot.as_ref().and_then(|s| {
+                                s.visible_preference(self.chinese_script, &next.candidate)
+                            }) != Some(super::CandidatePreference::Lower)
                             && next.candidate.text != top.candidate.text
                             && next.score >= top.score.saturating_sub(if wide { 1280 } else { 512 })
                     })
@@ -1746,7 +1758,11 @@ impl PinyinSession {
         }
         let slot = self.page_size - 1;
         let last = &self.choices[slot].candidate;
-        let preference = |c| self.ranking_snapshot.as_ref().and_then(|s| s.preference(c));
+        let preference = |c| {
+            self.ranking_snapshot
+                .as_ref()
+                .and_then(|s| s.visible_preference(self.chinese_script, c))
+        };
         if last.is_ai()
             || last.is_completion()
             || last.is_spelling()
@@ -2042,7 +2058,7 @@ impl PinyinSession {
         if self.choices.first().is_some_and(|c| {
             self.ranking_snapshot
                 .as_ref()
-                .and_then(|s| s.preference(&c.candidate))
+                .and_then(|s| s.visible_preference(self.chinese_script, &c.candidate))
                 == Some(super::CandidatePreference::Pin)
         }) {
             return false;

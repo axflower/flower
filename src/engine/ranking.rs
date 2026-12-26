@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::borrow::Borrow;
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
+use std::sync::OnceLock;
 
 // String tuples cannot borrow an equivalent tuple of &str directly.
 // A shared view lets speculative lookups use slices without allocating.
@@ -72,7 +73,7 @@ pub struct WordLink {
     pub sequence: u64,
 }
 
-/// Explicit actions are scoped to a canonical reading and simplified text.
+/// Explicit actions are scoped to a canonical reading and word.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CandidatePreference {
@@ -81,10 +82,15 @@ pub enum CandidatePreference {
     Hide,
 }
 
+type PreferenceMap = HashMap<String, HashMap<String, CandidatePreference>>;
+
 #[derive(Clone, Debug, Default)]
 pub struct RankingSnapshot {
     pub sequence: u64,
-    pub(crate) preferences: HashMap<String, HashMap<String, CandidatePreference>>,
+    pub(crate) preferences: PreferenceMap,
+    // A snapshot is immutable during input. Build each script index only
+    // when it is actually used, and share it between sessions.
+    pub(crate) projected_preferences: [OnceLock<PreferenceMap>; 2],
     pub words: HashMap<(String, String), (u32, u64)>,
     pub links: HashMap<(String, String, String), (u32, u64)>,
     pub(crate) recent_choices: HashMap<String, (String, u64, u32)>,
@@ -140,8 +146,8 @@ impl<'a> EdgeRanking<'a> {
 }
 
 impl RankingSnapshot {
-    pub(crate) fn preference(&self, candidate: &super::Candidate) -> Option<CandidatePreference> {
-        let reading = candidate
+    fn reading(candidate: &super::Candidate) -> &str {
+        candidate
             .comment
             .strip_prefix(super::Candidate::SPELLING_PREFIX)
             .or_else(|| {
@@ -149,8 +155,65 @@ impl RankingSnapshot {
                     .comment
                     .strip_prefix(super::Candidate::COMPLETION_PREFIX)
             })
-            .unwrap_or(&candidate.comment);
-        self.preferences.get(&candidate.text)?.get(reading).copied()
+            .unwrap_or(&candidate.comment)
+    }
+
+    pub(crate) fn preference(&self, candidate: &super::Candidate) -> Option<CandidatePreference> {
+        self.preferences
+            .get(&candidate.text)?
+            .get(Self::reading(candidate))
+            .copied()
+    }
+
+    pub(super) fn visible_preference(
+        &self,
+        script: crate::ChineseScript,
+        candidate: &super::Candidate,
+    ) -> Option<CandidatePreference> {
+        self.preference_for(script, &candidate.text, Self::reading(candidate))
+    }
+
+    pub(super) fn preference_for(
+        &self,
+        script: crate::ChineseScript,
+        text: &str,
+        reading: &str,
+    ) -> Option<CandidatePreference> {
+        if self.preferences.is_empty() {
+            return None;
+        }
+        if let Some(&exact) = self.preferences.get(text).and_then(|p| p.get(reading)) {
+            return Some(exact);
+        }
+        // Hiding 处理 must also suppress the row 處理 when it displays as
+        // the same word. Compare only in the active script: 發 and 髮 are
+        // still distinct in Traditional. Keep learning on the original row.
+        let index = usize::from(script == crate::ChineseScript::Traditional);
+        let by_reading = self.projected_preferences[index].get_or_init(|| {
+            use CandidatePreference::{Hide, Lower, Pin};
+            let mut map = PreferenceMap::new();
+            for (source, preferences) in &self.preferences {
+                let display = script.convert(source);
+                for (pinyin, &action) in preferences {
+                    map.entry(pinyin.clone())
+                        .or_default()
+                        .entry(display.clone())
+                        .and_modify(|old| {
+                            // Explicit identities won above. For other aliases
+                            // resolve collisions independently of hash order.
+                            *old = match (*old, action) {
+                                (Hide, _) | (_, Hide) => Hide,
+                                (Lower, _) | (_, Lower) => Lower,
+                                _ => Pin,
+                            }
+                        })
+                        .or_insert(action);
+                }
+            }
+            map
+        });
+        // Most candidates have no managed reading. Avoid converting them.
+        by_reading.get(reading)?.get(&script.convert(text)).copied()
     }
 
     pub fn word_bonus(&self, pinyin: &str, text: &str) -> i64 {
@@ -269,6 +332,7 @@ impl RankingSnapshot {
         leading: &super::Candidate,
         reading: &str,
         text: &str,
+        script: crate::ChineseScript,
     ) -> i64 {
         if self.links.is_empty() {
             return 0;
@@ -285,7 +349,7 @@ impl RankingSnapshot {
         let prefix = han_suffix(&leading.text);
         if prefix.is_empty()
             || matches!(
-                self.preferences.get(tail).and_then(|p| p.get(pinyin)),
+                self.preference_for(script, tail, pinyin),
                 Some(CandidatePreference::Hide | CandidatePreference::Lower)
             )
         {
