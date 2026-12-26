@@ -8,6 +8,7 @@ extern FlowerSession *flower_ibus_session_new(void);
 extern void flower_ibus_session_free(FlowerSession *session);
 extern int flower_ibus_key(FlowerSession *session, IBusEngine *engine,
                            guint keyval, guint state);
+extern void flower_ibus_reset(FlowerSession *session, IBusEngine *engine);
 extern void flower_ibus_select(FlowerSession *session, IBusEngine *engine,
                                guint index_in_page);
 
@@ -37,8 +38,8 @@ static gboolean process_key(IBusEngine *engine, guint keyval, guint keycode,
 
 static void reset(IBusEngine *engine)
 {
-    // Bypass the focus/enabled guards to discard state during deactivation.
-    flower_ibus_key(((FlowerEngine *)engine)->session, engine, IBUS_KEY_Escape, 0);
+    // A context boundary also clears idle state such as paired quotes.
+    flower_ibus_reset(((FlowerEngine *)engine)->session, engine);
 }
 
 static void focus_in(IBusEngine *engine)

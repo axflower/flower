@@ -767,6 +767,21 @@ impl PinyinSession {
         Ok(update)
     }
 
+    /// A host reset separates input fields, even when the last word was
+    /// already committed. Esc within one field keeps quotes and repairs.
+    pub(super) fn reset_context(&mut self) -> Option<CompositionUpdate> {
+        let active = self.is_composing();
+        self.clear_composition();
+        self.preferred_repairs.clear();
+        self.double_quote_open = true;
+        self.single_quote_open = true;
+        active.then(|| {
+            let mut update = self.snapshot(true);
+            update.cancelled = true;
+            update
+        })
+    }
+
     /// Moves to the next candidate page, if one exists.
     pub fn next_page(&mut self) -> Result<CompositionUpdate, EngineError> {
         if !self.is_composing() {

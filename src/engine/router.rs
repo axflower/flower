@@ -64,6 +64,13 @@ impl EngineRouter {
         self.session.process_key(event)
     }
 
+    /// Discard context-local state at a host reset or focus boundary,
+    /// keeping the configured dictionary, ranking and input options.
+    /// Only an active composition needs a cancellation sent to the host.
+    pub fn reset_context(&mut self) -> Option<CompositionUpdate> {
+        self.session.reset_context()
+    }
+
     /// Explicitly commit the original spelling without learning.
     pub fn commit_raw(&mut self) -> CompositionUpdate {
         self.session.commit_raw()

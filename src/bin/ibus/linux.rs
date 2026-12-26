@@ -74,6 +74,16 @@ unsafe extern "C" fn flower_ibus_key(
 }
 
 #[no_mangle]
+unsafe extern "C" fn flower_ibus_reset(router: *mut EngineRouter, engine: *mut c_void) {
+    // SAFETY: The owning IBus object may also pass null after failed init.
+    if let Some(router) = unsafe { router.as_mut() } {
+        if let Some(update) = router.reset_context() {
+            publish(engine, router, &update);
+        }
+    }
+}
+
+#[no_mangle]
 unsafe extern "C" fn flower_ibus_select(
     router: *mut EngineRouter,
     engine: *mut c_void,

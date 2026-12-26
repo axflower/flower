@@ -193,6 +193,31 @@ int main(void)
     g_assert_cmpuint(state.commit_count, ==, 7);
     g_assert_cmpstr(state.preedit, ==, "");
 
+    // Esc cancels the spelling inside a field, while a host reset starts
+    // the next field with a fresh opening quote, even when already idle.
+    key(context, '\'', 0, TRUE);
+    g_assert_cmpstr(state.commit, ==, "‘");
+    key(context, IBUS_KEY_n, 0, TRUE);
+    key(context, IBUS_KEY_Escape, 0, TRUE);
+    key(context, '\'', 0, TRUE);
+    g_assert_cmpstr(state.commit, ==, "’");
+    key(context, '\'', 0, TRUE);
+    ibus_input_context_reset(context);
+    key(context, '\'', 0, TRUE);
+    g_assert_cmpstr(state.commit, ==, "‘");
+    ibus_input_context_focus_out(context);
+    ibus_input_context_focus_in(context);
+    key(context, '\'', 0, TRUE);
+    g_assert_cmpstr(state.commit, ==, "‘");
+    key(context, IBUS_KEY_n, 0, TRUE);
+    ibus_input_context_set_content_type(context, IBUS_INPUT_PURPOSE_PIN, 0);
+    key(context, '\'', 0, FALSE);
+    ibus_input_context_set_content_type(context, IBUS_INPUT_PURPOSE_FREE_FORM, 0);
+    key(context, IBUS_KEY_space, 0, FALSE);
+    key(context, '\'', 0, TRUE);
+    g_assert_cmpstr(state.commit, ==, "‘");
+    g_assert_cmpuint(state.commit_count, ==, 13);
+
     ibus_input_context_focus_out(context);
     g_free(state.preedit);
     g_free(state.commit);

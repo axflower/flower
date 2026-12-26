@@ -93,6 +93,41 @@ fn quotes_are_independent_survive_clear_and_preview_is_pure() {
 }
 
 #[test]
+fn host_reset_separates_fields_and_preserves_input_settings() {
+    let mut r = router();
+    r.set_input_options(true, true);
+    r.set_emoji_candidates(false);
+    for active in [false, true] {
+        assert_eq!(press(&mut r, '"').commit.as_deref(), Some("“"));
+        assert_eq!(press(&mut r, '\'').commit.as_deref(), Some("‘"));
+        type_text(&mut r, "nihao");
+        if active {
+            let update = r.reset_context().unwrap();
+            assert!(update.cancelled && update.handled);
+            assert!(update.commit.is_none() && update.candidates.is_empty());
+            assert_eq!(update.preedit, "");
+            assert_eq!(update.preedit_caret_utf16, Some(0));
+        } else {
+            let commit = r.process_key(KeyEvent::plain(Key::Space)).unwrap();
+            assert_eq!(commit.commit.as_deref(), Some("你好"));
+            assert!(!r.pending_learning().is_empty());
+            assert!(r.reset_context().is_none());
+        }
+        assert!(!r.is_composing() && r.reset_context().is_none());
+        assert!(r.pending_learning().is_empty());
+        assert!(r.pending_promotions().is_empty());
+        assert!(r.pending_phrase_learning().is_empty());
+        assert!(!r.session().emoji_candidates());
+        assert_eq!(r.session().page_size(), 9);
+        type_text(&mut r, "nihao");
+        let commit = r.process_key(KeyEvent::plain(Key::Enter)).unwrap();
+        assert_eq!(commit.commit.as_deref(), Some("nihao"));
+    }
+    assert_eq!(press(&mut r, '"').commit.as_deref(), Some("“"));
+    assert_eq!(press(&mut r, '\'').commit.as_deref(), Some("‘"));
+}
+
+#[test]
 fn shortcuts_stay_host_owned_and_ascii_symbols_commit() {
     let mut r = router();
     type_text(&mut r, "ni");
