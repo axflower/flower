@@ -69,6 +69,7 @@ enum AsciiContext {
     None,
     Number,
     Identifier,
+    DriveLetter,
     Address,
 }
 
@@ -78,7 +79,12 @@ impl AsciiContext {
             .rsplit(|c: char| !c.is_ascii_graphic())
             .next()
             .unwrap_or_default();
-        if token.contains('@')
+        if token.len() == 1 && token.as_bytes()[0].is_ascii_uppercase() {
+            Self::DriveLetter
+        } else if token.contains('@')
+            || (token.len() == 2
+                && token.as_bytes()[0].is_ascii_alphabetic()
+                && token.ends_with(':'))
             || token.contains("://")
             || token.contains(":\\")
             || token.starts_with("www.")
@@ -104,6 +110,7 @@ impl PinyinSession {
         match AsciiContext::from_prefix(text) {
             AsciiContext::Number => Some("0"),
             AsciiContext::Identifier => Some("a"),
+            AsciiContext::DriveLetter => Some("C"),
             AsciiContext::Address => Some("@"),
             AsciiContext::None => None,
         }
@@ -523,14 +530,20 @@ impl PinyinSession {
         if self.navigated || !self.confirmed.is_empty() || self.raw_caret != self.raw.len() {
             return false;
         }
+        if self.ascii_context == AsciiContext::Address {
+            // The pending segment may itself be valid Pinyin (e.g. /ni?).
+            // Keep query delimiters literal before punctuation and paging run.
+            return matches!(
+                c,
+                '.' | ':' | '/' | '\\' | '_' | '?' | '&' | '#' | '@' | '%' | '+' | '~'
+            ) || (!self.raw.is_empty() && (c.is_ascii_digit() || matches!(c, '-' | '=')));
+        }
         if self.raw.is_empty() {
             return match self.ascii_context {
                 AsciiContext::Number => matches!(c, '.' | ':' | '/'),
                 AsciiContext::Identifier => c == '_',
-                AsciiContext::Address => {
-                    matches!(c, '.' | ':' | '/' | '\\' | '_' | '?' | '&' | '#')
-                }
-                AsciiContext::None => false,
+                AsciiContext::DriveLetter => matches!(c, ':' | '_'),
+                _ => false,
             };
         }
         match c {
@@ -543,15 +556,12 @@ impl PinyinSession {
                                 && c.candidate.comment.replace('\'', "") == self.raw
                         }))
             }
-            '.' | '/' | '\\' => {
-                self.ascii_context == AsciiContext::Address || Self::english_word(&self.raw)
-            }
+            '.' | '/' | '\\' => Self::english_word(&self.raw),
             '0'..='9' => {
-                self.ascii_context == AsciiContext::Address
-                    || matches!(
-                        self.raw.as_str(),
-                        "v" | "abc" | "ipv" | "win" | "utf" | "version"
-                    )
+                matches!(
+                    self.raw.as_str(),
+                    "v" | "abc" | "ipv" | "win" | "utf" | "version"
+                )
             }
             _ => false,
         }

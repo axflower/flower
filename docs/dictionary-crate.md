@@ -1,5 +1,11 @@
 # GitHub词库接入
 
+## 可选的跨架构索引复用
+
+默认构建会完整生成词库。构建两个 Windows 目标时，可在第一次构建前将环境变量 `FLOWER_INDEX_SHA256` 设为 `record`。成功生成并校验索引后，构建日志会给出 SHA-256 和输出目录 `OUT_DIR`。后续构建把这次可信日志中的摘要设置为 `FLOWER_INDEX_SHA256`，把该目录的绝对路径设置为 `FLOWER_INDEX_DIR`。不要从未核实的缓存目录本身获取摘要。
+
+复用前会核对生成器代码、锁文件和构建清单（略去 Flower 自身的版本行）、实际字词表和分类数据、拼写种子、搭配表及索引等五份输出。任何不匹配均回到完整生成。图标及清单资源仍按目标编译。关闭复用时清除这两个环境变量。
+
 ## 当前接入状态
 
 词库已更名为`flower-dict 0.2.0`，仓库为`https://github.com/axflower/flower-dict.git`。Flower已通过正常Cargo解析更新锁文件，固定实际Git提交`1c575d04f9205a8739e3fc149e7e68bc5f8fac1c`。保留完整词库，不拆分多个crate，不再要求先发布到crates.io。

@@ -3563,7 +3563,17 @@ mod windows_exports {
             return None;
         }
 
-        map_windows_virtual_key(wparam.0 as u32, modifiers)
+        // Keep these printable keys distinct from physical PageUp/PageDown.
+        // The engine still pages on them outside an ASCII address.
+        match wparam.0 {
+            0xBB if !modifiers.shift => {
+                Some(KeyEvent::new(crate::engine::Key::Char('='), modifiers))
+            }
+            0xBD if !modifiers.shift => {
+                Some(KeyEvent::new(crate::engine::Key::Char('-'), modifiers))
+            }
+            _ => map_windows_virtual_key(wparam.0 as u32, modifiers),
+        }
     }
 
     /// Maps a popup construction failure to the HRESULT reported by `Activate`.
@@ -6453,7 +6463,9 @@ mod windows_exports {
         let separator = event.is_some_and(|e| {
             matches!(
                 e.key,
-                crate::engine::Key::Char('.' | ':' | '/' | '\\' | '_' | '?' | '&' | '#')
+                crate::engine::Key::Char(
+                    '.' | ':' | '/' | '\\' | '_' | '?' | '&' | '#' | '@' | '%' | '+' | '~'
+                )
             )
         });
         let prefix = if entry.router.is_composing() || event.is_some_and(starts_pinyin) || separator

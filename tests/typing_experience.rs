@@ -117,13 +117,23 @@ fn mixed_literals_and_numeric_separators_use_only_current_context() {
         "code",
         "mail@example.com",
         "https://example.org/docs",
+        "https://ni:80/ni_hao?ni=hao&wo=ni#ni",
+        "https://host/ni%20hao",
+        "https://host/ni+hao",
+        "https://host/ni-hao",
+        "mail@ni_hao.com",
+        "C:\\ni_hao\\wen.txt",
         "build_id",
     ] {
         let mut r = type_raw("", 7);
         let mut doc = String::new();
         for c in literal.chars() {
             r.set_host_prefix(&doc);
-            let key = KeyEvent::plain(Key::Char(c));
+            let key = if c.is_ascii_uppercase() {
+                KeyEvent::new(Key::Char(c), Modifiers::SHIFT)
+            } else {
+                KeyEvent::plain(Key::Char(c))
+            };
             let predicted = r.test_key(key).unwrap();
             let u = r.process_key(key).unwrap();
             assert_eq!(predicted, u.handled);
@@ -161,6 +171,20 @@ fn mixed_literals_and_numeric_separators_use_only_current_context() {
             .as_deref(),
         Some("。")
     );
+}
+
+#[test]
+fn explicit_selection_overrides_the_address_context() {
+    let mut r = EngineRouter::from_lexicon_tsv("ni\t你\t100\nni\t泥\t90", 7).unwrap();
+    r.set_host_prefix("https://host/");
+    for c in "ni".chars() {
+        r.process_key(KeyEvent::plain(Key::Char(c))).unwrap();
+    }
+    r.process_key(KeyEvent::plain(Key::Down)).unwrap();
+    let key = KeyEvent::plain(Key::Char('?'));
+    assert!(r.test_key(key).unwrap());
+    assert_eq!(r.process_key(key).unwrap().commit.as_deref(), Some("泥？"));
+    assert_eq!(r.pending_learning()[0].text, "泥");
 }
 
 #[test]

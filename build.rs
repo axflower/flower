@@ -1,3 +1,5 @@
+#[path = "build_support/index_reuse.rs"]
+mod index_reuse;
 #[allow(dead_code)]
 #[path = "build_support/lexicon_index.rs"]
 mod lexicon_index;
@@ -33,6 +35,38 @@ fn main() {
         "a8f63e844690609baad348f6503758e4449944d883c19e68e6d5ca5574676dc7",
         "SUBTLEX-CH ranking table changed"
     );
+    let read = |path: &str| {
+        println!("cargo:rerun-if-changed={path}");
+        std::fs::read_to_string(path).unwrap_or_else(|e| panic!("read {path}: {e}"))
+    };
+    let tables: Vec<_> = WORD_TABLES.iter().map(|path| read(path)).collect();
+    let emoticons = read(KAOMOJI_TABLE);
+    let output = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    let inputs: &[&[u8]] = &[
+        include_bytes!("build.rs"),
+        include_bytes!("build_support/index_reuse.rs"),
+        include_bytes!("build_support/lexicon_index.rs"),
+        include_bytes!("build_support/spelling_seed.rs"),
+        include_bytes!("build_support/word_list_links.rs"),
+        flower_dict::DEFAULT_TSV.as_bytes(),
+        flower_dict::COMMON_USAGE_PAIRS.as_bytes(),
+        flower_dict::EVERYDAY_TSV.as_bytes(),
+        &spoken_table,
+        emoticons.as_bytes(),
+    ];
+    index_reuse::build(
+        &output,
+        inputs
+            .iter()
+            .copied()
+            .chain(tables.iter().map(String::as_bytes)),
+        || generate_index(&output, &tables, &emoticons),
+    );
+    build_resources();
+}
+
+fn generate_index(output: &Path, tables: &[String], emoticons: &str) {
+    use sha2::{Digest, Sha256};
     let mut entries =
         lexicon_index::parse(flower_dict::DEFAULT_TSV).expect("parse builtin dictionary");
     lexicon_index::classify(
@@ -44,21 +78,14 @@ fn main() {
     // live beside the generated dictionary. They are merged after `classify`,
     // so no emoticon row can inherit the everyday-phrase prior, and only the
     // emoticon table carries the flag the runtime filters and scores with.
-    for table in WORD_TABLES {
-        println!("cargo:rerun-if-changed={table}");
-        let supplemental = lexicon_index::parse(
-            &std::fs::read_to_string(table).unwrap_or_else(|e| panic!("read {table}: {e}")),
-        )
-        .unwrap_or_else(|e| panic!("parse {table}: {e:?}"));
+    for (table, text) in WORD_TABLES.iter().zip(tables) {
+        let supplemental =
+            lexicon_index::parse(text).unwrap_or_else(|e| panic!("parse {table}: {e:?}"));
         lexicon_index::merge(&mut entries, supplemental);
     }
-    println!("cargo:rerun-if-changed={KAOMOJI_TABLE}");
-    let mut emoticons =
-        lexicon_index::parse(&std::fs::read_to_string(KAOMOJI_TABLE).expect("read emoticon table"))
-            .expect("parse builtin emoticon table");
+    let mut emoticons = lexicon_index::parse(emoticons).expect("parse builtin emoticon table");
     lexicon_index::tag_emoji(&mut emoticons);
     lexicon_index::merge(&mut entries, emoticons);
-    let output = PathBuf::from(env::var_os("OUT_DIR").unwrap());
     // Weak lexical adjacency evidence only; ignore weights and never label this
     // list as corpus frequency. Select by distinct-word support, not Unicode
     // position; duplicate polyphonic rows do not inflate lexical evidence.
@@ -108,6 +135,10 @@ fn main() {
         "cargo:warning=builtin TSV source sha256 {:x}; all exact/initial buckets and trie nodes round-trip verified",
         Sha256::digest(flower_dict::DEFAULT_TSV.as_bytes())
     );
+}
+
+fn build_resources() {
+    println!("cargo:rerun-if-changed=build_support/index_reuse.rs");
     println!("cargo:rerun-if-changed=build_support/lexicon_index.rs");
     println!("cargo:rerun-if-changed=build_support/spelling_seed.rs");
     println!("cargo:rerun-if-changed=build_support/word_list_links.rs");
