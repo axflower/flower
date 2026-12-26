@@ -1417,7 +1417,7 @@ fn checked_path(path: &Path) -> Result<CheckedPath, DictionaryError> {
     })
 }
 
-struct StoreLock {
+pub(crate) struct StoreLock {
     file: Option<File>,
     #[cfg(target_os = "windows")]
     _mutex: NamedMutex,
@@ -1426,7 +1426,7 @@ struct StoreLock {
 }
 
 impl StoreLock {
-    fn acquire(path: &Path) -> Result<Self, DictionaryError> {
+    pub(crate) fn acquire(path: &Path) -> Result<Self, DictionaryError> {
         #[cfg(target_os = "windows")]
         let deadline = Instant::now() + Duration::from_secs(10);
         #[cfg(not(target_os = "windows"))]

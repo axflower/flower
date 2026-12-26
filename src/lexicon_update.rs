@@ -129,7 +129,6 @@ fn install_package_at(
     if text.lines().nth(MAX_PACKAGE_LINES).is_some() || crate::Lexicon::from_tsv(text).is_err() {
         return Err("词库包格式无效，已保留原词库。".to_string());
     }
-    write_atomic(directory, CURRENT_FILE, &bytes)?;
     let manifest = Manifest {
         version: version.to_owned(),
         sha256: sha256.to_ascii_lowercase(),
@@ -137,7 +136,42 @@ fn install_package_at(
     };
     let json = serde_json::to_vec_pretty(&manifest)
         .map_err(|_| "无法生成词库清单，已保留原词库。".to_string())?;
-    write_atomic(directory, MANIFEST_FILE, &json)?;
+    // Publish the small manifest first. current.tsv is the runtime commit point.
+    // Readers checking the version reject a temporarily mismatched checksum.
+    let current = directory.join(CURRENT_FILE);
+    let target = directory.join(MANIFEST_FILE);
+    let _lock = crate::user_dictionary::StoreLock::acquire(&current)
+        .map_err(|_| "无法锁定词库目录，已保留原词库。")?;
+    let package = stage_file(directory, CURRENT_FILE, &bytes)?;
+    let metadata = stage_file(directory, MANIFEST_FILE, &json)?;
+    let backup = match fs::symlink_metadata(&target) {
+        Ok(meta) if meta.is_file() => {
+            let old = if meta.len() == 0 {
+                Vec::new()
+            } else {
+                read_limited(&target, MAX_PACKAGE_BYTES).map_err(|_| "无法备份原词库清单。")?
+            };
+            Some(stage_file(directory, "previous", &old)?)
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        _ => return Err("无法更新词库清单，已保留原词库。".into()),
+    };
+    replace_file(&metadata.0, &target).map_err(|_| "无法写入词库清单，已保留原词库。")?;
+    if replace_file(&package.0, &current).is_err() {
+        let rollback = match &backup {
+            Some(previous) => replace_file(&previous.0, &target),
+            None => fs::remove_file(&target),
+        };
+        return Err(if rollback.is_err() {
+            "原词库未变，但清单恢复失败，请重试词库更新。"
+        } else {
+            "无法替换词库，已保留原词库和清单。"
+        }
+        .into());
+    }
+    if let Ok(mut cached) = cache().lock() {
+        *cached = None;
+    }
     Ok(())
 }
 
@@ -213,24 +247,31 @@ fn limit_lines_to(text: String, limit: usize) -> (String, bool) {
     (text, false)
 }
 
-fn write_atomic(directory: &Path, name: &str, bytes: &[u8]) -> Result<(), String> {
-    let target = directory.join(name);
-    let temporary = directory.join(format!(".{name}.{}.tmp", std::process::id()));
+struct StagedFile(PathBuf);
+
+impl Drop for StagedFile {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+fn stage_file(directory: &Path, name: &str, bytes: &[u8]) -> Result<StagedFile, String> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let id = NEXT.fetch_add(1, Ordering::Relaxed);
+    let temporary = directory.join(format!(".{name}.{}.{id}.tmp", std::process::id()));
     let error = || format!("无法写入 {name}，已保留原词库。");
-    let mut file = fs::OpenOptions::new()
-        .create(true)
-        .truncate(true)
+    let file = fs::OpenOptions::new()
+        .create_new(true)
         .write(true)
         .open(&temporary)
         .map_err(|_| error())?;
+    let staged = StagedFile(temporary);
+    // Drop the open handle before the cleanup guard on every error path.
+    let mut file = file;
     file.write_all(bytes).map_err(|_| error())?;
     file.sync_all().map_err(|_| error())?;
-    drop(file);
-    if replace_file(&temporary, &target).is_err() {
-        let _ = fs::remove_file(&temporary);
-        return Err(error());
-    }
-    Ok(())
+    Ok(staged)
 }
 
 /// 清单里的 `updated_at`：UTC 时间，例如 `2026-12-19T08:30:00Z`。
@@ -396,6 +437,67 @@ mod tests {
         let (limited, truncated) = limit_lines_to(text, 3);
         assert!(!truncated);
         assert_eq!(limited, "a\t甲\t1\nb\t乙\t1\nc\t丙\t1\n");
+    }
+
+    #[test]
+    fn failed_publication_preserves_both_targets_and_removes_staging_files() {
+        for blocked in [MANIFEST_FILE, CURRENT_FILE] {
+            let dir = scratch("publish");
+            let source = dir.join("download");
+            let bytes = b"new\tNew\t100\n";
+            fs::write(&source, bytes).unwrap();
+            let sha = format!("{:x}", Sha256::digest(bytes));
+            let other = if blocked == MANIFEST_FILE {
+                CURRENT_FILE
+            } else {
+                MANIFEST_FILE
+            };
+            fs::write(dir.join(other), b"previous").unwrap();
+            fs::create_dir(dir.join(blocked)).unwrap();
+            assert!(install_package_at(&dir, &source, "1.2.3", &sha).is_err());
+            assert_eq!(fs::read(dir.join(other)).unwrap(), b"previous");
+            assert!(dir.join(blocked).is_dir());
+            fs::remove_dir(dir.join(blocked)).unwrap();
+            install_package_at(&dir, &source, "1.2.3", &sha).unwrap();
+            assert_eq!(installed_version_at(&dir).as_deref(), Some("1.2.3"));
+            assert!(fs::read_dir(&dir).unwrap().all(|e| !e
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .ends_with(".tmp")));
+            fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn locked_runtime_table_rolls_back_the_published_manifest() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = scratch("locked");
+        let source = dir.join("download");
+        let install = |version: &str, text: &str| {
+            fs::write(&source, text).unwrap();
+            install_package_at(
+                &dir,
+                &source,
+                version,
+                &format!("{:x}", Sha256::digest(text)),
+            )
+        };
+        install("1.0.0", "ni\t你\t100").unwrap();
+        let manifest = fs::read(dir.join(MANIFEST_FILE)).unwrap();
+        let locked = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(dir.join(CURRENT_FILE))
+            .unwrap();
+        assert!(install("1.0.1", "hao\t好\t200").is_err());
+        assert_eq!(fs::read(dir.join(MANIFEST_FILE)).unwrap(), manifest);
+        assert_eq!(installed_version_at(&dir).as_deref(), Some("1.0.0"));
+        drop(locked);
+        install("1.0.1", "hao\t好\t200").unwrap();
+        assert_eq!(installed_version_at(&dir).as_deref(), Some("1.0.1"));
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
