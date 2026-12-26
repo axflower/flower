@@ -39,8 +39,11 @@ jobs:
         shell: pwsh
         run: python -m unittest -v scripts/test_package.py scripts/test_installer.py scripts/test_package_lexicon.py
 
-      - name: Rust tests as a standard user
-        run: python .github/scripts/windows-tests.py
+      - name: Rust tests and standard-user IPC
+        shell: pwsh
+        env:
+          FLOWER_TEST_RUNNER: ${{ runner.environment }}
+        run: ./.github/scripts/windows-tests.ps1
 
       - name: Strict Clippy
         shell: pwsh
